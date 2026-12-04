@@ -3322,14 +3322,6 @@ struct tiramisu_host
   // back. The guest keeps running throughout -- nothing is suspended.
   void overlay_set_open(bool open) {
     if (open) {
-      // OVERLAY SHIP GATE (2026-12-04): the state machine, triggers and
-      // input isolation are verified, but the Present-path composite does
-      // not reliably reach the screen (invisible over bridge guests) and
-      // crashed the system graphics stack with a heap-corruption
-      // fail-fast over a passthrough guest (Celeste). Opening stays
-      // disabled until the composite draws on the host's own present.
-      // Closing is never gated. Remove this return to re-enable.
-      return;
       if (!g_guest_running.load() || g_overlay_open) return;
       if (g_quick_menu_open) {
         g_quick_menu_open = false;

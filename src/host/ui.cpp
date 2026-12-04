@@ -5319,20 +5319,50 @@ static void overlay_draw_locked() {
   g_ctx->GetTarget(&old_target);
   ID2D1Bitmap1* bmp = nullptr;
   IDXGISurface* surf = nullptr;
-  if (SUCCEEDED(g_swap->GetBuffer(0, __uuidof(IDXGISurface), (void**)&surf))) {
+  // OVERLAY-DIAG (temporary): rate-limited HRESULT report so a live run
+  // shows exactly which interop step fails, if any.
+  const HRESULT hr_get =
+      g_swap->GetBuffer(0, __uuidof(IDXGISurface), (void**)&surf);
+  if (SUCCEEDED(hr_get)) {
     D2D1_BITMAP_PROPERTIES1 bp{};
-    bp.pixelFormat = {DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
+    // The guest may have reformatted the host swapchain (resize path
+    // adopts the guest's flip format, e.g. R8G8B8A8_UNORM for Unity).
+    // D2D rejects a bitmap whose declared format differs from the
+    // surface's real format with E_INVALIDARG, so declare the format
+    // the surface actually has (sRGB variants map to their UNORM twin,
+    // which is what the flip buffer physically stores).
+    DXGI_SURFACE_DESC sdesc{};
+    DXGI_FORMAT sfmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (SUCCEEDED(surf->GetDesc(&sdesc))) sfmt = sdesc.Format;
+    if (sfmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+      sfmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    else if (sfmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+      sfmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bp.pixelFormat = {sfmt, D2D1_ALPHA_MODE_IGNORE};
     bp.bitmapOptions =
         D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
     bp.dpiX = 96.0f;
     bp.dpiY = 96.0f;
-    if (SUCCEEDED(g_ctx->CreateBitmapFromDxgiSurface(surf, &bp, &bmp)) && bmp) {
+    const HRESULT hr_bmp =
+        g_ctx->CreateBitmapFromDxgiSurface(surf, &bp, &bmp);
+    if (SUCCEEDED(hr_bmp) && bmp) {
+      // Layout space must match the surface actually being drawn: a
+      // guest may have resized the host swapchain to its own size
+      // (e.g. 1920x1080) while the launcher UI space stays at the
+      // supersampled 2880x1620. Adopt the surface size for this draw.
+      const float saved_w = g_w, saved_h = g_h;
+      if (sdesc.Width && sdesc.Height) {
+        g_w = (float)sdesc.Width;
+        g_h = (float)sdesc.Height;
+      }
       g_ctx->SetTarget(bmp);
       g_ctx->BeginDraw();
       draw_overlay();
       draw_toast_overlay();
       draw_vector_cursor();
       g_ctx->EndDraw();
+      g_w = saved_w;
+      g_h = saved_h;
       bmp->Release();
     }
     surf->Release();
@@ -5374,7 +5404,19 @@ std::string ui_overlay_selected_game_key() {
 
 overlay_action ui_overlay_click(int x, int y) {
   if (!g_overlay.open) return overlay_action::none;
+  // Hit-test in the same space the composite drew in: the live
+  // swapchain size, which a guest may have resized.
+  const float saved_w = g_w, saved_h = g_h;
+  if (g_swap) {
+    DXGI_SWAP_CHAIN_DESC1 scd{};
+    if (SUCCEEDED(g_swap->GetDesc1(&scd)) && scd.Width && scd.Height) {
+      g_w = (float)scd.Width;
+      g_h = (float)scd.Height;
+    }
+  }
   const overlay_layout L = get_overlay_layout();
+  g_w = saved_w;
+  g_h = saved_h;
   auto hits = [x, y](float l, float t, float w, float h) {
     return x >= l && y >= t && x < l + w && y < t + h;
   };

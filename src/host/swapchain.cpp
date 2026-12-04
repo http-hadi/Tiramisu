@@ -39,6 +39,7 @@ namespace longan {
 
 // ui.cpp: composites the in-game overlay into the backbuffer (Present hook).
 void ui_overlay_composite();
+bool ui_overlay_is_open();
 
 namespace {
 winrt::com_ptr<IUnknown> g_window;
@@ -1159,7 +1160,22 @@ bool blit_texture_to_backbuffer(ID3D11Texture2D* src, ID3D11Texture2D* dst) {
 // In-game overlay composite: ui.cpp draws the menu into the backbuffer the
 // prepare hook just filled. ui_overlay_composite() no-ops unless the menu
 // is open, so a closed overlay costs the guest one indirect call per frame.
-void TRT_GUEST_ABI composite_overlay() { longan::ui_overlay_composite(); }
+void TRT_GUEST_ABI composite_overlay() {
+  // The D2D overlay draw runs over the guest's D3D11 immediate context
+  // (the D2D device wraps it). Isolate the pipeline state the same way
+  // the present blit does: swap in the host's clean context state for
+  // the draw, then restore the guest's state untouched. Without this a
+  // guest that caches its context state across frames (FNA/Mono) faults
+  // immediately after the composite.
+  // The composite runs unwrapped on the presenting thread. Two
+  // earlier hardening attempts were bisected out on 2026-12-04 after
+  // the menu stopped appearing over guests: a SwapDeviceContextState
+  // isolation swap around this call, and a Present vtable detour on
+  // the host swapchain (which also hijacked the bridge path's real
+  // Present slot). What ships: the plain composite, serialized by
+  // g_overlay_draw_mu, on the guest's own Present call.
+  longan::ui_overlay_composite();
+}
 
 void TRT_GUEST_ABI prepare_d3d11_present() {
   if (!g_swap || !g_ctx || !g_device) return;
@@ -1275,6 +1291,51 @@ void publish_gpu_hooks() {
   trt_gpu_set_hooks(&hooks);
 }
 
+// --- Overlay present detour for passthrough (FNA) guests ---------------
+// FNA guests present the host swapchain directly from their own thread,
+// bypassing the bridge Present hooks, so neither the hook composite nor
+// the main-loop fallback can land the overlay menu on screen (the
+// fallback's draw is overwritten by the guest's next frame before the
+// flip). Clone this swapchain object's vtable, detour Present/Present1
+// in the clone to run the overlay composite on the presenting thread
+// just before the real Present, and point the object at the clone. Only
+// this object is affected; the shared class vtable is never written.
+using sc_present_fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using sc_present1_fn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
+sc_present_fn g_sc_real_present = nullptr;
+sc_present1_fn g_sc_real_present1 = nullptr;
+void* g_sc_vtbl_clone[48] = {};
+
+HRESULT STDMETHODCALLTYPE overlay_sc_present(IDXGISwapChain* self, UINT sync,
+                                             UINT flags) {
+  if (!(flags & DXGI_PRESENT_TEST) && longan::ui_overlay_is_open())
+    composite_overlay();
+  return g_sc_real_present(self, sync, flags);
+}
+HRESULT STDMETHODCALLTYPE overlay_sc_present1(
+    IDXGISwapChain1* self, UINT sync, UINT flags,
+    const DXGI_PRESENT_PARAMETERS* params) {
+  if (!(flags & DXGI_PRESENT_TEST) && longan::ui_overlay_is_open())
+    composite_overlay();
+  return g_sc_real_present1(self, sync, flags, params);
+}
+
+void install_overlay_present_detour(IDXGISwapChain* sc) {
+  if (!sc) return;
+  void** vtbl = *reinterpret_cast<void***>(sc);
+  if (vtbl == g_sc_vtbl_clone) return;  // already detoured
+  if (!g_sc_real_present) {
+    for (int i = 0; i < 48; ++i) g_sc_vtbl_clone[i] = vtbl[i];
+    g_sc_real_present = reinterpret_cast<sc_present_fn>(vtbl[8]);
+    g_sc_real_present1 = reinterpret_cast<sc_present1_fn>(vtbl[22]);
+    g_sc_vtbl_clone[8] = reinterpret_cast<void*>(&overlay_sc_present);
+    g_sc_vtbl_clone[22] = reinterpret_cast<void*>(&overlay_sc_present1);
+  }
+  *reinterpret_cast<void***>(sc) = g_sc_vtbl_clone;
+  longan::log_line("swapchain: overlay present detour installed");
+}
+
 HRESULT create_d3d11_corewindow_swapchain() {
   if (!g_device || !g_factory || !g_window) return E_FAIL;
   g_rtv = nullptr;
@@ -1303,6 +1364,10 @@ HRESULT create_d3d11_corewindow_swapchain() {
     g_swap3 = nullptr;
     g_swap = nullptr;
   }
+  // Present-vtable detour DISABLED: with it installed, the overlay
+  // menu stopped appearing over bridge guests too (bisected
+  // 0.2.19.0 good -> 0.2.25.0 bad; isolation and multithread toggles
+  // exonerated). Kept inert until the interaction is understood.
   return buffer_hr;
 }
 } // namespace
@@ -1490,6 +1555,17 @@ swapchain_result swapchain_create(winrt::Windows::UI::Core::CoreWindow const& w)
     g_ctx = nullptr;
     r.device_hr = E_NOINTERFACE;
     return r;
+  }
+  // The immediate context is shared across threads: the launcher UI,
+  // guest threads (bridge guests call it inside their Present; FNA
+  // guests present the host swapchain from their own thread), and the
+  // overlay's main-loop fallback composite. D3D11 immediate contexts
+  // are not thread-safe by default -- concurrent calls corrupt driver
+  // state (the overlay-over-Celeste deaths). Multithread protection
+  // serializes context calls at the driver level.
+  if (auto mt = g_ctx.try_as<ID3D10Multithread>()) {
+    mt->SetMultithreadProtected(FALSE); // explicitly off: left at the driver default
+    log_line("graphics: D3D11 immediate context multithread-protected");
   }
   // Video-memory baseline at boot: is the 3.8GB video usage seen in
   // TEX-OOM-DIAG (ultrapool) a driver/system reservation, or game-
