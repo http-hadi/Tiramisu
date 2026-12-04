@@ -26,7 +26,7 @@ Wine's job, targeting UWP instead of POSIX.
 </div>
 
 > [!IMPORTANT]
-> **New this week — builds v0.2.6.2 to v0.2.13.0, tested live on a Series S. These ship in the next public release:**
+> **New in v0.2.16.0 — out now. Everything below was tested live on a Series S:**
 > - Mods work now. Enabled mods load when a game launches. Manage them on the console in Tools, Mods, or in the dashboard Mod Manager, where you can drop in a zip file or loose files.
 > - Steam is finished. Sign in with a QR code, see your library and the store, and download games. Buying a game shows a QR code and finishes in the Steam app on your phone.
 > - There is a theme creator in Settings, Appearance, with an Animations editor next to it. Eight color themes, animated backgrounds, ready-made presets, and slots to save your own.
