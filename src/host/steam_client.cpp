@@ -1,6 +1,7 @@
 // tiramisu/src/host/steam_client.cpp
 // Native Xbox UWP Steam Client + CM/CDN Depot Downloader.
 #include "steam_client.h"
+#include "steam_protocol.h"
 #include "steam_install.h"
 #include "host_log.h"
 #include "../trt/bridge_steam.h"
@@ -21,15 +22,18 @@
 #include <winrt/windows.networking.sockets.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.Web.Http.h>
+#include <winrt/windows.web.http.headers.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <fstream>
 #include <memory>
@@ -124,69 +128,15 @@ void ensure_dir_recursive(const std::string& path) {
   if (!cur.empty()) CreateDirectoryA(cur.c_str(), nullptr);
 }
 
-// ---- Base64 + Base64URL ----
-int b64_val(unsigned char c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  if (c == '+' || c == '-') return 62;
-  if (c == '/' || c == '_') return 63;
-  return -1;
-}
-
-std::string b64_encode(const uint8_t* data, size_t len) {
-  static const char k_tbl[] =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string out;
-  out.reserve(((len + 2) / 3) * 4);
-  for (size_t i = 0; i < len; i += 3) {
-    const uint32_t a = data[i];
-    const uint32_t b = (i + 1 < len) ? data[i + 1] : 0;
-    const uint32_t c = (i + 2 < len) ? data[i + 2] : 0;
-    const uint32_t tri = (a << 16) | (b << 8) | c;
-    out.push_back(k_tbl[(tri >> 18) & 0x3F]);
-    out.push_back(k_tbl[(tri >> 12) & 0x3F]);
-    out.push_back((i + 1 < len) ? k_tbl[(tri >> 6) & 0x3F] : '=');
-    out.push_back((i + 2 < len) ? k_tbl[tri & 0x3F] : '=');
+void ensure_winrt_mta() {
+  try {
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+  } catch (...) {
   }
-  return out;
-}
-
-std::vector<uint8_t> b64_decode(const std::string& in) {
-  std::vector<uint8_t> out;
-  uint32_t val = 0;
-  int valb = -8;
-  for (unsigned char c : in) {
-    if (c == '=' || std::isspace(c)) continue;
-    int d = b64_val(c);
-    if (d < 0) continue;
-    val = (val << 6) + (uint32_t)d;
-    valb += 6;
-    if (valb >= 0) {
-      out.push_back((uint8_t)((val >> valb) & 0xFF));
-      valb -= 8;
-    }
-  }
-  return out;
 }
 
 uint64_t extract_steamid_from_jwt(const std::string& jwt) {
-  const size_t p1 = jwt.find('.');
-  if (p1 == std::string::npos) return 0;
-  const size_t p2 = jwt.find('.', p1 + 1);
-  if (p2 == std::string::npos) return 0;
-  auto raw = b64_decode(jwt.substr(p1 + 1, p2 - p1 - 1));
-  std::string payload(raw.begin(), raw.end());
-  try {
-    auto obj = winrt::Windows::Data::Json::JsonObject::Parse(
-        winrt::hstring(u8to16(payload)));
-    if (obj.HasKey(L"sub")) {
-      std::string sub = u16to8(std::wstring(obj.GetNamedString(L"sub").c_str()));
-      return strtoull(sub.c_str(), nullptr, 10);
-    }
-  } catch (...) {
-  }
-  return 0;
+  return steam_extract_steamid_from_jwt(jwt);
 }
 
 // ---- Token file persistence ----
@@ -210,10 +160,19 @@ void save_credentials(const std::string& state_dir, uint64_t steamid64,
   obj.Insert(L"access_token", winrt::Windows::Data::Json::JsonValue::CreateStringValue(
                                   u8to16(access_tok)));
   std::string json_u8 = u16to8(std::wstring(obj.Stringify().c_str()));
-  FILE* fp = fopen(token_file_path(state_dir).c_str(), "wb");
+  const std::string final_path = token_file_path(state_dir);
+  const std::string tmp_path = final_path + ".tmp";
+  FILE* fp = fopen(tmp_path.c_str(), "wb");
   if (fp) {
-    fwrite(json_u8.data(), 1, json_u8.size(), fp);
+    const size_t written = fwrite(json_u8.data(), 1, json_u8.size(), fp);
+    fflush(fp);
     fclose(fp);
+    if (written == json_u8.size()) {
+      MoveFileExA(tmp_path.c_str(), final_path.c_str(),
+                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    } else {
+      DeleteFileA(tmp_path.c_str());
+    }
   }
   trt_steam_identity id;
   id.steamid64 = std::to_string(steamid64);
@@ -292,18 +251,30 @@ bool http_get_bytes(const std::string& url, std::vector<uint8_t>* out,
 bool http_post_protobuf_steam(const std::string& endpoint,
                               const std::vector<uint8_t>& pb_in,
                               std::vector<uint8_t>* pb_out,
-                              std::string* err) {
+                              std::string* err,
+                              int32_t* out_eresult = nullptr) {
+  if (out_eresult) *out_eresult = 1;
   try {
     using namespace winrt::Windows::Web::Http;
     using namespace winrt::Windows::Storage::Streams;
     HttpClient http;
-    const std::string b64 = b64_encode(pb_in.data(), pb_in.size());
+    const std::string url =
+        endpoint.find('?') == std::string::npos
+            ? (endpoint + "?format=protobuf_raw")
+            : (endpoint + "&format=protobuf_raw");
+    const std::string b64 = steam_b64_encode(pb_in.data(), pb_in.size());
     const std::wstring body = L"input_protobuf_encoded=" + uri_escape(u8to16(b64));
     HttpStringContent content(body, UnicodeEncoding::Utf8,
                               L"application/x-www-form-urlencoded");
     auto resp =
-        http.PostAsync(winrt::Windows::Foundation::Uri(u8to16(endpoint)), content)
+        http.PostAsync(winrt::Windows::Foundation::Uri(u8to16(url)), content)
             .get();
+    if (out_eresult) {
+      auto hdrs = resp.Headers();
+      if (hdrs.HasKey(L"X-eresult")) {
+        *out_eresult = _wtoi(hdrs.Lookup(L"X-eresult").c_str());
+      }
+    }
     if (!resp.IsSuccessStatusCode()) {
       if (err) {
         char b[64];
@@ -359,111 +330,7 @@ bool http_post_protobuf_steam(const std::string& endpoint,
   }
 }
 
-// ---- Tiny Protobuf Wire Codec ----
-struct pb_writer {
-  std::vector<uint8_t> buf;
-  void write_varint(uint64_t v) {
-    while (v >= 0x80) {
-      buf.push_back((uint8_t)((v & 0x7F) | 0x80));
-      v >>= 7;
-    }
-    buf.push_back((uint8_t)v);
-  }
-  void write_tag(uint32_t field, uint32_t wt) {
-    write_varint(((uint64_t)field << 3) | wt);
-  }
-  void write_uint32(uint32_t field, uint32_t v) {
-    write_tag(field, 0);
-    write_varint(v);
-  }
-  void write_uint64(uint32_t field, uint64_t v) {
-    write_tag(field, 0);
-    write_varint(v);
-  }
-  void write_fixed64(uint32_t field, uint64_t v) {
-    write_tag(field, 1);
-    for (int i = 0; i < 8; ++i) buf.push_back((uint8_t)((v >> (i * 8)) & 0xFF));
-  }
-  void write_fixed32(uint32_t field, uint32_t v) {
-    write_tag(field, 5);
-    for (int i = 0; i < 4; ++i) buf.push_back((uint8_t)((v >> (i * 8)) & 0xFF));
-  }
-  void write_bytes(uint32_t field, const void* data, size_t len) {
-    write_tag(field, 2);
-    write_varint(len);
-    const uint8_t* p = (const uint8_t*)data;
-    buf.insert(buf.end(), p, p + len);
-  }
-  void write_string(uint32_t field, const std::string& s) {
-    write_bytes(field, s.data(), s.size());
-  }
-};
-
-struct pb_reader {
-  const uint8_t* p;
-  size_t len;
-  size_t pos = 0;
-  bool read_varint(uint64_t* out) {
-    uint64_t v = 0;
-    int shift = 0;
-    while (pos < len) {
-      uint8_t b = p[pos++];
-      v |= (uint64_t)(b & 0x7F) << shift;
-      if ((b & 0x80) == 0) {
-        *out = v;
-        return true;
-      }
-      shift += 7;
-      if (shift >= 70) return false;
-    }
-    return false;
-  }
-  bool next(uint32_t* field, uint32_t* wt) {
-    if (pos >= len) return false;
-    uint64_t tag = 0;
-    if (!read_varint(&tag)) return false;
-    *field = (uint32_t)(tag >> 3);
-    *wt = (uint32_t)(tag & 7);
-    return true;
-  }
-  bool read_fixed64(uint64_t* out) {
-    if (pos + 8 > len) return false;
-    uint64_t v = 0;
-    for (int i = 0; i < 8; ++i) v |= (uint64_t)p[pos + i] << (i * 8);
-    pos += 8;
-    *out = v;
-    return true;
-  }
-  bool read_fixed32(uint32_t* out) {
-    if (pos + 4 > len) return false;
-    uint32_t v = 0;
-    for (int i = 0; i < 4; ++i) v |= (uint32_t)p[pos + i] << (i * 8);
-    pos += 4;
-    *out = v;
-    return true;
-  }
-  bool read_bytes(const uint8_t** out_p, size_t* out_len) {
-    uint64_t l = 0;
-    if (!read_varint(&l) || pos + l > len) return false;
-    *out_p = p + pos;
-    *out_len = (size_t)l;
-    pos += (size_t)l;
-    return true;
-  }
-  bool skip(uint32_t wt) {
-    uint64_t dummy = 0;
-    const uint8_t* dp = nullptr;
-    size_t dl = 0;
-    if (wt == 0) return read_varint(&dummy);
-    if (wt == 1) return read_fixed64(&dummy);
-    if (wt == 2) return read_bytes(&dp, &dl);
-    if (wt == 5) {
-      uint32_t d32 = 0;
-      return read_fixed32(&d32);
-    }
-    return false;
-  }
-};
+// pb_writer & pb_reader live in steam_protocol.h
 
 // ---- BCrypt AES-256 ----
 bool bcrypt_aes256_decrypt_steam(const uint8_t* cipher, size_t cipher_len,
@@ -556,217 +423,7 @@ bool gzip_decompress(const uint8_t* in, size_t in_len,
   return true;
 }
 
-// Steam's depot manifest stores an Adler-32 of the decompressed chunk with a
-// zero initial seed (zlib's default seed is 1). SteamKit's DepotChunk uses the
-// same zero seed, so a chunk Steam considers valid checksums to this value.
-uint32_t adler32_steam(const uint8_t* data, size_t len) {
-  constexpr uint32_t kBase = 65521;
-  constexpr size_t kNmax = 5552;  // largest n before the sums need reducing
-  uint32_t a = 0, b = 0;
-  while (len > 0) {
-    const size_t n = len < kNmax ? len : kNmax;
-    len -= n;
-    for (size_t i = 0; i < n; ++i) {
-      a += data[i];
-      b += a;
-    }
-    data += n;
-    a %= kBase;
-    b %= kBase;
-  }
-  return (b << 16) | a;
-}
-
-// Minimal LZMA1 decoder for Valve VZ depot chunks.
-// Header: 'V' 'Z' 'a' [4B CRC/timestamp] [5B LZMA props (lc/lp/pb + dict)]
-// Body: compressed LZMA1 stream
-// Footer: [4B CRC32 of decompressed data] [4B size LE] 'z' 'v'
-bool lzma1_decode_raw(const uint8_t props[5], const uint8_t* src, size_t src_len,
-                      uint32_t out_size, std::vector<uint8_t>* out) {
-  uint8_t p0 = props[0];
-  if (p0 >= 9 * 5 * 5) return false;
-  int lc = p0 % 9;
-  p0 /= 9;
-  int lp = p0 % 5;
-  int pb = p0 / 5;
-  uint32_t dict_size = (uint32_t)props[1] | ((uint32_t)props[2] << 8) |
-                       ((uint32_t)props[3] << 16) | ((uint32_t)props[4] << 24);
-  if (dict_size < 4096) dict_size = 4096;
-  if (src_len < 5) return false;
-
-  struct rc_t {
-    const uint8_t* buf;
-    size_t len;
-    size_t pos;
-    uint32_t range;
-    uint32_t code;
-    void norm() {
-      if (range < (1u << 24)) {
-        range <<= 8;
-        code = (code << 8) | (pos < len ? buf[pos++] : 0);
-      }
-    }
-    int bit(uint16_t* prob) {
-      norm();
-      uint32_t bound = (range >> 11) * (*prob);
-      if (code < bound) {
-        range = bound;
-        *prob += (uint16_t)((2048 - *prob) >> 5);
-        return 0;
-      } else {
-        range -= bound;
-        code -= bound;
-        *prob -= (uint16_t)(*prob >> 5);
-        return 1;
-      }
-    }
-    uint32_t direct(int n) {
-      uint32_t res = 0;
-      for (int i = n; i > 0; --i) {
-        norm();
-        range >>= 1;
-        uint32_t t = (uint32_t)(code - range) >> 31;
-        code -= range & (t - 1);
-        res = (res << 1) | (1 - t);
-      }
-      return res;
-    }
-    uint32_t bittree(uint16_t* probs, int n) {
-      uint32_t m = 1;
-      for (int i = 0; i < n; ++i) m = (m << 1) | bit(&probs[m]);
-      return m - (1u << n);
-    }
-    uint32_t rev_bittree(uint16_t* probs, int n) {
-      uint32_t m = 1, sym = 0;
-      for (int i = 0; i < n; ++i) {
-        int b = bit(&probs[m]);
-        m = (m << 1) | b;
-        sym |= (uint32_t)b << i;
-      }
-      return sym;
-    }
-  } rc{src, src_len, 5, 0xFFFFFFFFu, 0};
-  for (int i = 0; i < 5; ++i) rc.code = (rc.code << 8) | src[i];
-
-  struct len_dec {
-    uint16_t choice = 1024;
-    uint16_t choice2 = 1024;
-    uint16_t low[16][8];
-    uint16_t mid[16][8];
-    uint16_t high[256];
-    len_dec() {
-      std::fill(&low[0][0], &low[0][0] + 16 * 8, 1024);
-      std::fill(&mid[0][0], &mid[0][0] + 16 * 8, 1024);
-      std::fill(high, high + 256, 1024);
-    }
-    uint32_t dec(rc_t& r, int pos_state) {
-      if (r.bit(&choice) == 0) return r.bittree(low[pos_state], 3);
-      if (r.bit(&choice2) == 0) return 8 + r.bittree(mid[pos_state], 3);
-      return 16 + r.bittree(high, 8);
-    }
-  };
-
-  std::vector<uint16_t> lit_probs((1u << (lc + lp)) * 0x300, 1024);
-  uint16_t is_match[192], is_rep[12], is_rep_g0[12], is_rep_g1[12], is_rep_g2[12],
-      is_rep0_long[192];
-  std::fill(is_match, is_match + 192, 1024);
-  std::fill(is_rep, is_rep + 12, 1024);
-  std::fill(is_rep_g0, is_rep_g0 + 12, 1024);
-  std::fill(is_rep_g1, is_rep_g1 + 12, 1024);
-  std::fill(is_rep_g2, is_rep_g2 + 12, 1024);
-  std::fill(is_rep0_long, is_rep0_long + 192, 1024);
-  uint16_t pos_slot[4][64], pos_decoders[115], align_probs[16];
-  std::fill(&pos_slot[0][0], &pos_slot[0][0] + 4 * 64, 1024);
-  std::fill(pos_decoders, pos_decoders + 115, 1024);
-  std::fill(align_probs, align_probs + 16, 1024);
-  len_dec match_len, rep_len;
-
-  out->clear();
-  out->reserve(out_size);
-  uint32_t rep0 = 0, rep1 = 0, rep2 = 0, rep3 = 0;
-  int state = 0;
-  const uint32_t pb_mask = (1u << pb) - 1;
-  const uint32_t lp_mask = (1u << lp) - 1;
-
-  while (out->size() < out_size) {
-    int pos_state = (int)(out->size() & pb_mask);
-    if (rc.bit(&is_match[(state << 4) + pos_state]) == 0) {
-      uint8_t prev = out->empty() ? 0 : out->back();
-      uint32_t lidx = ((out->size() & lp_mask) << lc) + (prev >> (8 - lc));
-      uint16_t* probs = &lit_probs[lidx * 0x300];
-      uint32_t sym = 1;
-      if (state >= 7) {
-        uint8_t match_b =
-            (out->size() >= rep0 + 1) ? (*out)[out->size() - rep0 - 1] : 0;
-        do {
-          int mb = (match_b >> 7) & 1;
-          match_b <<= 1;
-          int b = rc.bit(&probs[((1 + mb) << 8) + sym]);
-          sym = (sym << 1) | b;
-          if (mb != b) break;
-        } while (sym < 0x100);
-      }
-      while (sym < 0x100) sym = (sym << 1) | rc.bit(&probs[sym]);
-      out->push_back((uint8_t)sym);
-      state = (state < 4) ? 0 : (state < 10 ? state - 3 : state - 6);
-    } else {
-      uint32_t len = 0;
-      if (rc.bit(&is_rep[state]) == 1) {
-        if (rc.bit(&is_rep_g0[state]) == 0) {
-          if (rc.bit(&is_rep0_long[(state << 4) + pos_state]) == 0) {
-            state = state < 7 ? 9 : 11;
-            if (out->size() < rep0 + 1) return false;
-            out->push_back((*out)[out->size() - rep0 - 1]);
-            continue;
-          }
-        } else {
-          uint32_t dist = 0;
-          if (rc.bit(&is_rep_g1[state]) == 0) {
-            dist = rep1;
-          } else {
-            if (rc.bit(&is_rep_g2[state]) == 0) {
-              dist = rep2;
-            } else {
-              dist = rep3;
-              rep3 = rep2;
-            }
-            rep2 = rep1;
-          }
-          rep1 = rep0;
-          rep0 = dist;
-        }
-        len = rep_len.dec(rc, pos_state) + 2;
-        state = state < 7 ? 8 : 11;
-      } else {
-        rep3 = rep2;
-        rep2 = rep1;
-        rep1 = rep0;
-        len = match_len.dec(rc, pos_state) + 2;
-        state = state < 7 ? 7 : 10;
-        int len_st = len < 6 ? (int)(len - 2) : 3;
-        uint32_t slot = rc.bittree(pos_slot[len_st], 6);
-        if (slot < 4) {
-          rep0 = slot;
-        } else {
-          int num_direct = (int)((slot >> 1) - 1);
-          rep0 = (2u | (slot & 1u)) << num_direct;
-          if (slot < 14) {
-            rep0 += rc.rev_bittree(pos_decoders + rep0 - slot, num_direct);
-          } else {
-            rep0 += rc.direct(num_direct - 4) << 4;
-            rep0 += rc.rev_bittree(align_probs, 4);
-            if (rep0 == 0xFFFFFFFFu) break;
-          }
-        }
-      }
-      if (out->size() < rep0 + 1) return false;
-      for (uint32_t i = 0; i < len && out->size() < out_size; ++i) {
-        out->push_back((*out)[out->size() - rep0 - 1]);
-      }
-    }
-  }
-  return out->size() == out_size;
-}
+// adler32_steam & lzma1_decode_raw live in steam_protocol.h
 
 bool decompress_steam_payload(const uint8_t* raw, size_t len,
                               uint32_t expected_size,
@@ -885,11 +542,16 @@ class cm_session : public std::enable_shared_from_this<cm_session> {
   std::mutex rx_mu;
   std::condition_variable rx_cv;
   std::deque<std::vector<uint8_t>> rx_msgs;
+  size_t rx_bytes = 0;
   bool closed = false;
-  uint32_t session_id = 0;
+  std::function<void(const cm_packet_view&)> on_packet;
+  bool server_unavailable = false;
+  int heartbeat_seconds = 20;
+  int32_t session_id = 0;
   uint64_t steamid = 0;
   uint64_t job_seq = 1;
   int32_t last_eresult = 2;
+  bool last_has_eresult = false;
 
   ~cm_session() {
     if (ws) {
@@ -905,21 +567,32 @@ class cm_session : public std::enable_shared_from_this<cm_session> {
       using namespace winrt::Windows::Networking::Sockets;
       ws = MessageWebSocket();
       ws.Control().MessageType(SocketMessageType::Binary);
-      auto self = shared_from_this();
-      ws.MessageReceived([self](MessageWebSocket const&,
+      const auto weak = weak_from_this();
+      ws.MessageReceived([weak](MessageWebSocket const&,
                                 MessageWebSocketMessageReceivedEventArgs const& a) {
+        const auto self = weak.lock();
+        if (!self) return;
         try {
           auto dr = a.GetDataReader();
           uint32_t n = dr.UnconsumedBufferLength();
+          if (n > 16u * 1024 * 1024) return;
           std::vector<uint8_t> pkt(n);
           if (n > 0) dr.ReadBytes(pkt);
           std::lock_guard<std::mutex> lk(self->rx_mu);
+          if (self->rx_msgs.size() >= 256 || self->rx_bytes + n > 16u * 1024 * 1024) {
+            self->closed = true;
+            self->rx_cv.notify_all();
+            return;
+          }
+          self->rx_bytes += n;
           self->rx_msgs.push_back(std::move(pkt));
           self->rx_cv.notify_all();
         } catch (...) {
         }
       });
-      ws.Closed([self](auto const&, auto const&) {
+      ws.Closed([weak](auto const&, auto const&) {
+        const auto self = weak.lock();
+        if (!self) return;
         std::lock_guard<std::mutex> lk(self->rx_mu);
         self->closed = true;
         self->rx_cv.notify_all();
@@ -940,24 +613,8 @@ class cm_session : public std::enable_shared_from_this<cm_session> {
                   const pb_writer& body, uint64_t job_id = 0,
                   const std::string& target_job_name = std::string()) {
     try {
-      pb_writer hdr;
-      if (steamid != 0) hdr.write_fixed64(1, steamid);
-      if (session_id != 0) hdr.write_uint32(2, session_id);
-      if (job_id != 0) hdr.write_fixed64(10, job_id);
-      if (!target_job_name.empty()) hdr.write_string(12, target_job_name);
-      hdr.buf.insert(hdr.buf.end(), header_fields.buf.begin(),
-                     header_fields.buf.end());
-
-      std::vector<uint8_t> pkt;
-      uint32_t raw_emsg = emsg | 0x80000000u;
-      uint32_t hlen = (uint32_t)hdr.buf.size();
-      pkt.resize(8 + hlen + body.buf.size());
-      std::memcpy(pkt.data(), &raw_emsg, 4);
-      std::memcpy(pkt.data() + 4, &hlen, 4);
-      if (hlen > 0) std::memcpy(pkt.data() + 8, hdr.buf.data(), hlen);
-      if (!body.buf.empty())
-        std::memcpy(pkt.data() + 8 + hlen, body.buf.data(), body.buf.size());
-
+      std::vector<uint8_t> pkt = cm_build_proto_packet(
+          emsg, steamid, session_id, job_id, target_job_name, header_fields, body);
       auto dw = winrt::Windows::Storage::Streams::DataWriter(ws.OutputStream());
       dw.WriteBytes(pkt);
       dw.StoreAsync().get();
@@ -970,38 +627,46 @@ class cm_session : public std::enable_shared_from_this<cm_session> {
 
   // Wait for a specific EMsg (automatically unpacks EMsgMulti = 1)
   bool recv_emsg(uint32_t want_emsg, std::vector<uint8_t>* out_body,
-                 int timeout_ms = 12000) {
+                 int timeout_ms = 12000, uint64_t want_job = 0) {
     auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (true) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
       std::vector<uint8_t> pkt;
       {
         std::unique_lock<std::mutex> lk(rx_mu);
         if (rx_msgs.empty()) {
-          if (closed) return false;
+          if (closed || server_unavailable) return false;
           if (rx_cv.wait_until(lk, deadline) == std::cv_status::timeout) {
             return false;
           }
           if (rx_msgs.empty()) {
-            if (closed) return false;
+            if (closed || server_unavailable) return false;
             continue;
           }
         }
         pkt = std::move(rx_msgs.front());
+        rx_bytes -= pkt.size();
         rx_msgs.pop_front();
       }
-      if (dispatch_pkt(pkt, want_emsg, out_body)) return true;
+      if (dispatch_pkt(pkt, want_emsg, out_body, want_job)) return true;
+      if (server_unavailable) return false;
     }
   }
 
+  bool disconnected() {
+    std::lock_guard<std::mutex> lock(rx_mu);
+    return closed || server_unavailable;
+  }
+
   // Steam's modern service RPCs (e.g. ContentServerDirectory) are sent as
-  // EMsg.ServiceMethodCallFromClient (151) with target_job_name set to the
-  // method, and answered with EMsg.ServiceMethodResponse (147). The response
-  // body is CMsgClientServiceMethodLegacyResponse, whose field 2 contains the
-  // serialized service response.
+  // EMsg.ServiceMethodCallFromClient (151) with target_job_name in the header
+  // and answered with EMsg.ServiceMethodResponse (147), whose body is the raw
+  // serialized service response directly.
   bool unified_call(const std::string& method, const pb_writer& request,
                     std::vector<uint8_t>* response, std::string* err) {
     last_eresult = 2;
+    last_has_eresult = false;
     const uint64_t job = job_seq++;
     if (!send_proto(151 /* ServiceMethodCallFromClient */, {}, request, job,
                     method)) {
@@ -1009,83 +674,42 @@ class cm_session : public std::enable_shared_from_this<cm_session> {
       return false;
     }
     std::vector<uint8_t> pkt_body;
-    if (!recv_emsg(147 /* ServiceMethodResponse */, &pkt_body)) {
-      if (err) *err = "service response timeout";
-      return false;
-    }
-
-    pb_reader r{pkt_body.data(), pkt_body.size()};
-    uint32_t f = 0, wt = 0;
-    bool got = false, saw_method_name = false;
-    while (r.next(&f, &wt)) {
-      if (f == 1 && wt == 2) {
-        saw_method_name = true;
-        r.skip(wt);
-      } else if (f == 2 && wt == 2) {
-        const uint8_t* p = nullptr;
-        size_t n = 0;
-        if (r.read_bytes(&p, &n)) {
-          response->assign(p, p + n);
-          got = true;
-        }
-      } else {
-        r.skip(wt);
-      }
-    }
-    // Older CM builds send the service response directly instead of wrapping
-    // it in CMsgClientServiceMethodLegacyResponse.
-    if (!got && !saw_method_name && !pkt_body.empty()) {
-      response->assign(pkt_body.begin(), pkt_body.end());
-      got = true;
-    }
-    if (!got) {
+    if (!recv_emsg(147 /* ServiceMethodResponse */, &pkt_body, 12000, job)) {
       if (err) {
-        *err = "service response missing (eresult=" +
-               std::to_string(last_eresult) + ")";
+        if (last_has_eresult && last_eresult != 1)
+          *err = "service error (eresult=" + std::to_string(last_eresult) + ")";
+        else if (server_unavailable)
+          *err = "Steam CM unavailable";
+        else
+          *err = "service response timeout";
       }
       return false;
     }
-    return true;
+    return cm_unwrap_service_response(pkt_body.data(), pkt_body.size(), false,
+                                      last_eresult, last_has_eresult, response,
+                                      err);
   }
 
   bool dispatch_pkt(const std::vector<uint8_t>& pkt, uint32_t want_emsg,
-                    std::vector<uint8_t>* out_body) {
-    if (pkt.size() < 8) return false;
-    uint32_t raw_emsg = 0, hlen = 0;
-    std::memcpy(&raw_emsg, pkt.data(), 4);
-    std::memcpy(&hlen, pkt.data() + 4, 4);
-    if (8 + (size_t)hlen > pkt.size()) return false;
-    uint32_t emsg = raw_emsg & 0x7FFFFFFFu;
-    pb_reader hr{pkt.data() + 8, hlen};
-    uint32_t f, wt;
-    while (hr.next(&f, &wt)) {
-      if (f == 1 && wt == 1) {
-        uint64_t sid = 0;
-        hr.read_fixed64(&sid);
-        if (sid != 0) steamid = sid;
-      } else if (f == 2 && wt == 0) {
-        uint64_t s = 0;
-        hr.read_varint(&s);
-        if (s != 0) session_id = (uint32_t)s;
-      } else if (f == 13 && wt == 0) {
-        uint64_t e = 0;
-        hr.read_varint(&e);
-        last_eresult = (int32_t)e;
-      } else if (f == 12 && wt == 2) {
-        const uint8_t* np = nullptr;
-        size_t nl = 0;
-        if (hr.read_bytes(&np, &nl)) {
-          (void)np;
-          (void)nl;
-        }
-      } else {
-        hr.skip(wt);
+                    std::vector<uint8_t>* out_body, uint64_t want_job = 0) {
+    cm_packet_view view;
+    if (!cm_parse_packet_header(pkt.data(), pkt.size(), &view)) return false;
+    if (!view.is_proto) {
+      if (view.emsg == 5500 /* ClientServerUnavailable */) {
+        server_unavailable = true;
       }
+      return false;
     }
-    const uint8_t* b = pkt.data() + 8 + hlen;
-    size_t blen = pkt.size() - 8 - hlen;
-    if (emsg == 1 /* EMsgMulti */) {
-      pb_reader mr{b, blen};
+    if (view.steamid != 0) steamid = view.steamid;
+    if (view.has_session_id && view.session_id != 0) session_id = view.session_id;
+    if (view.has_eresult) {
+      last_eresult = view.eresult;
+      last_has_eresult = true;
+    }
+
+    if (view.emsg == 1 /* EMsgMulti */) {
+      pb_reader mr{view.body, view.body_len};
+      uint32_t f = 0, wt = 0;
       uint32_t uncomp_sz = 0;
       const uint8_t* payload = nullptr;
       size_t payload_len = 0;
@@ -1097,7 +721,7 @@ class cm_session : public std::enable_shared_from_this<cm_session> {
         } else if (f == 2 && wt == 2) {
           mr.read_bytes(&payload, &payload_len);
         } else {
-          mr.skip(wt);
+          if (!mr.skip(wt)) break;
         }
       }
       std::vector<uint8_t> flat;
@@ -1111,38 +735,25 @@ class cm_session : public std::enable_shared_from_this<cm_session> {
         uint32_t sub_len = 0;
         std::memcpy(&sub_len, flat.data() + off, 4);
         off += 4;
-        if (off + sub_len > flat.size()) break;
+        if (sub_len > flat.size() - off) break;
         std::vector<uint8_t> sub(flat.begin() + off, flat.begin() + off + sub_len);
         off += sub_len;
-        if (dispatch_pkt(sub, want_emsg, out_body)) return true;
+        if (dispatch_pkt(sub, want_emsg, out_body, want_job)) return true;
       }
       return false;
     }
-    if (emsg == want_emsg) {
-      out_body->assign(b, b + blen);
+    if (on_packet) on_packet(view);
+    if (want_emsg != 0 && view.emsg == want_emsg) {
+      if (want_job != 0 && view.jobid_target != 0 && view.jobid_target != want_job)
+        return false;
+      out_body->assign(view.body, view.body + view.body_len);
       return true;
     }
     return false;
   }
 };
 
-struct depot_chunk_t {
-  uint8_t sha[20];
-  uint32_t crc = 0;      // Adler-32 of the decompressed bytes (zero seed)
-  uint64_t offset = 0;
-  uint32_t cb_orig = 0;
-  uint32_t cb_comp = 0;
-};
-
-struct depot_file_t {
-  std::string filename;
-  uint64_t size = 0;
-  uint32_t flags = 0;
-  std::vector<depot_chunk_t> chunks;
-};
-
-constexpr uint32_t kDepotDirectory = 0x40;
-constexpr uint32_t kDepotSymlink = 0x200;
+#include "steam_social.inl"
 
 struct depot_download_t {
   uint32_t id = 0;
@@ -1151,147 +762,18 @@ struct depot_download_t {
   std::vector<depot_file_t> files;
 };
 
-bool depot_file_has_complete_chunks(depot_file_t* file) {
-  std::sort(file->chunks.begin(), file->chunks.end(), [](const auto& a, const auto& b) {
-    return a.offset < b.offset;
-  });
-  uint64_t size = 0;
-  for (const auto& chunk : file->chunks) {
-    if (chunk.offset != size || chunk.cb_orig == 0 || chunk.cb_orig > file->size - size)
-      return false;
-    size += chunk.cb_orig;
-  }
-  return size == file->size && size <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
-}
-
 bool parse_manifest_blob(const std::vector<uint8_t>& blob,
                          const uint8_t depot_key[32],
                          std::vector<depot_file_t>* files, std::string* err) {
-  std::vector<uint8_t> inner;
-  if (blob.size() >= 2 && blob[0] == 'P' && blob[1] == 'K') {
-    if (!decompress_steam_payload(blob.data(), blob.size(), 0, &inner, err))
-      return false;
-  } else {
-    inner = blob;
-  }
-  // Valve manifest container: magic(4) + len(4) + bytes
-  const uint8_t* payload = nullptr;
-  size_t payload_len = 0;
-  bool filenames_encrypted = false;
-  size_t off = 0;
-  while (off + 8 <= inner.size()) {
-    uint32_t magic = 0, blen = 0;
-    std::memcpy(&magic, inner.data() + off, 4);
-    std::memcpy(&blen, inner.data() + off + 4, 4);
-    off += 8;
-    if (magic == 0x32C415ABu) break; // EOF
-    if (off + blen > inner.size()) break;
-    if (magic == 0x71F617D0u) {
-      payload = inner.data() + off;
-      payload_len = blen;
-    } else if (magic == 0x1F4812BEu) {
-      pb_reader mr{inner.data() + off, blen};
-      uint32_t f, wt;
-      while (mr.next(&f, &wt)) {
-        if (f == 4 && wt == 0) {
-          uint64_t v = 0;
-          mr.read_varint(&v);
-          filenames_encrypted = (v != 0);
-        } else {
-          mr.skip(wt);
-        }
-      }
-    }
-    off += blen;
-  }
-  if (!payload || payload_len == 0) {
-    if (err) *err = "manifest missing protobuf payload";
-    return false;
-  }
-
-  pb_reader pr{payload, payload_len};
-  uint32_t f, wt;
-  while (pr.next(&f, &wt)) {
-    if (f == 1 && wt == 2) {
-      const uint8_t* fp = nullptr;
-      size_t fl = 0;
-      if (!pr.read_bytes(&fp, &fl)) break;
-      pb_reader fr{fp, fl};
-      depot_file_t df;
-      uint32_t ff, fwt;
-      while (fr.next(&ff, &fwt)) {
-        if (ff == 1 && fwt == 2) {
-          const uint8_t* sp = nullptr;
-          size_t sl = 0;
-          fr.read_bytes(&sp, &sl);
-          df.filename.assign((const char*)sp, sl);
-        } else if (ff == 2 && fwt == 0) {
-          fr.read_varint(&df.size);
-        } else if (ff == 3 && fwt == 0) {
-          uint64_t v = 0;
-          fr.read_varint(&v);
-          df.flags = (uint32_t)v;
-        } else if (ff == 6 && fwt == 2) {
-          const uint8_t* cp = nullptr;
-          size_t cl = 0;
-          fr.read_bytes(&cp, &cl);
-          pb_reader cr{cp, cl};
-          depot_chunk_t ck{};
-          uint32_t cf, cwt;
-          while (cr.next(&cf, &cwt)) {
-            if (cf == 1 && cwt == 2) {
-              const uint8_t* shp = nullptr;
-              size_t shl = 0;
-              cr.read_bytes(&shp, &shl);
-              if (shl == 20) std::memcpy(ck.sha, shp, 20);
-            } else if (cf == 2 && cwt == 5) {
-              uint32_t v = 0;
-              cr.read_fixed32(&v);
-              ck.crc = v;
-            } else if (cf == 3 && cwt == 0) {
-              cr.read_varint(&ck.offset);
-            } else if (cf == 4 && cwt == 0) {
-              uint64_t v = 0;
-              cr.read_varint(&v);
-              ck.cb_orig = (uint32_t)v;
-            } else if (cf == 5 && cwt == 0) {
-              uint64_t v = 0;
-              cr.read_varint(&v);
-              ck.cb_comp = (uint32_t)v;
-            } else {
-              cr.skip(cwt);
-            }
-          }
-          df.chunks.push_back(ck);
-        } else {
-          fr.skip(fwt);
-        }
-      }
-      if (filenames_encrypted && !df.filename.empty()) {
-        auto enc = b64_decode(df.filename);
-        std::vector<uint8_t> dec;
-        if (!bcrypt_aes256_decrypt_steam(enc.data(), enc.size(), depot_key, &dec)) {
-          if (err) *err = "could not decrypt manifest path";
-          return false;
-        }
-        while (!dec.empty() && dec.back() == 0) dec.pop_back();
-        df.filename.assign(dec.begin(), dec.end());
-      }
-      if (!trt_steam_normalize_content_path(df.filename, &df.filename)) {
-        if (err) *err = "invalid relative depot path";
-        return false;
-      }
-      const auto key = trt_steam_depot_path_key(df.filename);
-      if (key == ".tiramisu" || key.compare(0, 10, ".tiramisu\\") == 0) {
-        if (err) *err = "depot tries to write Tiramisu's install metadata";
-        return false;
-      }
-      files->push_back(std::move(df));
-    } else {
-      pr.skip(wt);
-    }
-  }
-  return !files->empty();
+  auto unzip = [](const uint8_t* raw, size_t len, std::vector<uint8_t>* out,
+                  std::string* uerr) -> bool {
+    return decompress_steam_payload(raw, len, 0, out, uerr);
+  };
+  auto dec = [](const uint8_t* cipher, size_t len, const uint8_t key[32],
+                std::vector<uint8_t>* plain) -> bool {
+    return bcrypt_aes256_decrypt_steam(cipher, len, key, plain);
+  };
+  return parse_manifest_blob_core(blob, depot_key, dec, unzip, files, err);
 }
 
 void scan_installed_into_items(const std::string& games_dir,
@@ -1366,6 +848,7 @@ void scan_installed_into_items(const std::string& games_dir,
 }
 
 void fetch_remote_account_data(std::function<void()> on_library_updated) {
+  ensure_winrt_mta();
   std::string refresh_tok, access_tok, games_dir, state_dir;
   uint64_t sid = 0, generation = 0;
   std::string acct_name;
@@ -1379,9 +862,20 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
     games_dir = g_games_dir;
     state_dir = g_state_dir;
   }
-  if (sid == 0 && refresh_tok.empty()) return;
+  if (sid == 0 || refresh_tok.empty()) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (generation != g_account_generation) return;
+    scan_installed_into_items(games_dir, &g_items);
+    if (sid != 0 && refresh_tok.empty()) {
+      g_acct.signed_in = false;
+      g_acct.status_line = "Steam session expired — press Y to sign in with QR";
+    }
+    return;
+  }
 
   // Refresh access token via protobuf GenerateAccessTokenForApp/v1 if needed
+  std::string refresh_err;
+  int32_t refresh_eresult = 1;
   auto refresh_access_token = [&]() -> bool {
     if (refresh_tok.empty() || sid == 0) return false;
     pb_writer req;
@@ -1390,10 +884,20 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
     req.write_uint32(3, 0);  // renewal_type = k_ETokenRenewalType_None
     std::vector<uint8_t> resp;
     std::string err;
+    int32_t eresult = 1;
     if (!http_post_protobuf_steam(
             "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/",
-            req.buf, &resp, &err)) {
-      log_line(("steam: GenerateAccessTokenForApp failed: " + err).c_str());
+            req.buf, &resp, &err, &eresult)) {
+      refresh_err = err;
+      refresh_eresult = eresult;
+      log_line(("steam: GenerateAccessTokenForApp failed: " + err +
+                " (eresult=" + std::to_string(eresult) + ")").c_str());
+      return false;
+    }
+    if (eresult != 1) {
+      refresh_eresult = eresult;
+      refresh_err = "eresult=" + std::to_string(eresult);
+      log_line(("steam: GenerateAccessTokenForApp denied (" + refresh_err + ")").c_str());
       return false;
     }
     pb_reader rd{resp.data(), resp.size()};
@@ -1410,7 +914,10 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
         rd.skip(wt);
       }
     }
-    if (new_acc.empty()) return false;
+    if (new_acc.empty()) {
+      refresh_err = "empty access token";
+      return false;
+    }
     access_tok = new_acc;
     if (!new_ref.empty()) refresh_tok = new_ref;
     std::lock_guard<std::mutex> lk(g_mu);
@@ -1422,29 +929,120 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
     log_line("steam: refreshed access_token via protobuf GenerateAccessTokenForApp");
     return true;
   };
-  if (access_tok.empty()) refresh_access_token();
+  if (access_tok.empty() ||
+      steam_is_jwt_expired(access_tok, static_cast<int64_t>(time(nullptr)))) {
+    refresh_access_token();
+  }
 
-  // 1) Player summary (public Steam persona)
+  // 1) Player summary (OAuth / PlayerLinkDetails / public XML fallback)
   std::string persona = acct_name;
-  {
-    std::string resp, err;
-    std::string url =
-        "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?steamids=" +
-        std::to_string(sid) +
-        (access_tok.empty() ? "" : "&access_token=" + access_tok);
-    if (http_get_text(url, &resp, &err)) {
-      try {
-        auto j = winrt::Windows::Data::Json::JsonObject::Parse(
-            winrt::hstring(u8to16(resp)));
-        auto players =
-            j.GetNamedObject(L"response").GetNamedArray(L"players");
-        if (players.Size() > 0) {
-          auto p0 = players.GetObjectAt(0);
-          if (p0.HasKey(L"personaname")) {
-            persona = u16to8(std::wstring(p0.GetNamedString(L"personaname").c_str()));
+  auto parse_player_summaries = [&](const std::string& resp) -> std::vector<trt_steam_friend_info> {
+    std::vector<trt_steam_friend_info> out;
+    try {
+      auto j = winrt::Windows::Data::Json::JsonObject::Parse(winrt::hstring(u8to16(resp)));
+      winrt::Windows::Data::Json::JsonArray players{nullptr};
+      if (j.HasKey(L"players")) {
+        players = j.GetNamedArray(L"players");
+      } else if (j.HasKey(L"response")) {
+        auto r = j.GetNamedObject(L"response");
+        if (r.HasKey(L"players")) players = r.GetNamedArray(L"players");
+      }
+      if (players) {
+        for (uint32_t i = 0; i < players.Size() && out.size() < 64; ++i) {
+          auto p = players.GetObjectAt(i);
+          trt_steam_friend_info fi{};
+          if (p.HasKey(L"steamid")) {
+            fi.steam_id = strtoull(
+                u16to8(std::wstring(p.GetNamedString(L"steamid").c_str())).c_str(),
+                nullptr, 10);
+          }
+          if (p.HasKey(L"personaname")) {
+            std::string fn = u16to8(std::wstring(p.GetNamedString(L"personaname").c_str()));
+            snprintf(fi.persona, sizeof(fi.persona), "%s", fn.c_str());
+          }
+          fi.state = p.HasKey(L"personastate") ? (int)p.GetNamedNumber(L"personastate") : 0;
+          if (p.HasKey(L"gameextrainfo")) {
+            std::string gn = u16to8(std::wstring(p.GetNamedString(L"gameextrainfo").c_str()));
+            snprintf(fi.game_name, sizeof(fi.game_name), "%s", gn.c_str());
+            fi.state = 6;
+          }
+          if (fi.steam_id != 0 || fi.persona[0]) out.push_back(fi);
+        }
+      }
+    } catch (...) {
+    }
+    return out;
+  };
+  auto parse_link_details = [&](const std::string& resp) -> std::vector<trt_steam_friend_info> {
+    std::vector<trt_steam_friend_info> out;
+    try {
+      auto j = winrt::Windows::Data::Json::JsonObject::Parse(winrt::hstring(u8to16(resp)));
+      if (!j.HasKey(L"response")) return out;
+      auto r = j.GetNamedObject(L"response");
+      if (!r.HasKey(L"accounts")) return out;
+      auto accts = r.GetNamedArray(L"accounts");
+      for (uint32_t i = 0; i < accts.Size() && out.size() < 64; ++i) {
+        auto a = accts.GetObjectAt(i);
+        trt_steam_friend_info fi{};
+        if (a.HasKey(L"public_data")) {
+          auto pd = a.GetNamedObject(L"public_data");
+          if (pd.HasKey(L"steamid")) {
+            fi.steam_id = strtoull(
+                u16to8(std::wstring(pd.GetNamedString(L"steamid").c_str())).c_str(),
+                nullptr, 10);
+          }
+          if (pd.HasKey(L"persona_name")) {
+            std::string fn = u16to8(std::wstring(pd.GetNamedString(L"persona_name").c_str()));
+            snprintf(fi.persona, sizeof(fi.persona), "%s", fn.c_str());
           }
         }
-      } catch (...) {
+        if (a.HasKey(L"private_data")) {
+          auto pr = a.GetNamedObject(L"private_data");
+          if (pr.HasKey(L"persona_state")) {
+            fi.state = (int)pr.GetNamedNumber(L"persona_state");
+          }
+        }
+        if (fi.steam_id != 0 || fi.persona[0]) out.push_back(fi);
+      }
+    } catch (...) {
+    }
+    return out;
+  };
+  if (!access_tok.empty()) {
+    std::string resp, err;
+    const std::string esc_tok = u16to8(uri_escape(u8to16(access_tok)));
+    std::vector<trt_steam_friend_info> self_sum;
+    if (http_get_text(
+            "https://api.steampowered.com/ISteamUserOAuth/GetUserSummaries/v1/?access_token=" +
+                esc_tok + "&steamids=" + std::to_string(sid),
+            &resp, &err)) {
+      self_sum = parse_player_summaries(resp);
+    }
+    if (self_sum.empty() &&
+        http_get_text(
+            "https://api.steampowered.com/IPlayerService/GetPlayerLinkDetails/v1/?access_token=" +
+                esc_tok + "&steamids[0]=" + std::to_string(sid),
+            &resp, &err)) {
+      self_sum = parse_link_details(resp);
+    }
+    if (!self_sum.empty() && self_sum[0].persona[0]) {
+      persona = self_sum[0].persona;
+    }
+  }
+  if (persona.empty() || persona == acct_name) {
+    std::string xml, xerr;
+    if (http_get_text("https://steamcommunity.com/profiles/" + std::to_string(sid) + "/?xml=1",
+                      &xml, &xerr)) {
+      const size_t open = xml.find("<steamID>");
+      const size_t close = open == std::string::npos ? std::string::npos
+                                                     : xml.find("</steamID>", open);
+      if (open != std::string::npos && close != std::string::npos) {
+        std::string name = xml.substr(open + 9, close - (open + 9));
+        if (name.rfind("<![CDATA[", 0) == 0 && name.size() >= 12 &&
+            name.compare(name.size() - 3, 3, "]]>") == 0) {
+          name = name.substr(9, name.size() - 12);
+        }
+        if (!name.empty()) persona = name;
       }
     }
   }
@@ -1460,23 +1058,31 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
 
   // 2) Owned Games (requires valid access_token; auto-refresh & retry once if stale)
   std::vector<steam_library_item> fetched_items;
+  bool owned_ok = false;
+  std::string owned_err;
+  if (access_tok.empty()) {
+    owned_err = refresh_err.empty() ? "access token unavailable" : ("session refresh failed: " + refresh_err);
+  }
   for (int attempt = 0; attempt < 2 && !access_tok.empty(); ++attempt) {
     std::string resp, err;
     std::string url =
         "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?"
         "access_token=" +
-        access_tok + "&steamid=" + std::to_string(sid) +
+        u16to8(uri_escape(u8to16(access_tok))) + "&steamid=" + std::to_string(sid) +
         "&include_appinfo=1&include_played_free_games=1&include_free_sub=1"
         "&skip_unvetted_apps=false";
     if (!http_get_text(url, &resp, &err)) {
-      log_line(("steam: GetOwnedGames failed (" + err + "), retrying token refresh").c_str());
+      owned_err = err;
+      log_line(("steam: GetOwnedGames failed (" + err + ")").c_str());
       if (attempt == 0 && refresh_access_token()) continue;
+      if (!refresh_err.empty()) owned_err += " (" + refresh_err + ")";
       break;
     }
     try {
       auto j = winrt::Windows::Data::Json::JsonObject::Parse(
           winrt::hstring(u8to16(resp)));
       auto r = j.GetNamedObject(L"response");
+      owned_ok = true;
       if (r.HasKey(L"games")) {
         auto games = r.GetNamedArray(L"games");
         for (uint32_t i = 0; i < games.Size(); ++i) {
@@ -1506,63 +1112,66 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
         log_line("steam: GetOwnedGames returned empty response.games");
       }
     } catch (...) {
+      owned_err = "GetOwnedGames JSON parse failed";
       log_line("steam: GetOwnedGames JSON parse exception");
     }
     break;
   }
 
-  // 3) Friends List + Friend Summaries
+  // 3) Friends List + Friend Summaries (OAuth endpoints; no WebAPI key required)
   if (!access_tok.empty()) {
     std::string resp, err;
+    const std::string esc_tok = u16to8(uri_escape(u8to16(access_tok)));
     std::string url =
-        "https://api.steampowered.com/ISteamUser/GetFriendList/v1/?"
+        "https://api.steampowered.com/ISteamUserOAuth/GetFriendList/v1/?"
         "access_token=" +
-        access_tok + "&steamid=" + std::to_string(sid) + "&relationship=friend";
+        esc_tok + "&steamid=" + std::to_string(sid) + "&relationship=friend";
     if (http_get_text(url, &resp, &err)) {
       try {
         auto j = winrt::Windows::Data::Json::JsonObject::Parse(
             winrt::hstring(u8to16(resp)));
-        auto fl = j.GetNamedObject(L"friendslist").GetNamedArray(L"friends");
-        std::string ids_csv;
-        uint32_t n = std::min<uint32_t>(fl.Size(), 32);
-        for (uint32_t i = 0; i < n; ++i) {
-          auto fo = fl.GetObjectAt(i);
-          if (i > 0) ids_csv += ',';
-          ids_csv += u16to8(std::wstring(fo.GetNamedString(L"steamid").c_str()));
+        winrt::Windows::Data::Json::JsonArray fl{nullptr};
+        if (j.HasKey(L"friends")) {
+          fl = j.GetNamedArray(L"friends");
+        } else if (j.HasKey(L"friendslist")) {
+          auto flobj = j.GetNamedObject(L"friendslist");
+          if (flobj.HasKey(L"friends")) fl = flobj.GetNamedArray(L"friends");
         }
-        if (!ids_csv.empty()) {
-          std::string sresp, serr;
-          std::string surl =
-              "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?"
-              "access_token=" +
-              access_tok + "&steamids=" + ids_csv;
-          if (http_get_text(surl, &sresp, &serr)) {
-            auto sj = winrt::Windows::Data::Json::JsonObject::Parse(
-                winrt::hstring(u8to16(sresp)));
-            auto players =
-                sj.GetNamedObject(L"response").GetNamedArray(L"players");
-            std::vector<trt_steam_friend_info> finfos;
-            for (uint32_t i = 0; i < players.Size() && finfos.size() < 64; ++i) {
-              auto p = players.GetObjectAt(i);
-              trt_steam_friend_info fi{};
-              fi.steam_id = strtoull(
-                  u16to8(std::wstring(p.GetNamedString(L"steamid").c_str()))
-                      .c_str(),
-                  nullptr, 10);
-              std::string fn = u16to8(
-                  std::wstring(p.GetNamedString(L"personaname").c_str()));
-              snprintf(fi.persona, sizeof(fi.persona), "%s", fn.c_str());
-              fi.state = p.HasKey(L"personastate")
-                             ? (int)p.GetNamedNumber(L"personastate")
-                             : 0;
-              if (p.HasKey(L"gameextrainfo")) {
-                std::string gn = u16to8(
-                    std::wstring(p.GetNamedString(L"gameextrainfo").c_str()));
-                snprintf(fi.game_name, sizeof(fi.game_name), "%s", gn.c_str());
-                fi.state = 6;
-              }
-              finfos.push_back(fi);
+        std::vector<std::string> friend_ids;
+        if (fl) {
+          uint32_t n = std::min<uint32_t>(fl.Size(), 32);
+          for (uint32_t i = 0; i < n; ++i) {
+            auto fo = fl.GetObjectAt(i);
+            if (fo.HasKey(L"steamid")) {
+              friend_ids.push_back(
+                  u16to8(std::wstring(fo.GetNamedString(L"steamid").c_str())));
             }
+          }
+        }
+        if (!friend_ids.empty()) {
+          std::string ids_csv;
+          std::string link_qs;
+          for (size_t i = 0; i < friend_ids.size(); ++i) {
+            if (i > 0) ids_csv += ',';
+            ids_csv += friend_ids[i];
+            link_qs += "&steamids[" + std::to_string(i) + "]=" + friend_ids[i];
+          }
+          std::string sresp, serr;
+          std::vector<trt_steam_friend_info> finfos;
+          if (http_get_text(
+                  "https://api.steampowered.com/ISteamUserOAuth/GetUserSummaries/v1/?access_token=" +
+                      esc_tok + "&steamids=" + ids_csv,
+                  &sresp, &serr)) {
+            finfos = parse_player_summaries(sresp);
+          }
+          if (finfos.empty() &&
+              http_get_text(
+                  "https://api.steampowered.com/IPlayerService/GetPlayerLinkDetails/v1/?access_token=" +
+                      esc_tok + link_qs,
+                  &sresp, &serr)) {
+            finfos = parse_link_details(sresp);
+          }
+          if (!finfos.empty()) {
             // Sort online/in-game friends first
             std::sort(finfos.begin(), finfos.end(),
                       [](const trt_steam_friend_info& a,
@@ -1578,6 +1187,8 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
         }
       } catch (...) {
       }
+    } else {
+      log_line(("steam: GetFriendList failed (" + err + ")").c_str());
     }
   }
 
@@ -1585,24 +1196,35 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
     std::lock_guard<std::mutex> lk(g_mu);
     if (generation != g_account_generation) return;
     scan_installed_into_items(games_dir, &fetched_items);
-    if (!fetched_items.empty()) {
+    if (!fetched_items.empty() || owned_ok) {
       if (g_active_download) {
         const auto active = std::find_if(g_items.begin(), g_items.end(),
             [](const auto& item) { return item.app_id == g_active_download; });
         const auto fresh = std::find_if(fetched_items.begin(), fetched_items.end(),
             [](const auto& item) { return item.app_id == g_active_download; });
         if (active != g_items.end() && fresh != fetched_items.end()) {
+          fresh->downloading = active->downloading;
           fresh->download_pct = active->download_pct;
           fresh->status_text = active->status_text;
         }
       }
       g_items = std::move(fetched_items);
+    } else {
+      scan_installed_into_items(games_dir, &g_items);
     }
-    else scan_installed_into_items(games_dir, &g_items);
-    g_acct.status_line = "steam: signed in as " +
-                         (g_acct.persona.empty() ? g_acct.account_name
-                                                 : g_acct.persona) +
-                         " (" + std::to_string(g_items.size()) + " titles)";
+    if (!owned_ok && !owned_err.empty()) {
+      if (refresh_eresult == 5 || refresh_eresult == 15 || refresh_eresult == 17 ||
+          refresh_eresult == 42 || owned_err.find("HTTP 401") != std::string::npos) {
+        g_acct.status_line = "Steam session expired — press Y to re-link with QR";
+      } else {
+        g_acct.status_line = "Steam library sync failed (" + owned_err + ")";
+      }
+    } else {
+      g_acct.status_line = "steam: signed in as " +
+                           (g_acct.persona.empty() ? g_acct.account_name
+                                                   : g_acct.persona) +
+                           " (" + std::to_string(g_items.size()) + " titles)";
+    }
   }
   if (on_library_updated) on_library_updated();
 }
@@ -1677,8 +1299,8 @@ void steam_client_init(const std::string& state_dir,
     if (g_acct.steamid64 != 0 || !g_refresh_token.empty()) {
       if (g_acct.steamid64 == 0)
         g_acct.steamid64 = extract_steamid_from_jwt(g_refresh_token);
-      g_acct.signed_in = (g_acct.steamid64 != 0);
-      if (g_acct.signed_in) {
+      if (g_acct.steamid64 != 0 && !g_refresh_token.empty()) {
+        g_acct.signed_in = true;
         trt_steam_set_identity(std::to_string(g_acct.steamid64).c_str(),
                                g_acct.persona.empty() ? g_acct.account_name.c_str()
                                                       : g_acct.persona.c_str());
@@ -1686,6 +1308,9 @@ void steam_client_init(const std::string& state_dir,
                              (g_acct.persona.empty() ? std::to_string(g_acct.steamid64)
                                                      : g_acct.persona);
         do_refresh = true;
+      } else if (g_acct.steamid64 != 0) {
+        g_acct.signed_in = false;
+        g_acct.status_line = "Steam session expired — press Y to sign in with QR";
       }
     }
   }
@@ -1697,6 +1322,7 @@ void steam_client_init(const std::string& state_dir,
 void steam_client_sign_out() {
   std::lock_guard<std::mutex> lk(g_mu);
   ++g_account_generation;
+  g_social = {};
   g_download_queue.clear();
   if (g_active_download && !g_install_committed) g_cancel_download = true;
   DeleteFileA(token_file_path(g_state_dir).c_str());
@@ -1716,10 +1342,58 @@ void steam_client_rescan_local() {
   scan_installed_into_items(g_games_dir, &g_items);
 }
 
+void steam_client_tick_social() {
+  uint64_t generation, account_id;
+  std::string account, token;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (!g_acct.signed_in || g_acct.busy || g_acct.account_name.empty() ||
+        g_refresh_token.empty() || g_social_running ||
+        (g_social_generation == g_account_generation &&
+         (g_social.needs_relink || GetTickCount64() < g_social_retry_after)))
+      return;
+    generation = g_account_generation;
+    account_id = g_acct.steamid64;
+    account = g_acct.account_name;
+    token = g_refresh_token;
+    if (g_social_generation != generation) g_social = {};
+    g_social_generation = generation;
+    g_social_running = true;
+    g_social.status = "Connecting to Steam friends…";
+  }
+  try {
+    std::thread(run_steam_social, generation, account_id,
+                std::move(account), std::move(token)).detach();
+  } catch (...) {
+    finish_steam_social(generation, "Could not start Steam friends session");
+  }
+}
+
+steam_social_snapshot steam_client_social() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (!g_acct.signed_in || g_social_generation != g_account_generation) return {};
+  return g_social;
+}
+
 void steam_client_refresh_remote(std::function<void()> on_library_updated) {
   std::thread([cb = std::move(on_library_updated)]() {
-    winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    fetch_remote_account_data(cb);
+    ensure_winrt_mta();
+    bool signed_in = false;
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      signed_in = g_acct.signed_in && g_acct.steamid64 != 0 && !g_refresh_token.empty();
+      if (!signed_in) {
+        scan_installed_into_items(g_games_dir, &g_items);
+        if (!g_acct.busy) {
+          g_acct.status_line = "Sign in with Steam QR (press Y) to load your library";
+        }
+      }
+    }
+    if (signed_in) {
+      fetch_remote_account_data(cb);
+    } else if (cb) {
+      cb();
+    }
   }).detach();
 }
 
@@ -1727,14 +1401,15 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
   uint64_t generation;
   {
     std::lock_guard<std::mutex> lk(g_mu);
-    if (g_acct.busy || g_acct.signed_in) return;
+    if (g_acct.busy) return;
     generation = ++g_account_generation;
     g_acct.busy = true;
+    g_acct.qr_url.clear();
     g_acct.status_line = "steam: requesting QR login challenge…";
   }
   std::thread([generation, cb = std::move(on_library_updated)]() {
     try {
-      winrt::init_apartment(winrt::apartment_type::multi_threaded);
+      ensure_winrt_mta();
 
       // CAuthentication_BeginAuthSessionViaQR_Request (binary protobuf)
       pb_writer dev;
@@ -1748,9 +1423,12 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
 
       std::vector<uint8_t> resp;
       std::string err;
+      int32_t begin_er = 1;
       if (!http_post_protobuf_steam(
               "https://api.steampowered.com/IAuthenticationService/BeginAuthSessionViaQR/v1/",
-              req.buf, &resp, &err)) {
+              req.buf, &resp, &err, &begin_er) ||
+          begin_er != 1) {
+        if (err.empty()) err = "eresult=" + std::to_string(begin_er);
         log_line(("steam: BeginAuthSessionViaQR failed: " + err).c_str());
         std::lock_guard<std::mutex> lk(g_mu);
         if (generation != g_account_generation) return;
@@ -1803,6 +1481,7 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
 
       const DWORD poll_ms =
           (DWORD)std::clamp((int)(interval_sec * 1000.0f), 3000, 7000);
+      int consecutive_errors = 0;
       for (int i = 0; i < 45; ++i) {
         Sleep(poll_ms);
         {
@@ -1814,10 +1493,32 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
         preq.write_bytes(2, request_id.data(), request_id.size());
         std::vector<uint8_t> presp;
         std::string perr;
+        int32_t per = 1;
         if (!http_post_protobuf_steam(
                 "https://api.steampowered.com/IAuthenticationService/PollAuthSessionStatus/v1/",
-                preq.buf, &presp, &perr)) {
+                preq.buf, &presp, &perr, &per)) {
+          if (++consecutive_errors >= 5) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (generation != g_account_generation) return;
+            g_acct.qr_url.clear();
+            g_acct.status_line = "Steam QR poll failed (" + perr + ") — press Y to retry";
+            g_acct.busy = false;
+            return;
+          }
           continue;
+        }
+        consecutive_errors = 0;
+        if (per == 42 || per == 27 || per == 15 || per == 8 || per == 5) {
+          std::lock_guard<std::mutex> lk(g_mu);
+          if (generation != g_account_generation) return;
+          g_acct.qr_url.clear();
+          g_acct.status_line =
+              (per == 15)
+                  ? "Steam QR sign-in denied on mobile app — press Y to retry"
+                  : "Steam QR expired (eresult=" + std::to_string(per) +
+                        ") — press Y to generate a new code";
+          g_acct.busy = false;
+          return;
         }
         uint64_t new_cid = 0;
         std::string new_url, ref, acc, aname;
@@ -1851,6 +1552,15 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
         if (!ref.empty()) {
           uint64_t sid = extract_steamid_from_jwt(acc.empty() ? ref : acc);
           if (sid == 0) sid = extract_steamid_from_jwt(ref);
+          if (sid == 0) {
+            log_line("steam: QR token missing SteamID subject");
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (generation != g_account_generation) return;
+            g_acct.qr_url.clear();
+            g_acct.status_line = "Steam token missing SteamID — press Y to retry";
+            g_acct.busy = false;
+            return;
+          }
           char okmsg[192];
           snprintf(okmsg, sizeof(okmsg),
                    "steam: signed in! account=%s steamid=%llu",
@@ -1863,8 +1573,8 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
             g_access_token = acc;
             g_acct.steamid64 = sid;
             g_acct.account_name = aname;
-            if (g_acct.persona.empty()) g_acct.persona = aname;
-            g_acct.signed_in = (sid != 0);
+            g_acct.persona = aname;
+            g_acct.signed_in = true;
             g_acct.qr_url.clear();
             g_acct.status_line = "Signed in — loading your Steam library…";
             save_credentials(g_state_dir, sid, aname, g_acct.persona, ref, acc);
@@ -1932,14 +1642,21 @@ static void finish_steam_download() {
 bool steam_client_download_app(uint32_t app_id, std::function<void()> on_complete) {
   {
     std::lock_guard<std::mutex> lock(g_mu);
-    if (!app_id || !g_acct.signed_in || g_refresh_token.empty()) return false;
+    if (!app_id) return false;
+    if (!g_acct.signed_in || g_refresh_token.empty()) {
+      g_acct.status_line = "Sign in with Steam QR (press Y) to install games";
+      return false;
+    }
     if (app_id == g_active_download || std::any_of(g_download_queue.begin(),
         g_download_queue.end(), [app_id](const auto& job) { return job.app_id == app_id; }))
       return true;  // repeat requests are idempotent
     const auto item = std::find_if(g_items.begin(), g_items.end(),
         [app_id](const auto& entry) { return entry.app_id == app_id; });
-    if (item == g_items.end() || item->installed ||
-        g_download_queue.size() >= k_max_queued_downloads) return false;
+    if (item == g_items.end() || item->installed) return false;
+    if (g_download_queue.size() >= k_max_queued_downloads) {
+      item->status_text = "Download queue full (32 max)";
+      return false;
+    }
     g_download_queue.push_back({app_id, std::move(on_complete)});
   }
   start_next_steam_download();
@@ -1999,6 +1716,11 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
     finish_steam_download();
     return;
   }
+  if (acct_name.empty()) {
+    set_item_state(false, 0.0f, "Steam account name missing — press Y to re-link QR");
+    finish_steam_download();
+    return;
+  }
   if (title.empty()) title = "SteamApp_" + std::to_string(app_id);
 
   set_item_state(true, 0.02f, "steam: connecting to CM servers…");
@@ -2011,143 +1733,55 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       set_item_state(false, 0.0f, status);
     };
     try {
-      winrt::init_apartment(winrt::apartment_type::multi_threaded);
+      ensure_winrt_mta();
 
-      // 1) Fetch WebSocket CM servers
-      std::vector<std::string> cm_hosts;
-      {
-        std::string resp, err;
-        if (http_get_text(
-                "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&cellid=0",
-                &resp, &err)) {
-          try {
-            auto j = winrt::Windows::Data::Json::JsonObject::Parse(
-                winrt::hstring(u8to16(resp)));
-            auto sl =
-                j.GetNamedObject(L"response").GetNamedArray(L"serverlist");
-            for (uint32_t i = 0; i < sl.Size() && cm_hosts.size() < 6; ++i) {
-              auto s = sl.GetObjectAt(i);
-              if (s.HasKey(L"endpoint")) {
-                cm_hosts.push_back(
-                    u16to8(std::wstring(s.GetNamedString(L"endpoint").c_str())));
-              }
-            }
-          } catch (...) {
-          }
-        }
-      }
-      if (cm_hosts.empty()) {
-        return fail("no Steam CM WebSocket servers available");
-      }
-
-      // 2) Connect CM WebSocket
-      auto cm = std::make_shared<cm_session>();
-      bool connected = false;
       std::string cm_err;
-      for (const auto& h : cm_hosts) {
-        if (cm->connect(h, &cm_err)) {
-          connected = true;
-          break;
-        }
-      }
-      if (!connected) return fail("CM connect failed: " + cm_err);
-
-      // 3) ClientHello + ClientLogon
-      {
-        pb_writer hello;
-        hello.write_uint32(1, 65581); // protocol_version
-        cm->send_proto(9805 /* ClientHello */, {}, hello);
-
-        pb_writer logon;
-        logon.write_uint32(1, 65581);              // protocol_version
-        logon.write_uint32(5, 1771);               // client_package_version
-        logon.write_string(6, "english");          // client_language
-        logon.write_uint32(7, 16);                 // client_os_type = Win10/11
-        logon.write_string(50, acct_name);         // account_name
-        logon.write_string(96, "tiramisu-xbox");   // machine_name
-        logon.write_uint32(102, 1);                // supports_rate_limit_response
-        logon.write_string(108, ref_tok);          // access_token = refresh token
-        pb_writer hdr;
-        cm->steamid = sid;
-        cm->send_proto(5514 /* ClientLogon */, hdr, logon);
-
-        std::vector<uint8_t> resp;
-        if (!cm->recv_emsg(751 /* ClientLogOnResponse */, &resp)) {
-          return fail("Steam CM logon timeout");
-        }
-        uint32_t eresult = 0;
-        pb_reader lr{resp.data(), resp.size()};
-        uint32_t f, wt;
-        while (lr.next(&f, &wt)) {
-          if (f == 1 && wt == 0) {
-            uint64_t v = 0;
-            lr.read_varint(&v);
-            eresult = (uint32_t)v;
-          } else {
-            lr.skip(wt);
-          }
-        }
-        if (eresult != 1) {
-          return fail("Steam CM logon denied (eresult=" +
-                      std::to_string(eresult) + ")");
-        }
-      }
+      const auto cm = connect_steam_cm(sid, acct_name, ref_tok,
+                                      steam_download_cancelled, {}, cm_err);
+      if (!cm) return fail(cm_err);
 
       set_item_state(true, 0.06f, "steam: fetching Windows depot list…");
 
-      auto fetch_appinfo = [&](uint32_t info_app) -> std::string {
+      auto fetch_appinfo_once = [&](uint32_t info_app, uint64_t pics_token,
+                                    bool* out_missing_token) -> std::string {
+        if (out_missing_token) *out_missing_token = false;
         std::string appinfo_vdf;
         pb_writer app_msg;
         app_msg.write_uint32(1, info_app);
+        if (pics_token != 0) app_msg.write_uint64(2, pics_token);
         pb_writer req;
         // ClientPICSProductInfoRequest: field 2 is `apps` (field 1 is
         // `packages` per SteamKit's CMsgClientPICSProductInfoRequest).
         req.write_bytes(2, app_msg.buf.data(), app_msg.buf.size());
         // SteamKit sets SourceJobID on PICS requests; without it the CM
         // answers with the appid in unknown_appids instead of appinfo.
-        cm->send_proto(8903 /* ClientPICSProductInfoRequest */, {}, req, 1);
+        const uint64_t pjob = cm->job_seq++;
+        cm->send_proto(8903 /* ClientPICSProductInfoRequest */, {}, req, pjob);
 
         std::vector<uint8_t> resp;
-        if (!cm->recv_emsg(8904 /* ClientPICSProductInfoResponse */, &resp)) {
+        if (!cm->recv_emsg(8904 /* ClientPICSProductInfoResponse */, &resp, 12000, pjob)) {
           return {};
-        }
-        {
-          std::string hex;
-          char b[4];
-          for (size_t i = 0; i < resp.size() && i < 24; ++i) {
-            snprintf(b, sizeof(b), "%02x", resp[i]);
-            hex += b;
-          }
-          log_line(("steam_dl[" + std::to_string(info_app) +
-                    "]: PICS resp bytes=" + std::to_string(resp.size()) +
-                    " head=" + hex).c_str());
         }
         pb_reader rr{resp.data(), resp.size()};
         uint32_t f, wt;
         while (rr.next(&f, &wt)) {
-          log_line(("steam_dl[" + std::to_string(info_app) +
-                    "]: PICS field=" + std::to_string(f) +
-                    " wt=" + std::to_string(wt)).c_str());
           if (f == 1 && wt == 2) {
             const uint8_t* ap = nullptr;
             size_t al = 0;
             rr.read_bytes(&ap, &al);
-            log_line(("steam_dl[" + std::to_string(info_app) +
-                      "]: PICS app msg bytes=" + std::to_string(al)).c_str());
             pb_reader ar{ap, al};
             uint32_t af, awt;
             while (ar.next(&af, &awt)) {
-              // SteamKit response AppInfo: field 4 = sha, field 5 = buffer
-              // (the appinfo VDF). Older docs list it as field 6; accept both.
-              if ((af == 5 || af == 6) && awt == 2) {
+              if (af == 3 && awt == 0) {
+                uint64_t mt = 0;
+                if (ar.read_varint(&mt) && mt != 0 && out_missing_token)
+                  *out_missing_token = true;
+              } else if ((af == 5 || af == 6) && awt == 2) {
                 const uint8_t* bv = nullptr;
                 size_t bl = 0;
                 ar.read_bytes(&bv, &bl);
                 appinfo_vdf.assign((const char*)bv, bl);
               } else {
-                log_line(("steam_dl[" + std::to_string(info_app) +
-                          "]: PICS app field=" + std::to_string(af) +
-                          " wt=" + std::to_string(awt)).c_str());
                 ar.skip(awt);
               }
             }
@@ -2156,6 +1790,52 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
           }
         }
         return appinfo_vdf;
+      };
+
+      auto fetch_appinfo = [&](uint32_t info_app) -> std::string {
+        bool missing_tok = false;
+        std::string vdf = fetch_appinfo_once(info_app, 0, &missing_tok);
+        if (missing_tok) {
+          pb_writer treq;
+          treq.write_uint32(2, info_app);  // appids
+          const uint64_t tjob = cm->job_seq++;
+          cm->send_proto(8905 /* ClientPICSAccessTokenRequest */, {}, treq, tjob);
+          std::vector<uint8_t> tresp;
+          if (cm->recv_emsg(8906 /* ClientPICSAccessTokenResponse */, &tresp, 12000, tjob)) {
+            uint64_t tok = 0;
+            pb_reader tr{tresp.data(), tresp.size()};
+            uint32_t tf = 0, twt = 0;
+            while (tr.next(&tf, &twt)) {
+              if (tf == 2 && twt == 2) {  // app_access_tokens
+                const uint8_t* ep = nullptr;
+                size_t el = 0;
+                tr.read_bytes(&ep, &el);
+                pb_reader er{ep, el};
+                uint32_t ef = 0, ewt = 0;
+                uint32_t aid = 0;
+                uint64_t atok = 0;
+                while (er.next(&ef, &ewt)) {
+                  if (ef == 1 && ewt == 0) {
+                    uint64_t v = 0;
+                    if (er.read_varint(&v)) aid = (uint32_t)v;
+                  } else if (ef == 2 && ewt == 0) {
+                    er.read_varint(&atok);
+                  } else {
+                    er.skip(ewt);
+                  }
+                }
+                if (aid == info_app && atok != 0) tok = atok;
+              } else {
+                tr.skip(twt);
+              }
+            }
+            if (tok != 0) {
+              std::string tvdf = fetch_appinfo_once(info_app, tok, nullptr);
+              if (!tvdf.empty()) vdf = std::move(tvdf);
+            }
+          }
+        }
+        return vdf;
       };
 
       std::unordered_map<uint32_t, std::string> appinfo;
@@ -2179,20 +1859,31 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
                 winrt::hstring(u8to16(resp)));
             auto svs =
                 j.GetNamedObject(L"response").GetNamedArray(L"servers");
-            for (uint32_t i = 0; i < svs.Size() && cdn_hosts.size() < 4; ++i) {
+            std::vector<steam_cdn_server> candidates;
+            for (uint32_t i = 0; i < svs.Size(); ++i) {
               auto s = svs.GetObjectAt(i);
-              if (s.HasKey(L"host")) {
-                std::string h =
-                    u16to8(std::wstring(s.GetNamedString(L"host").c_str()));
-                std::string vh = h;
-                if (s.HasKey(L"vhost")) {
-                  vh = u16to8(
-                      std::wstring(s.GetNamedString(L"vhost").c_str()));
+              if (!s.HasKey(L"host")) continue;
+              steam_cdn_server cs;
+              cs.host = u16to8(std::wstring(s.GetNamedString(L"host").c_str()));
+              cs.vhost = s.HasKey(L"vhost")
+                             ? u16to8(std::wstring(s.GetNamedString(L"vhost").c_str()))
+                             : cs.host;
+              if (s.HasKey(L"type"))
+                cs.type = u16to8(std::wstring(s.GetNamedString(L"type").c_str()));
+              if (s.HasKey(L"https_support"))
+                cs.https_support = u16to8(
+                    std::wstring(s.GetNamedString(L"https_support").c_str()));
+              if (s.HasKey(L"weighted_load"))
+                cs.weighted_load = (int)s.GetNamedNumber(L"weighted_load");
+              if (s.HasKey(L"allowed_app_ids")) {
+                auto aa = s.GetNamedArray(L"allowed_app_ids");
+                for (uint32_t ai = 0; ai < aa.Size(); ++ai) {
+                  cs.allowed_app_ids.push_back((uint32_t)aa.GetNumberAt(ai));
                 }
-                cdn_hosts.push_back(h);
-                cdn_vhosts.push_back(vh);
               }
+              candidates.push_back(std::move(cs));
             }
+            select_cdn_servers(candidates, app_id, 6, &cdn_hosts, &cdn_vhosts);
           } catch (...) {
           }
         }
@@ -2213,52 +1904,66 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         // 5) Depot decryption key (proves ownership!)
         set_item_state(true, 0.10f, "steam: requesting depot license key…");
         {
-          pb_writer kreq;
-          kreq.write_uint32(1, depot_id);
-          kreq.write_uint32(2, app_id);
-          cm->send_proto(5438 /* ClientGetDepotDecryptionKey */, {}, kreq);
+          auto request_depot_key = [&](uint32_t key_app_id, uint32_t* out_eresult) -> bool {
+            *out_eresult = 2;
+            pb_writer kreq;
+            kreq.write_uint32(1, depot_id);
+            kreq.write_uint32(2, key_app_id);
+            cm->send_proto(5438 /* ClientGetDepotDecryptionKey */, {}, kreq);
 
-          std::vector<uint8_t> resp;
-          if (!cm->recv_emsg(5439 /* ClientGetDepotDecryptionKeyResponse */,
-                            &resp)) {
-            return fail_depot("depot decryption key timeout");
-          }
-          uint32_t eresult = 0;
-          uint32_t reply_depot = 0;
-          bool got_key = false;
-          pb_reader kr{resp.data(), resp.size()};
-          uint32_t f, wt;
-          while (kr.next(&f, &wt)) {
-            if (f == 1 && wt == 0) {
-              uint64_t v = 0;
-              kr.read_varint(&v);
-              eresult = (uint32_t)v;
-            } else if (f == 2 && wt == 0) {
-              uint64_t v = 0;
-              kr.read_varint(&v);
-              reply_depot = static_cast<uint32_t>(v);
-            } else if (f == 3 && wt == 2) {
-              const uint8_t* kp = nullptr;
-              size_t kl = 0;
-              kr.read_bytes(&kp, &kl);
-              if (kl == 32) {
-                std::memcpy(download.key.data(), kp, download.key.size());
-                got_key = true;
-              }
-            } else {
-              kr.skip(wt);
+            std::vector<uint8_t> resp;
+            if (!cm->recv_emsg(5439 /* ClientGetDepotDecryptionKeyResponse */,
+                               &resp)) {
+              return false;
             }
+            uint32_t reply_depot = 0;
+            bool got_key = false;
+            pb_reader kr{resp.data(), resp.size()};
+            uint32_t f, wt;
+            while (kr.next(&f, &wt)) {
+              if (f == 1 && wt == 0) {
+                uint64_t v = 0;
+                kr.read_varint(&v);
+                *out_eresult = (uint32_t)v;
+              } else if (f == 2 && wt == 0) {
+                uint64_t v = 0;
+                kr.read_varint(&v);
+                reply_depot = static_cast<uint32_t>(v);
+              } else if (f == 3 && wt == 2) {
+                const uint8_t* kp = nullptr;
+                size_t kl = 0;
+                kr.read_bytes(&kp, &kl);
+                if (kl == 32) {
+                  std::memcpy(download.key.data(), kp, download.key.size());
+                  got_key = true;
+                }
+              } else {
+                kr.skip(wt);
+              }
+            }
+            if (reply_depot && reply_depot != depot_id) {
+              *out_eresult = 2;
+              return false;
+            }
+            return (*out_eresult == 1 && got_key);
+          };
+
+          uint32_t eresult = 0;
+          bool key_ok = request_depot_key(app_id, &eresult);
+          if (!key_ok && depot.source_app != 0 && depot.source_app != app_id &&
+              (eresult == 15 || eresult == 24)) {
+            key_ok = request_depot_key(depot.source_app, &eresult);
           }
-          if (reply_depot && reply_depot != depot_id)
-            return fail_depot("Steam returned a key for a different depot");
-          if (eresult != 1 || !got_key) {
+          if (!key_ok) {
             if (depot.optional_dlc && (eresult == 15 || eresult == 24)) {
               log_line(("steam_dl: skipping unlicensed optional depot " +
                         std::to_string(depot_id)).c_str());
               continue;
             }
-            return fail_depot("Steam denied depot key (eresult=" +
-                              std::to_string(eresult) + ")");
+            return fail_depot(eresult == 2
+                                  ? "depot decryption key timeout"
+                                  : ("Steam denied depot key (eresult=" +
+                                     std::to_string(eresult) + ")"));
           }
         }
 
@@ -2285,9 +1990,9 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         const uint64_t manifest_id = depot.manifest;
         if (!manifest_id) return fail_depot("missing public manifest");
         // The manifest request code is granted by the CM against the logged-on
-        // session. The old WebAPI GET returned an empty code, which is why the
-        // CDN answered 401.
+        // session. Without it, SteamPipe CDN rejects manifest requests with 401.
         uint64_t manifest_code = 0;
+        std::string manifest_code_err;
         {
           pb_writer mreq;
           mreq.write_uint32(1, manifest_app);
@@ -2296,10 +2001,9 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
           // Public branch is represented by omitting app_branch; SteamKit
           // explicitly clears "public" because the CM expects it absent.
           std::vector<uint8_t> mresp;
-          std::string merr;
           if (cm->unified_call(
                   "ContentServerDirectory.GetManifestRequestCode#1", mreq,
-                  &mresp, &merr)) {
+                  &mresp, &manifest_code_err)) {
             pb_reader mr{mresp.data(), mresp.size()};
             uint32_t f = 0, wt = 0;
             while (mr.next(&f, &wt)) {
@@ -2313,8 +2017,11 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
             }
           } else {
             log_line(("steam_dl[" + std::to_string(app_id) +
-                      "]: manifest request code failed: " + merr)
+                      "]: manifest request code failed: " + manifest_code_err)
                          .c_str());
+            if (cm->last_has_eresult && cm->last_eresult == 15) {
+              return fail_depot("Steam denied manifest access (eresult=15)");
+            }
           }
         }
 
@@ -2376,7 +2083,12 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
           log_line(("steam_dl[" + std::to_string(app_id) + "]: manifest CDN try " +
                     cdn_hosts[hi] + " -> " + dl_err).c_str());
         }
-        if (manifest_blob.empty()) return fail_depot("manifest CDN failed: " + dl_err);
+        if (manifest_blob.empty()) {
+          if (manifest_code == 0 && !manifest_code_err.empty()) {
+            return fail_depot("manifest CDN failed (" + dl_err + "; " + manifest_code_err + ")");
+          }
+          return fail_depot("manifest CDN failed: " + dl_err);
+        }
 
         std::string perr;
         if (!parse_manifest_blob(manifest_blob, download.key.data(), &download.files, &perr)) {
@@ -2418,6 +2130,15 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       if (!total_bytes) return fail("the combined depots contain no game files");
 
       if (steam_download_cancelled()) return fail("Download cancelled");
+      {
+        ULARGE_INTEGER avail_bytes{}, total_disk{}, free_disk{};
+        if (GetDiskFreeSpaceExA(games_dir.c_str(), &avail_bytes, &total_disk, &free_disk) &&
+            avail_bytes.QuadPart < total_bytes) {
+          return fail("not enough free space on Xbox (need " +
+                      format_bytes(total_bytes) + ", " +
+                      format_bytes(avail_bytes.QuadPart) + " free)");
+        }
+      }
       std::string install_dir = games_dir + "\\" + sanitize_dirname(title);
       auto can_install_at = [app_id](const std::string& dir) {
         if (GetFileAttributesA(dir.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
@@ -2438,6 +2159,7 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       pending_file.close();
       if (!pending_file) return fail("could not mark Steam install in progress");
 
+      size_t preferred_cdn = 0;
       uint64_t done_bytes = 0;
       for (size_t depot_idx = 0; depot_idx < downloads.size(); ++depot_idx) {
         const auto& download = downloads[depot_idx];
@@ -2472,7 +2194,9 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
             std::vector<uint8_t> enc_chunk;
             std::string cerr;
             bool got = false;
-            for (size_t hi = 0; hi < cdn_hosts.size(); ++hi) {
+            const size_t nhosts = cdn_hosts.size();
+            for (size_t off = 0; off < nhosts * 2 && !got; ++off) {
+              const size_t hi = (preferred_cdn + off) % nhosts;
               std::string url = "https://" + cdn_vhosts[hi] + "/depot/" +
                                 std::to_string(depot_id) + "/chunk/" + hex_sha;
               if (hi < cdn_tokens.size() && !cdn_tokens[hi].empty()) {
@@ -2480,9 +2204,11 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
                        u16to8(uri_escape(u8to16(cdn_tokens[hi])));
               }
               if (http_get_bytes(url, &enc_chunk, &cerr)) {
+                preferred_cdn = hi;
                 got = true;
                 break;
               }
+              if (off + 1 == nhosts) Sleep(250);
             }
             if (!got) {
               return fail_depot("chunk CDN failed (" + std::string(hex_sha) + "): " +
@@ -2630,6 +2356,201 @@ std::vector<steam_library_item> steam_client_items() {
     }
   }
   return items;
+}
+
+namespace {
+
+void populate_store_items_with_owned(const std::vector<steam_store_entry>& parsed,
+                                     std::vector<steam_store_item>* out) {
+  out->clear();
+  const auto lib = steam_client_items();
+  std::unordered_map<uint32_t, const steam_library_item*> owned_map;
+  for (const auto& item : lib) owned_map[item.app_id] = &item;
+
+  out->reserve(parsed.size());
+  for (const auto& e : parsed) {
+    steam_store_item si;
+    si.app_id = e.app_id;
+    si.title = e.title;
+    si.price_str = e.price_str;
+    si.windows = e.windows;
+    si.controller_support = e.controller_support;
+    si.discounted = e.discounted;
+    si.discount_percent = e.discount_percent;
+    si.original_price_str = e.original_price_str;
+    si.short_description = e.short_description;
+    si.genres = e.genres;
+    auto found = owned_map.find(e.app_id);
+    if (found != owned_map.end()) {
+      const auto* owned = found->second;
+      si.owned = true;
+      si.installed = owned->installed;
+      si.downloading = owned->downloading;
+      si.queued = owned->queued;
+      si.download_pct = owned->download_pct;
+      si.status_text = owned->status_text;
+    }
+    out->push_back(std::move(si));
+  }
+}
+
+}  // namespace
+
+bool steam_client_search_store(const std::string& query,
+                               std::vector<steam_store_item>* out,
+                               std::string* err) {
+  if (!out) return false;
+  out->clear();
+  std::string trimmed = query;
+  while (!trimmed.empty() && std::isspace((unsigned char)trimmed.front()))
+    trimmed.erase(trimmed.begin());
+  while (!trimmed.empty() && std::isspace((unsigned char)trimmed.back()))
+    trimmed.pop_back();
+  if (trimmed.empty()) return true;
+
+  ensure_winrt_mta();
+  const std::string escaped = u16to8(uri_escape(u8to16(trimmed)));
+  std::string resp, http_err;
+  if (!http_get_text("https://store.steampowered.com/api/storesearch/?term=" +
+                         escaped + "&l=english&cc=US",
+                     &resp, &http_err)) {
+    if (err) *err = http_err;
+    return false;
+  }
+
+  std::vector<steam_store_entry> parsed;
+  std::string parse_err;
+  if (!parse_store_search_json(resp, &parsed, &parse_err)) {
+    if (err) *err = parse_err.empty() ? "Steam store response error" : parse_err;
+    return false;
+  }
+
+  // Fallback for direct numeric AppID lookups omitted by storesearch.
+  const bool all_digits = std::all_of(trimmed.begin(), trimmed.end(),
+                                      [](unsigned char c) { return std::isdigit(c); });
+  if (parsed.empty() && all_digits) {
+    const uint64_t appid_val = strtoull(trimmed.c_str(), nullptr, 10);
+    if (appid_val > 0 && appid_val <= UINT32_MAX) {
+      std::string ad_resp, ad_err;
+      if (http_get_text("https://store.steampowered.com/api/appdetails?appids=" +
+                            std::to_string(appid_val) + "&l=english&cc=US",
+                        &ad_resp, &ad_err)) {
+        steam_store_entry single;
+        if (parse_store_appdetails_json(ad_resp, (uint32_t)appid_val, &single)) {
+          parsed.push_back(std::move(single));
+        }
+      }
+    }
+  }
+
+  populate_store_items_with_owned(parsed, out);
+  return true;
+}
+
+bool steam_client_store_featured(int kind, std::vector<steam_store_item>& out,
+                                 std::string& err) {
+  out.clear();
+  err.clear();
+  if (kind < 0 || kind > 2) {
+    err = "Invalid store category";
+    return false;
+  }
+
+  static std::mutex s_feat_net_mu;
+  static std::mutex s_feat_cache_mu;
+  static bool s_feat_valid = false;
+  static std::chrono::steady_clock::time_point s_feat_at{};
+  static std::vector<steam_store_entry> s_feat_kinds[3];
+
+  const auto now = std::chrono::steady_clock::now();
+  {
+    std::lock_guard<std::mutex> lk(s_feat_cache_mu);
+    if (s_feat_valid && (now - s_feat_at) < std::chrono::minutes(10)) {
+      populate_store_items_with_owned(s_feat_kinds[kind], &out);
+      return true;
+    }
+  }
+
+  std::lock_guard<std::mutex> net_lk(s_feat_net_mu);
+  {
+    std::lock_guard<std::mutex> lk(s_feat_cache_mu);
+    const auto now2 = std::chrono::steady_clock::now();
+    if (s_feat_valid && (now2 - s_feat_at) < std::chrono::minutes(10)) {
+      populate_store_items_with_owned(s_feat_kinds[kind], &out);
+      return true;
+    }
+  }
+
+  ensure_winrt_mta();
+  std::string resp, http_err;
+  if (!http_get_text("https://store.steampowered.com/api/featuredcategories",
+                     &resp, &http_err)) {
+    err = http_err.empty() ? "Steam store request failed" : http_err;
+    return false;
+  }
+
+  std::vector<steam_store_entry> parsed_kinds[3];
+  std::string parse_err;
+  if (!parse_store_featured_json(resp, parsed_kinds, &parse_err)) {
+    err = parse_err.empty() ? "Steam store response error" : parse_err;
+    return false;
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(s_feat_cache_mu);
+    for (int i = 0; i < 3; ++i) s_feat_kinds[i] = std::move(parsed_kinds[i]);
+    s_feat_at = std::chrono::steady_clock::now();
+    s_feat_valid = true;
+    populate_store_items_with_owned(s_feat_kinds[kind], &out);
+  }
+  return true;
+}
+
+bool steam_client_app_details(uint32_t app_id, steam_store_item& out,
+                              std::string& err) {
+  out = {};
+  err.clear();
+  if (app_id == 0) {
+    err = "Invalid AppID";
+    return false;
+  }
+
+  static std::mutex s_ad_mu;
+  static std::unordered_map<uint32_t, steam_store_entry> s_ad_cache;
+
+  steam_store_entry entry;
+  bool cached = false;
+  {
+    std::lock_guard<std::mutex> lk(s_ad_mu);
+    auto it = s_ad_cache.find(app_id);
+    if (it != s_ad_cache.end()) {
+      entry = it->second;
+      cached = true;
+    }
+  }
+
+  if (!cached) {
+    ensure_winrt_mta();
+    std::string ad_resp, ad_err;
+    if (!http_get_text("https://store.steampowered.com/api/appdetails?appids=" +
+                           std::to_string(app_id) + "&l=english&cc=US",
+                       &ad_resp, &ad_err)) {
+      err = ad_err.empty() ? "Steam appdetails request failed" : ad_err;
+      return false;
+    }
+    if (!parse_store_appdetails_json(ad_resp, app_id, &entry)) {
+      err = "Steam appdetails unavailable";
+      return false;
+    }
+    std::lock_guard<std::mutex> lk(s_ad_mu);
+    s_ad_cache[app_id] = entry;
+  }
+
+  std::vector<steam_store_item> tmp;
+  populate_store_items_with_owned({entry}, &tmp);
+  if (tmp.empty()) return false;
+  out = std::move(tmp.front());
+  return true;
 }
 
 } // namespace longan

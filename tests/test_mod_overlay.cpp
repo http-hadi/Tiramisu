@@ -394,6 +394,8 @@ int main() {
     CHECK(longan::mod_mgr_arm_vfs(mgr_state, mgr_game, "DemoGame", false, true,
                                   "", "", &arm_sum) == 2,
           "mod_mgr_arm_vfs arms both enabled mods");
+    CHECK(arm_sum.find("armed 2 overlay(s) for DemoGame profile=default files=") == 0,
+          "mod_mgr_arm_vfs summary matches expected log format");
     auto whero = u16_lit("Z:\\textures\\hero.png");
     CHECK(trt_vfs_resolve_utf16(whero.data(), out, sizeof(out)) == 0 &&
               read_test_file(out) == "HERO_TEX_V2",
@@ -402,6 +404,114 @@ int main() {
     CHECK(trt_vfs_resolve_utf16(wuepak.data(), out, sizeof(out)) == 0 &&
               read_test_file(out) == "FAKE_UE_PAK",
           "Root-loose Unreal .pak auto-maps to MyUE/Content/Paks/~mods");
+
+    // Multi-mod stacked Unreal .pak redirects: second loose .pak mod must also resolve & enumerate
+    std::string zip3 = test_root + "/ue_pak_extra.zip";
+    mz_zip_archive za3{};
+    mz_zip_writer_init_file(&za3, zip3.c_str(), 0);
+    mz_zip_writer_add_mem(&za3, "ExtraContent_P.pak", "EXTRA_UE_PAK", 12,
+                          MZ_DEFAULT_COMPRESSION);
+    mz_zip_writer_finalize_archive(&za3);
+    mz_zip_writer_end(&za3);
+    CHECK(longan::mod_mgr_install_zip(mgr_state, mgr_game, "DemoGame",
+                                      "ExtraPak", zip3, &znote),
+          "mod_mgr_install_zip installs second loose Unreal .pak mod");
+    CHECK(longan::mod_mgr_arm_vfs(mgr_state, mgr_game, "DemoGame", false, true,
+                                  "", "", &arm_sum) == 3,
+          "mod_mgr_arm_vfs arms all 3 enabled mods");
+    auto wuepak2 = u16_lit("Z:\\MyUE\\Content\\Paks\\~mods\\ExtraContent_P.pak");
+    CHECK(trt_vfs_resolve_utf16(wuepak.data(), out, sizeof(out)) == 0 &&
+              read_test_file(out) == "FAKE_UE_PAK",
+          "First stacked .pak mod remains resolvable under ~mods");
+    CHECK(trt_vfs_resolve_utf16(wuepak2.data(), out, sizeof(out)) == 0 &&
+              read_test_file(out) == "EXTRA_UE_PAK",
+          "Second stacked .pak mod resolves under ~mods");
+    {
+      using FindFirstW_t = void*(TRT_STDCALL*)(const u16*, void*);
+      using FindNextW_t = int(TRT_STDCALL*)(void*, void*);
+      using FindClose_t = int(TRT_STDCALL*)(void*);
+      auto pFind1W = (FindFirstW_t)trt_resolve_module(nullptr, "kernel32.dll", "FindFirstFileW", 0);
+      auto pFindNW = (FindNextW_t)trt_resolve_module(nullptr, "kernel32.dll", "FindNextFileW", 0);
+      auto pFindClose = (FindClose_t)trt_resolve_module(nullptr, "kernel32.dll", "FindClose", 0);
+      auto wpaks = u16_lit("Z:\\MyUE\\Content\\Paks\\~mods\\*.pak");
+      u8 wfd[592] = {};
+      std::vector<std::string> paks_found;
+      void* hp = pFind1W ? pFind1W(wpaks.data(), wfd) : (void*)(intptr_t)-1;
+      if (hp != (void*)(intptr_t)-1) {
+        do { paks_found.push_back(u16_to_str((const u16*)(wfd + 44))); } while (pFindNW(hp, wfd));
+        pFindClose(hp);
+      }
+      auto has_pak = [&](const std::string& nm) {
+        for (const auto& s : paks_found) if (s == nm) return true;
+        return false;
+      };
+      CHECK(has_pak("CustomShader_P.pak") && has_pak("ExtraContent_P.pak"),
+            "FindFirstFileW enumerates all stacked Unreal ~mods .pak redirects");
+    }
+    CHECK(longan::mod_mgr_delete_mod(mgr_state, mgr_game, "DemoGame", "ExtraPak"),
+          "Cleanup ExtraPak test mod");
+
+    // Load/save/toggle round-trip persistence
+    CHECK(longan::mod_mgr_toggle_mod(mgr_state, mgr_game, "DemoGame", "CoolMod", false),
+          "mod_mgr_toggle_mod disables CoolMod");
+    longan::mod_game_state rt_st;
+    CHECK(longan::mod_mgr_load_state(mgr_state, mgr_game, "DemoGame", &rt_st) &&
+              rt_st.mods.size() == 2 && !rt_st.mods[0].enabled && rt_st.mods[1].enabled,
+          "mod_mgr_load_state persists disabled state across reload");
+    rt_st.mods[0].enabled = true;
+    CHECK(longan::mod_mgr_save_state(rt_st) &&
+              longan::mod_mgr_load_state(mgr_state, mgr_game, "DemoGame", &rt_st) &&
+              rt_st.mods[0].enabled,
+          "mod_mgr_save_state round-trips enabled state cleanly");
+    CHECK(longan::mod_mgr_toggle_master(mgr_state, mgr_game, "DemoGame", false),
+          "mod_mgr_toggle_master disables master toggle");
+    std::string none_sum;
+    CHECK(longan::mod_mgr_arm_vfs(mgr_state, mgr_game, "DemoGame", false, true,
+                                  "", "", &none_sum) == 0 &&
+              none_sum == "none for DemoGame",
+          "Master toggle OFF arms 0 overlays and logs 'none for DemoGame'");
+    CHECK(longan::mod_mgr_toggle_master(mgr_state, mgr_game, "DemoGame", true),
+          "mod_mgr_toggle_master re-enables master toggle");
+
+    // Proxy DLL + ASI preload discovery (PE64 headers, excludes dxgi.dll)
+    {
+      auto make_min_pe64 = [](const std::string& p) {
+        std::vector<u8> buf(0x100, 0);
+        buf[0] = 'M'; buf[1] = 'Z';
+        buf[0x3C] = 0x80;
+        buf[0x80] = 'P'; buf[0x81] = 'E';
+        buf[0x84] = 0x64; buf[0x85] = 0x86;  // IMAGE_FILE_MACHINE_AMD64
+        size_t sl = p.find_last_of("/\\");
+        if (sl != std::string::npos) trt_vfs_mkdir_p(p.substr(0, sl).c_str());
+        FILE* f = fopen(p.c_str(), "wb");
+        if (f) { fwrite(buf.data(), 1, buf.size(), f); fclose(f); }
+      };
+      std::string asi_src = test_root + "/asi_pack_src";
+      make_min_pe64(asi_src + "/dinput8.dll");
+      make_min_pe64(asi_src + "/dxgi.dll");
+      make_min_pe64(asi_src + "/plugins/fix.asi");
+      std::string anote;
+      CHECK(longan::mod_mgr_install_dir(mgr_state, mgr_game, "DemoGame",
+                                        "AsiPack", asi_src, &anote),
+            "Install AsiPack with proxy DLL + .asi plugin");
+      auto preloads = longan::mod_mgr_collect_preload_dlls(
+          mgr_state, mgr_game, "DemoGame", false);
+      bool saw_dinput = false, saw_asi = false, saw_dxgi = false;
+      for (const auto& p : preloads) {
+        if (p.find("dinput8.dll") != std::string::npos) saw_dinput = true;
+        if (p.find("fix.asi") != std::string::npos) saw_asi = true;
+        if (p.find("dxgi.dll") != std::string::npos) saw_dxgi = true;
+      }
+      CHECK(saw_dinput && saw_asi && !saw_dxgi,
+            "mod_mgr_collect_preload_dlls collects proxy DLL + .asi and excludes dxgi.dll");
+      CHECK(longan::mod_mgr_delete_mod(mgr_state, mgr_game, "DemoGame", "AsiPack"),
+            "Cleanup AsiPack test mod");
+    }
+
+    // Clear mod overlays restores vanilla resolution
+    trt_vfs_clear_mod_overlays();
+    CHECK(trt_vfs_mod_overlay_count() == 0,
+          "trt_vfs_clear_mod_overlays clears all armed overlays");
 
     // Swap load order: move ShaderPatch down so CoolMod becomes highest priority
     CHECK(longan::mod_mgr_move_mod(mgr_state, mgr_game, "DemoGame", "ShaderPatch", -1),

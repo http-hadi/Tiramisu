@@ -67,6 +67,7 @@ std::mutex g_owned_mu;
 // game already deleted.
 struct callback_entry {
   void* callback;
+  int id;
   // A guest callback runs under the guest ABI (Windows x64), not the host's:
   // a plain `int (*)(void*, void*)` cast here passed `self` in the wrong
   // register and faulted inside the game's own Run().
@@ -575,27 +576,39 @@ void TRT_GUEST_ABI trt_SteamAPI_RunCallbacks(void) {
   for (const callback_entry& e : snapshot) {
     void* cb = e.callback;
     if (!cb) continue;
+    // NEVER dispatch with a null pvParam. A real CCallback::Run reads its
+    // param struct immediately: HoloCure's stats callback read m_eResult
+    // from a null param during init and the guest died (0xc0000005, read
+    // address 0). Fabricate the param instead: for the stats-init callback
+    // (1101, UserStatsReceived_t) fill the real layout with the signed-in
+    // identity and k_EResultOK; every other id gets a zeroed scratch
+    // buffer, which reads as "no data" instead of faulting.
+    alignas(8) unsigned char param[512] = {};
+    if (e.id == 1101) {
+      *reinterpret_cast<u64*>(param + 0) = (u64)g_app_id;
+      *reinterpret_cast<i32*>(param + 8) = 1;  // k_EResultOK
+      *reinterpret_cast<u64*>(param + 16) = g_steamid64;
+    }
     if (e.run) {
-      e.run(cb, nullptr);
+      e.run(cb, (void*)param);
       continue;
     }
     void** vtable = *reinterpret_cast<void***>(cb);
     if (!vtable || !vtable[0]) continue;
     auto run = reinterpret_cast<int(TRT_GUEST_ABI*)(void*, void*)>(vtable[0]);
-    run(cb, nullptr);
+    run(cb, (void*)param);
   }
 }
 
 // SteamAPI_RegisterCallback(callback, id) / UnregisterCallback
 void TRT_GUEST_ABI trt_SteamAPI_RegisterCallback(void* callback, int id) {
-  (void)id;
   if (!callback) return;
   std::lock_guard<std::mutex> lk(g_callbacks_mu);
   for (const callback_entry& e : g_callbacks) {
     if (e.callback == callback) return;  // already registered: one entry
   }
   // The game fills the vtable, so dispatch reads it directly.
-  g_callbacks.push_back({callback, nullptr});
+  g_callbacks.push_back({callback, id, nullptr});
 }
 void TRT_GUEST_ABI trt_SteamAPI_UnregisterCallback(void* callback) {
   if (!callback) return;
@@ -652,6 +665,33 @@ int TRT_GUEST_ABI trt_SteamAPI_GetHSteamUser(void) {
 }
 int TRT_GUEST_ABI trt_SteamAPI_GetHSteamPipe(void) {
   return g_initialized ? (int)k_client_pipe : 0;
+}
+
+// ---- async call completion ---------------------------------------------
+// This bridge completes no async calls (see the callresult table), so the
+// honest answers are "not completed" and "no result". These exports exist
+// so a guest that resolves them by name never gets a null pointer to call:
+// a polling-style Steamworks consumer calling a null GetAPICallResult dies
+// with execute-at-0 during init.
+int TRT_GUEST_ABI trt_SteamAPI_IsAPICallCompleted(u64 handle, int* pbFailed) {
+  (void)handle;
+  if (pbFailed) *pbFailed = 0;
+  return 0;
+}
+int TRT_GUEST_ABI trt_SteamAPI_GetAPICallResult(u64 handle, void* pvCallback,
+                                                int cubCallback,
+                                                int iCallbackExpected,
+                                                int* pbFailed) {
+  (void)handle;
+  (void)pvCallback;
+  (void)cubCallback;
+  (void)iCallbackExpected;
+  if (pbFailed) *pbFailed = 0;
+  return 0;
+}
+int TRT_GUEST_ABI trt_SteamAPI_GetAPICallFailureReason(u64 handle) {
+  (void)handle;
+  return -1;  // k_EAPICallFailureNone
 }
 
 // Call results are a real table too: an async API call (a leaderboard upload, a
@@ -3448,6 +3488,10 @@ int trt_bridge_register_steam(void) {
        (void*)&trt_SteamAPI_GetCurrentGameLanguage},
       {"SteamAPI_GetHSteamUser", (void*)&trt_SteamAPI_GetHSteamUser},
       {"SteamAPI_GetHSteamPipe", (void*)&trt_SteamAPI_GetHSteamPipe},
+      {"SteamAPI_IsAPICallCompleted", (void*)&trt_SteamAPI_IsAPICallCompleted},
+      {"SteamAPI_GetAPICallResult", (void*)&trt_SteamAPI_GetAPICallResult},
+      {"SteamAPI_GetAPICallFailureReason",
+       (void*)&trt_SteamAPI_GetAPICallFailureReason},
       {"SteamAPI_ManualDispatch_Init", (void*)&trt_SteamAPI_ManualDispatch_Init},
       {"SteamAPI_ManualDispatch_RunFrame",
        (void*)&trt_SteamAPI_ManualDispatch_RunFrame},

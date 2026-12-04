@@ -50,6 +50,10 @@ typedef struct trt_gpu_hooks {
                                                     u32 sample_quality);
   int (TRT_GUEST_ABI *get_d3d11_backbuffer)(u32 index, const void* iid, void** out);
   void (TRT_GUEST_ABI *prepare_d3d11_present)(void);
+  // In-game overlay: called from the Present path after prepare_d3d11_present
+  // has the guest frame in the backbuffer, before the real Present flips it.
+  // The host hook no-ops unless the overlay menu is open.
+  void (TRT_GUEST_ABI *composite_overlay)(void);
 } trt_gpu_hooks;
 
 void trt_gpu_set_hooks(const trt_gpu_hooks* hooks);

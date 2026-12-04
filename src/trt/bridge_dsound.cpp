@@ -18,13 +18,37 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <mutex>
+#include <string>
+#include <unordered_set>
 
 namespace {
 
 constexpr int DS_OK_ = 0;
-constexpr int E_NOTIMPL_DS = (int)0x80004001;
+constexpr int k_ds_e_notimpl = static_cast<int>(0x80004001u);
 constexpr int DSERR_INVALIDPARAM_ = (int)0x80070057;
 constexpr int DSERR_UNSUPPORTED_ = (int)0x80004025;
+
+int dsound_notimpl(const char* fn) {
+  // ds_DuplicateSoundBuffer already logs its own "(unimplemented)" line.
+  if (fn && strcmp(fn, "ds_DuplicateSoundBuffer") != 0) {
+    static std::mutex s_mu;
+    static std::unordered_set<std::string> s_logged;
+    bool emit = false;
+    {
+      std::lock_guard<std::mutex> lk(s_mu);
+      emit = s_logged.emplace(fn).second;
+    }
+    if (emit) {
+      char line[128];
+      snprintf(line, sizeof(line), "dsound: %s called (unimplemented)", fn);
+      trt_core_log(line);
+    }
+  }
+  return k_ds_e_notimpl;
+}
+
+#define E_NOTIMPL_DS dsound_notimpl(__func__)
 
 // ---- hooks: the console sink (same one XAudio2 feeds) ----
 // resolved once at register time; the sink marshals PCM to XAudio2 2.8

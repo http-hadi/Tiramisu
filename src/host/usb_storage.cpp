@@ -108,6 +108,63 @@ std::string g_usb_copy_label;
 std::atomic<bool> g_usb_copy_needs_rescan{false};
 std::string g_usb_copy_toast;
 
+// Shelf-relevant subset of USB state for edge-triggered rescan detection.
+// Excludes free_bytes, broker_readable, installed_internal, and broker_status
+// so routine free-space churn or internal installs do not re-trigger rescans.
+struct shelf_item_sig {
+  std::string id;
+  std::string name;
+  std::string volume_path;
+  std::string fs;
+  std::string path;
+  std::string kind;
+  std::string exe;
+  uint64_t size_bytes = 0;
+  bool win32_readable = true;
+  bool operator==(const shelf_item_sig&) const = default;
+};
+
+struct shelf_vol_sig {
+  std::string name;
+  std::string path;
+  std::vector<std::string> game_roots;
+  std::string label;
+  std::string fs;
+  uint64_t total_bytes = 0;
+  bool win32_readable = true;
+  std::vector<shelf_item_sig> items;
+  bool operator==(const shelf_vol_sig&) const = default;
+};
+
+std::vector<shelf_vol_sig> make_shelf_sig(
+    const std::vector<webxfer_storage_volume>& vols) {
+  std::vector<shelf_vol_sig> out;
+  out.reserve(vols.size());
+  for (const auto& v : vols) {
+    shelf_vol_sig sv;
+    sv.name = v.name;
+    sv.path = v.path;
+    sv.game_roots = v.game_roots;
+    sv.label = v.label;
+    sv.fs = v.fs;
+    sv.total_bytes = v.total_bytes;
+    sv.win32_readable = v.win32_readable;
+    sv.items.reserve(v.items.size());
+    for (const auto& it : v.items) {
+      sv.items.push_back({it.id, it.name, it.volume_path, it.fs, it.path,
+                          it.kind, it.exe, it.size_bytes, it.win32_readable});
+    }
+    out.push_back(std::move(sv));
+  }
+  return out;
+}
+
+std::vector<shelf_vol_sig> g_committed_shelf_sig;
+std::vector<shelf_vol_sig> g_pending_shelf_sig;
+bool g_has_pending_shelf_sig = false;
+int g_pending_shelf_polls = 0;
+ULONGLONG g_pending_shelf_first_ms = 0;
+
 std::string volume_key(std::string path) {
   std::replace(path.begin(), path.end(), '/', '\\');
   while (path.size() > 1 && (path.back() == '\\' || path.back() == '/'))
@@ -949,49 +1006,98 @@ void init(const std::string& local_state, const std::string& games_dir,
   g_local_state = local_state;
   g_games_dir = games_dir;
   g_package_dir = package_dir;
+  g_committed_shelf_sig.clear();
+  g_pending_shelf_sig.clear();
+  g_has_pending_shelf_sig = false;
+  g_pending_shelf_polls = 0;
+  g_pending_shelf_first_ms = 0;
 }
 
 bool poll(bool force) {
   static ULONGLONG next_probe = 0;
   const ULONGLONG now = GetTickCount64();
+  bool notify_changed = false;
 
   if (g_usb_scan_ready.exchange(false)) {
     std::vector<webxfer_storage_volume> vols;
     std::string broker_status;
+    std::map<std::string, winrt::Windows::Storage::StorageFolder> folders;
+    std::map<std::string, winrt::Windows::Storage::StorageFile> files;
     {
       std::lock_guard<std::mutex> lk(g_usb_scan_mu);
       vols = std::move(g_usb_scan_vols);
       broker_status = g_usb_scan_broker_status;
-      std::lock_guard<std::mutex> blk(g_usb_broker_mu);
-      g_usb_broker_folders = std::move(g_usb_scan_folders);
-      g_usb_broker_files = std::move(g_usb_scan_files);
+      folders = std::move(g_usb_scan_folders);
+      files = std::move(g_usb_scan_files);
     }
-    const bool changed = vols != g_external_volumes || broker_status != g_usb_broker_status;
-    const size_t prev_cnt = g_external_volumes.size();
-    g_external_volumes = std::move(vols);
-    g_usb_broker_status = broker_status;
-    webxfer_set_external_storage(g_external_volumes, broker_status);
-    if (changed) {
-      log_line(("storage: USB/external discovery (" + broker_status +
-                "), volumes=" + std::to_string(g_external_volumes.size())).c_str());
-      if (g_external_volumes.size() > prev_cnt && !g_external_volumes.empty()) {
-        const auto& v = g_external_volumes.back();
-        ui_toast(host_u82ws("USB Drive detected: " + v.name +
-                            (v.fs.empty() ? "" : " [" + v.fs + "]")), 3.2f);
+
+    std::vector<shelf_vol_sig> sig = make_shelf_sig(vols);
+    if (sig == g_committed_shelf_sig) {
+      g_has_pending_shelf_sig = false;
+      g_pending_shelf_polls = 0;
+      g_pending_shelf_first_ms = 0;
+      const bool first_broker_settle =
+          (g_usb_broker_status == "checking" && broker_status != "checking");
+      {
+        std::lock_guard<std::mutex> blk(g_usb_broker_mu);
+        g_usb_broker_folders = std::move(folders);
+        g_usb_broker_files = std::move(files);
+      }
+      g_external_volumes = std::move(vols);
+      g_usb_broker_status = broker_status;
+      webxfer_set_external_storage(g_external_volumes, broker_status);
+      if (first_broker_settle) {
+        log_line(("storage: USB/external discovery (" + broker_status +
+                  "), volumes=" + std::to_string(g_external_volumes.size())).c_str());
+      }
+    } else if (!g_has_pending_shelf_sig || sig != g_pending_shelf_sig) {
+      // First observation of a new USB state (or reading changed while pending):
+      // require stability across at least 2 polls and ~1 s before firing.
+      g_has_pending_shelf_sig = true;
+      g_pending_shelf_sig = std::move(sig);
+      g_pending_shelf_polls = 1;
+      g_pending_shelf_first_ms = now;
+      if (next_probe > now + 1050ull) next_probe = now + 1050ull;
+    } else {
+      ++g_pending_shelf_polls;
+      if (g_pending_shelf_polls >= 2 && (now - g_pending_shelf_first_ms) >= 1000ull) {
+        g_has_pending_shelf_sig = false;
+        g_pending_shelf_polls = 0;
+        g_pending_shelf_first_ms = 0;
+        g_committed_shelf_sig = std::move(g_pending_shelf_sig);
+        const size_t prev_cnt = g_external_volumes.size();
+        {
+          std::lock_guard<std::mutex> blk(g_usb_broker_mu);
+          g_usb_broker_folders = std::move(folders);
+          g_usb_broker_files = std::move(files);
+        }
+        g_external_volumes = std::move(vols);
+        g_usb_broker_status = broker_status;
+        webxfer_set_external_storage(g_external_volumes, broker_status);
+        log_line(("storage: USB/external discovery (" + broker_status +
+                  "), volumes=" + std::to_string(g_external_volumes.size())).c_str());
+        if (g_external_volumes.size() > prev_cnt && !g_external_volumes.empty()) {
+          const auto& v = g_external_volumes.back();
+          ui_toast(host_u82ws("USB Drive detected: " + v.name +
+                              (v.fs.empty() ? "" : " [" + v.fs + "]")), 3.2f);
+        }
+        notify_changed = true;
+      } else {
+        const ULONGLONG confirm_at = g_pending_shelf_first_ms + 1050ull;
+        if (next_probe > confirm_at) next_probe = confirm_at;
       }
     }
-    return changed;
   }
 
   if ((force || now >= next_probe) && !g_usb_scan_running.exchange(true)) {
-    next_probe = now + 3000ull;
+    next_probe = now + (g_has_pending_shelf_sig ? 1050ull : 3000ull);
     try {
       std::thread(run_external_storage_scan_worker).detach();
     } catch (...) {
       g_usb_scan_running.store(false);
     }
   }
-  return false;
+  return notify_changed;
 }
 
 void begin_folder_picker() {

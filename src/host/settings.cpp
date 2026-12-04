@@ -58,6 +58,8 @@ constexpr dashboard_setting<bool> dashboard_flags[] = {
     {"vsync", &host_settings::vsync},
     {"shader_cache", &host_settings::shader_cache},
     {"fsb_decode", &host_settings::fsb_decode},
+    {"crash_report", &host_settings::crash_report},
+    {"bg_motion", &host_settings::bg_motion},
 };
 constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"mouse_speed", &host_settings::mouse_speed},
@@ -73,6 +75,9 @@ constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"input_deadzone", &host_settings::input_deadzone},
     {"audio_buffer_ms", &host_settings::audio_buffer_ms},
     {"texture_quality", &host_settings::texture_quality},
+    {"theme_preset", &host_settings::theme_preset},
+    {"bg_style", &host_settings::bg_style},
+    {"bg_brightness", &host_settings::bg_brightness},
 };
 constexpr dashboard_setting<std::string> dashboard_text[] = {
     {"default_input", &host_settings::default_input},
@@ -324,6 +329,8 @@ std::string host_settings::to_ini() const {
   s += steam_auth ? "steam_auth=1\n" : "steam_auth=0\n";
   s += fsb_decode ? "fsb_decode=1\n" : "fsb_decode=0\n";
   s += crash_report ? "crash_report=1\n" : "crash_report=0\n";
+  s += telemetry_prompt_done ? "telemetry_prompt_done=1\n"
+                             : "telemetry_prompt_done=0\n";
   s += show_qr ? "show_qr=1\n" : "show_qr=0\n";
   s += show_fps ? "show_fps=1\n" : "show_fps=0\n";
   s += show_sysinfo ? "show_sysinfo=1\n" : "show_sysinfo=0\n";
@@ -352,6 +359,11 @@ std::string host_settings::to_ini() const {
   if (!mod_profile.empty()) s += "mod_profile=" + mod_profile + "\n";
   if (!mod_path.empty()) s += "mod_path=" + mod_path + "\n";
   if (!mods_enabled) s += "mods_enabled=0\n";
+  snprintf(buf, sizeof(buf),
+           "theme_preset=%d\nbg_style=%d\nbg_brightness=%d\n",
+           theme_preset, bg_style, bg_brightness);
+  s += buf;
+  s += bg_motion ? "bg_motion=1\n" : "bg_motion=0\n";
   return s;
 }
 
@@ -408,6 +420,8 @@ int host_settings::apply_ini(const std::string& text) {
       fsb_decode = (val == "1" || val == "true");
     } else if (key == "crash_report") {
       crash_report = (val == "1" || val == "true");
+    } else if (key == "telemetry_prompt_done") {
+      telemetry_prompt_done = (val == "1" || val == "true");
     } else if (key == "show_qr") {
       show_qr = (val == "1" || val == "true");
     } else if (key == "show_fps") {
@@ -442,6 +456,14 @@ int host_settings::apply_ini(const std::string& text) {
       mod_path = val.size() > 1024 ? val.substr(0, 1024) : val;
     } else if (key == "mods_enabled") {
       mods_enabled = (val == "1" || val == "true");
+    } else if (key == "theme_preset") {
+      theme_preset = clampi(atoi(val.c_str()), 0, trt_theme_count() - 1);
+    } else if (key == "bg_style") {
+      bg_style = clampi(atoi(val.c_str()), 0, 7);
+    } else if (key == "bg_brightness") {
+      bg_brightness = clampi(atoi(val.c_str()), 50, 100);
+    } else if (key == "bg_motion") {
+      bg_motion = (val == "1" || val == "true");
     } else {
       continue;  // Unknown keys do not count toward the applied total.
     }
@@ -474,7 +496,9 @@ static std::string settings_environment_ini() {
       "frame_rate_cap", "memory_budget_mb",   "deferred_vmem_threshold_mb", "vsync",
       "shader_cache",   "audio_buffer_ms",    "input_deadzone",
       "texture_quality", "log_lines",
-      "mod_profile",    "mod_path",           "mods_enabled"};
+      "mod_profile",    "mod_path",           "mods_enabled",
+      "theme_preset",   "bg_style",           "bg_brightness",
+      "bg_motion"};
   std::string text;
   for (const char* key : k_keys) {
     std::string env = "TIRAMISU_";
@@ -945,6 +969,18 @@ bool apply_dashboard_settings(std::string_view input, host_settings& settings) {
         if (!read_json_string(input, text)) return false;
         if (assign_dashboard_value(updated, key, text, dashboard_text) &&
             !valid_ini_text(text)) return false;
+        if (key == "theme_preset") {
+          for (int k = 0; k < trt_theme_count(); ++k) {
+            if (text == trt_theme_at(k).name) { updated.theme_preset = k; break; }
+          }
+        } else if (key == "bg_style") {
+          static const char* const k_bg_names[8] = {
+              "Waves", "Gradient", "Solid", "Aurora",
+              "Starfield", "Particles", "Plasma", "Neon Grid"};
+          for (int k = 0; k < 8; ++k) {
+            if (text == k_bg_names[k]) { updated.bg_style = k; break; }
+          }
+        }
       } else {
         const auto token = input.substr(0, input.find_first_of(" \t\r\n,}"));
         if (token == "true" || token == "false") {
@@ -1112,6 +1148,103 @@ std::string trt_settings_mod_path() {
 bool trt_settings_mods_enabled() {
   std::lock_guard<std::mutex> lk(g_mu);
   return g_live.mods_enabled;
+}
+
+int trt_settings_theme_preset() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.theme_preset;
+}
+
+int trt_settings_bg_style() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.bg_style;
+}
+
+int trt_settings_bg_brightness() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.bg_brightness;
+}
+
+bool trt_settings_bg_motion() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.bg_motion;
+}
+
+namespace {
+const trt_theme_def k_themes[] = {
+    {"Champagne",
+     {0.875f, 0.812f, 0.788f},
+     {0.788f, 0.710f, 0.682f},
+     {0.905f, 0.855f, 0.835f},
+     {0.796f, 0.725f, 0.702f},
+     {0.110f, 0.118f, 0.149f},
+     {0.165f, 0.176f, 0.220f},
+     {1.00f, 0.97f, 0.94f}},
+    {"Azure",
+     {0.42f, 0.70f, 0.96f},
+     {0.24f, 0.48f, 0.84f},
+     {0.66f, 0.81f, 1.00f},
+     {0.36f, 0.58f, 0.90f},
+     {0.075f, 0.105f, 0.160f},
+     {0.115f, 0.155f, 0.225f},
+     {0.45f, 0.65f, 1.00f}},
+    {"Crimson",
+     {0.95f, 0.43f, 0.43f},
+     {0.84f, 0.24f, 0.24f},
+     {1.00f, 0.70f, 0.65f},
+     {0.90f, 0.36f, 0.36f},
+     {0.160f, 0.095f, 0.105f},
+     {0.215f, 0.130f, 0.140f},
+     {1.00f, 0.42f, 0.42f}},
+    {"Emerald",
+     {0.37f, 0.84f, 0.60f},
+     {0.20f, 0.70f, 0.42f},
+     {0.72f, 0.95f, 0.82f},
+     {0.34f, 0.80f, 0.54f},
+     {0.080f, 0.140f, 0.110f},
+     {0.120f, 0.195f, 0.155f},
+     {0.40f, 0.95f, 0.60f}},
+    {"Ultraviolet",
+     {0.69f, 0.55f, 1.00f},
+     {0.55f, 0.36f, 0.96f},
+     {0.86f, 0.80f, 1.00f},
+     {0.65f, 0.47f, 1.00f},
+     {0.125f, 0.100f, 0.175f},
+     {0.175f, 0.145f, 0.235f},
+     {0.68f, 0.50f, 1.00f}},
+    {"Sunset",
+     {1.00f, 0.69f, 0.23f},
+     {1.00f, 0.47f, 0.28f},
+     {1.00f, 0.85f, 0.63f},
+     {1.00f, 0.54f, 0.36f},
+     {0.160f, 0.115f, 0.085f},
+     {0.215f, 0.155f, 0.115f},
+     {1.00f, 0.62f, 0.35f}},
+    {"Sakura",
+     {1.00f, 0.62f, 0.78f},
+     {0.94f, 0.42f, 0.66f},
+     {1.00f, 0.83f, 0.90f},
+     {1.00f, 0.56f, 0.75f},
+     {0.160f, 0.105f, 0.135f},
+     {0.210f, 0.145f, 0.180f},
+     {1.00f, 0.60f, 0.78f}},
+    {"Ghost",
+     {0.95f, 0.95f, 0.96f},
+     {0.79f, 0.79f, 0.82f},
+     {1.00f, 1.00f, 1.00f},
+     {0.85f, 0.85f, 0.87f},
+     {0.125f, 0.125f, 0.135f},
+     {0.175f, 0.175f, 0.185f},
+     {0.92f, 0.92f, 0.95f}},
+};
+} // namespace
+
+int trt_theme_count() {
+  return static_cast<int>(sizeof(k_themes) / sizeof(k_themes[0]));
+}
+
+const trt_theme_def& trt_theme_at(int preset) {
+  return k_themes[clampi(preset, 0, trt_theme_count() - 1)];
 }
 
 } // namespace longan

@@ -1020,28 +1020,44 @@ std::vector<std::string> mod_mgr_collect_preload_dlls(const std::string& local_s
                                                       const std::string& game_dir,
                                                       const std::string& game_name,
                                                       bool target_is_pe32) {
-  std::vector<std::string> out;
+  std::vector<std::string> proxy_out;
+  std::vector<std::string> asi_out;
   mod_game_state st;
-  if (!mod_mgr_load_state(local_state, game_dir, game_name, &st)) return out;
-  if (!st.mods_enabled || ieq(st.active_profile, "vanilla")) return out;
+  if (!mod_mgr_load_state(local_state, game_dir, game_name, &st)) return {};
+  if (!st.mods_enabled || ieq(st.active_profile, "vanilla")) return {};
 
+  auto is_core_no_override_proxy = [](const std::string& base_lower) {
+    return base_lower == "dxgi.dll" || base_lower == "d3d10.dll" ||
+           base_lower == "d3d12.dll";
+  };
+
+  // Walk highest-priority mod first so higher-priority plugins win collisions.
   std::set<std::string> seen;
-  for (const auto& mod : st.mods) {
-    if (!mod.enabled || !mod.has_asi) continue;
+  for (int i = static_cast<int>(st.mods.size()) - 1; i >= 0; --i) {
+    const auto& mod = st.mods[static_cast<size_t>(i)];
+    if (!mod.enabled || (!mod.has_asi && !mod.has_proxy_dll)) continue;
     std::vector<walked_file> files;
     walk_mod_files_rec(mod.path, "", 0, &files);
     std::sort(files.begin(), files.end(), [](const walked_file& a, const walked_file& b) {
       return a.rel_lower < b.rel_lower;
     });
     for (const auto& wf : files) {
-      if (!ends_with_ci(wf.rel_lower, ".asi")) continue;
+      const size_t sl = wf.rel_lower.rfind('/');
+      const std::string base = (sl == std::string::npos) ? wf.rel_lower
+                                                         : wf.rel_lower.substr(sl + 1);
+      const bool is_asi = ends_with_ci(wf.rel_lower, ".asi");
+      const bool is_proxy = !is_asi && is_proxy_dll_name(base) &&
+                            !is_core_no_override_proxy(base);
+      if (!is_asi && !is_proxy) continue;
       if (!seen.insert(wf.rel_lower).second) continue;
       if (read_pe_arch_match(wf.host_path, target_is_pe32)) {
-        out.push_back(wf.host_path);
+        if (is_proxy) proxy_out.push_back(wf.host_path);
+        else asi_out.push_back(wf.host_path);
       }
     }
   }
-  return out;
+  proxy_out.insert(proxy_out.end(), asi_out.begin(), asi_out.end());
+  return proxy_out;
 }
 
 std::string mod_mgr_state_to_json(const mod_game_state& state) {

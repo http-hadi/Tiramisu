@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include "vendor/qrcodegen.h"
+#include "overlay_state.h"
 
 namespace longan {
 
@@ -74,12 +75,21 @@ struct ui_steam_ach {
 
 void ui_steam_nav_up();
 void ui_steam_nav_down();
+void ui_steam_nav_left();
+void ui_steam_nav_right();
+bool ui_steam_back();
 unsigned ui_steam_selected_app();
 void ui_steam_cycle_filter(int direction);
 void ui_set_steam_account(bool signed_in, uint64_t steamid64,
                           std::wstring persona, std::wstring status_line);
 void ui_set_steam_items(const std::vector<ui_steam_item>& items);
 void ui_set_steam_friends(const std::vector<ui_steam_friend>& friends);
+void ui_set_steam_social(std::wstring status, bool friends_loaded, bool needs_relink,
+                         std::vector<std::wstring> notifications);
+bool ui_steam_search_typing();
+void ui_steam_search_append(uint32_t codepoint);
+void ui_steam_search_erase();
+void ui_steam_search_submit();
 void ui_set_steam_achievements(const std::vector<ui_steam_ach>& achs);
 void ui_quick_menu_nav_up();
 void ui_quick_menu_nav_down();
@@ -124,6 +134,7 @@ struct ui_tool_item {
 };
 void ui_set_tools(const std::vector<ui_tool_item>& tools, int selected,
                   std::wstring last_result);
+void ui_set_tools_title(std::wstring title);
 void ui_tools_nav_up();
 void ui_tools_nav_down();
 int ui_tools_selected();
@@ -151,11 +162,30 @@ void ui_set_control_hint(std::wstring hint);
 void ui_set_screen(ui_screen s);
 void ui_set_settings(const ui_setting* rows, int count, int selected);
 void ui_set_quick_menu(bool visible);
+// In-game overlay menu (F9 / View+Menu / POST /api/overlay): a host menu
+// drawn over the running guest. The state machine is overlay_state.h;
+// ui.cpp draws it, composited into the guest backbuffer from the Present
+// hook via ui_overlay_composite(). main.cpp owns the side effects the
+// returned actions describe (close, stop guest, launch funnel).
+void ui_overlay_set_open(bool open);
+bool ui_overlay_is_open();
+void ui_overlay_nav(int delta);
+overlay_action ui_overlay_activate();
+bool ui_overlay_back();
+std::string ui_overlay_selected_game_key();
+overlay_action ui_overlay_click(int x, int y);
+void ui_overlay_composite();
+void ui_overlay_composite_fallback();
+void ui_set_running_game(bool running, const std::wstring& name);
 void ui_set_fps(float fps);
 void ui_set_sysinfo(const std::wstring& info);
 void ui_set_log_tail(const std::vector<std::wstring>& lines);
 void ui_log_scroll(int delta);
 void ui_set_delete_confirm(int game_index);
+void ui_set_telemetry_modal(bool visible);
+bool ui_telemetry_modal_visible();
+void ui_telemetry_modal_select(int index);
+int ui_telemetry_modal_selected();
 
 enum class ui_click_type {
   none,
@@ -173,6 +203,8 @@ enum class ui_click_type {
   select_steam,
   steam_action,
   steam_qr,
+  steam_sign_out,
+  steam_refresh,
   run_tool,
   quick_menu_item,
   library_filter,
@@ -181,14 +213,19 @@ enum class ui_click_type {
   rescan_usb,
   select_usb_item,
   install_usb_item,
-  cycle_mods
+  cycle_mods,
+  telemetry_opt_in,
+  telemetry_opt_out
 };
 struct ui_click {
   ui_click_type type;
   int index;
 };
 ui_click ui_hit_test(int x, int y);
+ui_click ui_steam_activate();
 void ui_render();
+void ui_motion_click(int x,int y);
+void ui_motion_confirm(int x,int y);
 
 } // namespace longan
 

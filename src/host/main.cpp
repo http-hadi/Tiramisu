@@ -12,6 +12,7 @@
 #include "input_policy.h"
 #include "swapchain.h"
 #include "ui.h"
+#include "dashboard_motion_editor.h"
 #include "ui_sfx.h"
 #include "cover_art.h"
 #include "game_library.h"
@@ -22,6 +23,7 @@
 #include "host_autopilot.h"
 #include "settings.h"
 #include "crash_report.h"
+#include "telemetry.h"
 #include "../trt/trt.h"
 #include "../trt/x86_cpu.h"
 #include "../trt/mono_host.h"
@@ -141,6 +143,16 @@ std::thread g_guest_thread;
 std::string g_running_game_name;  // guest currently running ("" when idle) — heartbeat + logs
 ULONGLONG g_boot_ms = 0;          // GetTickCount64 at Run() start — heartbeat uptime
 ULONGLONG g_last_rescan_ms = 0;   // GetTickCount64 of the last shelf rescan — debounce clock
+
+void update_system_motion_setting() {
+  try {
+    longan::motion::system_reduced =
+        !winrt::Windows::UI::ViewManagement::UISettings{}.AnimationsEnabled();
+  } catch (...) {
+    // Keep the last known value if the host does not expose UISettings.
+  }
+}
+
 struct pending_launch_request {
   std::string name;
   std::string directory;  // Steam launches match the validated install path.
@@ -156,10 +168,14 @@ bool g_mouse_mode = false;
 bool g_kbd_mouse_mode = false;
 longan::guest_input_mode g_guest_input_mode = longan::guest_input_mode::automatic;
 bool g_quick_menu_open = false;
+bool g_overlay_open = false;
 std::string g_control_code_cached;
 std::atomic<bool> g_f8_down{false};
 std::atomic<bool> g_f8_pressed{false};
 std::atomic<ULONGLONG> g_f8_edge_ms{0};
+std::atomic<bool> g_f9_down{false};
+std::atomic<bool> g_f9_pressed{false};
+std::atomic<ULONGLONG> g_f9_edge_ms{0};
 std::atomic<bool> g_km_keys[256]{};
 bool g_booted = false;
 bool g_setup_done = false;      // first-run setup screen flag
@@ -181,6 +197,7 @@ std::atomic<ULONGLONG> g_last_core_pointer_ms{0};
 // know this before it decides how a mouse-driven title will get a pointer.
 std::atomic<bool> g_host_mouse_present{true};
 std::wstring g_tool_result;
+std::atomic<bool> g_mod_badge_dirty{false};
 int g_del_confirm_idx = -1;
 ULONGLONG g_del_confirm_ms = 0;
 
@@ -190,7 +207,7 @@ inline bool delete_dir_recursive_host(const std::string& path) {
 
 // dashboard settings screen state (rows mirror longan::host_settings;
 // the string/int buffers are edited here, applied via settings_store)
-longan::ui_setting g_set_rows[24];
+longan::ui_setting g_set_rows[28];
 int g_set_count = 0;
 int g_set_selected = 0;
 longan::ui_screen g_screen = longan::UI_SHELF;
@@ -277,7 +294,10 @@ int uwp_unregister_unwind(const void* pdata) {
              ? 0 : 1;
 }
 
-void uwp_log(const char* line) { longan::log_line(line); }
+void uwp_log(const char* line) {
+  longan::telemetry_observe_log(line);
+  longan::log_line(line);
+}
 
 std::atomic<bool> g_uwp_raw_mouse{false};
 std::atomic<bool> g_interceptor_kbd_active{false};
@@ -288,7 +308,7 @@ extern "C" u32 TRT_STDCALL trt_MapVirtualKeyW(u32 code, u32 type);
 extern "C" u32 trt_vk_to_char_ex(u32 vk, const u8* ks);
 
 bool launcher_key(u16 vk) {
-  return trt_key_down(vk) || (trt_key_async(vk) & 1) != 0;
+  return trt_key_down(vk);
 }
 
 inline u16 normalize_numpad_vk(u16 vk, u16 scan, bool ext) {
@@ -366,6 +386,22 @@ inline bool handle_host_cursor_key(u16 raw_vk, u16 scan, bool ext, bool down) {
       }
     } else {
       g_f8_down.store(false);
+    }
+    return true;
+  }
+  // F9 toggles the in-game overlay. Same host-interceptor path as F8, so a
+  // guest cannot swallow it; only meaningful while a guest is running.
+  if (raw_vk == 0x78 /*VK_F9*/ && g_guest_running.load()) {
+    if (down) {
+      if (!g_f9_down.exchange(true)) {
+        const ULONGLONG now = GetTickCount64();
+        if (now - g_f9_edge_ms.load() >= 120) {
+          g_f9_edge_ms.store(now);
+          g_f9_pressed.store(true);
+        }
+      }
+    } else {
+      g_f9_down.store(false);
     }
     return true;
   }
@@ -710,6 +746,7 @@ void cycle_selected_mods(int idx) {
   }
   const std::string& next_prof = st.profiles[(cur + 1) % static_cast<int>(st.profiles.size())];
   longan::mod_mgr_set_profile(g_local_state, ge.dir, ge.name, next_prof);
+  g_mod_badge_dirty.store(true);
   longan::mod_mgr_load_state(g_local_state, ge.dir, ge.name, &st);
   std::string msg = ge.name + " mods -> " + st.active_profile;
   if (_stricmp(st.active_profile.c_str(), "vanilla") == 0) {
@@ -721,7 +758,15 @@ void cycle_selected_mods(int idx) {
   longan::ui_toast(u82ws(msg), 2.8f);
 }
 
-void rescan_games() {
+static void log_rescan_reason(const char* reason) {
+  char line[128];
+  snprintf(line, sizeof(line), "rescan: %s",
+           (reason && reason[0]) ? reason : "unknown");
+  longan::log_line(line);
+}
+
+void rescan_games(const char* reason) {
+  log_rescan_reason(reason);
   g_network_games_dir = longan::settings_get().network_games_root;
   std::vector<std::pair<std::string, std::string>> prev_choice =
       longan::snapshot_prev_choice(g_games);
@@ -806,12 +851,12 @@ void rescan_games() {
   refresh_storage_stats();
 }
 
-// Full rescan of the games root only (no D:-Y: drive sweep): the
-// periodic refresh and the debounce fallback. Drive sweeps are
-// expensive (22 GetDriveType probes + walks) and removable drives
-// rarely change mid-session; the full sweep still runs at boot and
-// on a launch miss.
-void rescan_games_root_only() {
+// Full rescan of the games root only (no D:-Y: drive sweep). Drive sweeps are
+// expensive (22 GetDriveType probes + walks) and removable drives are handled
+// by usb_storage::poll(); the full sweep runs at boot, on USB transitions,
+// and on explicit rescans.
+void rescan_games_root_only(const char* reason) {
+  log_rescan_reason(reason);
   std::vector<std::pair<std::string, std::string>> prev_choice =
       longan::snapshot_prev_choice(g_games);
   // Preserve removable-drive entries while refreshing all configured roots.
@@ -851,7 +896,8 @@ void rescan_games_root_only() {
 // (plus a same-stem disc image in the games root, if one exists). A
 // missing dir (deleted game) means the removal stands — the entries
 // were already dropped and nothing is re-added.
-void rescan_one_game(const std::string& name) {
+void rescan_one_game(const std::string& name, const char* reason = "install") {
+  log_rescan_reason(reason);
   const std::string gdir = g_games_dir + "\\" + name;
   std::vector<std::pair<std::string, std::string>> prev_choice =
       longan::snapshot_prev_choice(g_games);
@@ -955,6 +1001,17 @@ void checkpoint_outcome(longan::launch_outcome outcome, uint32_t code) {
   if (phase != longan::launch_phase::none &&
       g_launch_outcome.compare_exchange_strong(expected, outcome)) {
     longan::launch_checkpoint_write(g_local_state, {phase, outcome, code});
+    if (longan::trt_settings_crash_report()) {
+      longan::telemetry_launch_input tin;
+      tin.game = longan::telemetry_session_game();
+      tin.exe = longan::telemetry_session_exe();
+      tin.phase = phase;
+      tin.outcome = outcome;
+      tin.code = code;
+      longan::telemetry_record_launch(g_local_state, true, tin);
+    } else {
+      longan::telemetry_purge_queue(g_local_state);
+    }
   }
 }
 std::atomic<bool> g_guest_stop_req{false};
@@ -1015,10 +1072,12 @@ void force_kill_guest(const char* reason) {
   longan::log_line(line);
   ::TerminateThread(g_guest_thread.native_handle(), 1);
   g_guest_thread.join();
+  trt_vfs_clear_mod_overlays();
   longan::settings_clear_profile();
   apply_bridge_launch_settings();
   g_guest_running.store(false);
   longan::webxfer_set_running_game("");
+  longan::ui_set_running_game(false, {});
   g_running_game_name.clear();
   g_guest_stop_req.store(false);
   trt_mem_budget_reset();
@@ -1039,23 +1098,36 @@ void host_exit_trap(int code) {
   trt_ExitThread(static_cast<u32>(code));
 }
 
-static void describe_fault_pc(uintptr_t pc, char* out, size_t cap) {
+static bool describe_fault_pc_parts(uintptr_t pc, char* mod_out, size_t mod_cap,
+                                    char* off_out, size_t off_cap,
+                                    char* out, size_t cap,
+                                    char* leaf_mod_out = nullptr,
+                                    size_t leaf_mod_cap = 0) {
   const char* domain = "HOST";
   const char* module = "unknown";
   uintptr_t offset = pc;
+  bool resolved = false;
   char native_name[MAX_PATH]{};
   MEMORY_BASIC_INFORMATION memory{};
   if (VirtualQuery(reinterpret_cast<void*>(pc), &memory, sizeof(memory))) {
+    resolved = true;
     offset = pc - reinterpret_cast<uintptr_t>(memory.AllocationBase);
     const char* guest = trt_images_name(memory.AllocationBase);
     if (guest) {
       domain = "GUEST";
-      module = guest;
+      const char* sl_b = strrchr(guest, '\\');
+      const char* sl_f = strrchr(guest, '/');
+      const char* leaf = (sl_b && (!sl_f || sl_b > sl_f)) ? sl_b + 1
+                         : (sl_f ? sl_f + 1 : guest);
+      module = leaf;
     } else if (GetModuleFileNameA(static_cast<HMODULE>(memory.AllocationBase),
                                   native_name, sizeof(native_name))) {
       domain = "HOST";
-      const char* leaf = strrchr(native_name, '\\');
-      module = leaf ? leaf + 1 : native_name;
+      const char* sl_b = strrchr(native_name, '\\');
+      const char* sl_f = strrchr(native_name, '/');
+      const char* leaf = (sl_b && (!sl_f || sl_b > sl_f)) ? sl_b + 1
+                         : (sl_f ? sl_f + 1 : native_name);
+      module = leaf;
     } else {
       const DWORD prot = memory.Protect & 0xFF;
       if (prot == PAGE_EXECUTE || prot == PAGE_EXECUTE_READ ||
@@ -1069,8 +1141,23 @@ static void describe_fault_pc(uintptr_t pc, char* out, size_t cap) {
     }
   }
 
-  snprintf(out, cap, "[%s] %s+0x%llx (pc=%p)", domain, module,
-           static_cast<unsigned long long>(offset), reinterpret_cast<void*>(pc));
+  if (mod_out && mod_cap) snprintf(mod_out, mod_cap, "[%s] %s", domain, module);
+  if (leaf_mod_out && leaf_mod_cap) {
+    snprintf(leaf_mod_out, leaf_mod_cap, "%s", module);
+  }
+  if (off_out && off_cap) {
+    snprintf(off_out, off_cap, "0x%llx",
+             resolved ? static_cast<unsigned long long>(offset) : 0ULL);
+  }
+  if (out && cap) {
+    snprintf(out, cap, "[%s] %s+0x%llx (pc=%p)", domain, module,
+             static_cast<unsigned long long>(offset), reinterpret_cast<void*>(pc));
+  }
+  return resolved;
+}
+
+static void describe_fault_pc(uintptr_t pc, char* out, size_t cap) {
+  describe_fault_pc_parts(pc, nullptr, 0, nullptr, 0, out, cap);
 }
 
 static int capture_fault_stack(const CONTEXT* initial, DWORD64* frames, int cap) {
@@ -1160,6 +1247,8 @@ static int guest_seh_filter(EXCEPTION_POINTERS* ep) {
   // registers, the settings that were in force, what shaders the title had
   // translated, and the log tail. Runs before the unwind below, because
   // capture_fault_stack mutates the context we want to record.
+  DWORD64 frames[32];
+  int count = 0;
   if (longan::trt_settings_crash_report()) {
     longan::crash_report_input rep;
     char why[352];
@@ -1200,9 +1289,33 @@ static int guest_seh_filter(EXCEPTION_POINTERS* ep) {
     } else {
       longan::log_line("crash report: write failed (see LocalState\\crash)");
     }
+    if (ep->ContextRecord) {
+      count = capture_fault_stack(ep->ContextRecord, frames, 32);
+    }
+    char t_mod[160] = "unknown";
+    char t_off[32] = "0x0";
+    describe_fault_pc_parts(reinterpret_cast<uintptr_t>(record.ExceptionAddress),
+                            t_mod, sizeof(t_mod), t_off, sizeof(t_off),
+                            nullptr, 0);
+    longan::telemetry_crash_input tci;
+    tci.game = longan::telemetry_session_game();
+    tci.exe = longan::telemetry_session_exe();
+    tci.fault_code = static_cast<uint32_t>(record.ExceptionCode);
+    tci.fault_module = t_mod;
+    tci.fault_offset = t_off;
+    for (int i = 0; i < count && tci.backtrace.size() < longan::k_telemetry_max_backtrace; ++i) {
+      char f_mod[160] = {};
+      char f_off[32] = {};
+      if (describe_fault_pc_parts(static_cast<uintptr_t>(frames[i]),
+                                  nullptr, 0, f_off, sizeof(f_off),
+                                  nullptr, 0, f_mod, sizeof(f_mod))) {
+        tci.backtrace.push_back(std::string(f_mod) + "+" + f_off);
+      }
+    }
+    longan::telemetry_record_crash(g_local_state, true, tci);
+  } else if (ep->ContextRecord) {
+    count = capture_fault_stack(ep->ContextRecord, frames, 32);
   }
-  DWORD64 frames[32];
-  const int count = capture_fault_stack(ep->ContextRecord, frames, 32);
   for (int i = 1; i < count; ++i) {
     describe_fault_pc(static_cast<uintptr_t>(frames[i]), where, sizeof(where));
     snprintf(line, sizeof(line), "guest fault caller %d: %s", i, where);
@@ -1454,6 +1567,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     }
   } checkpoint{r};
   gap_trace_begin_launch();
+  longan::telemetry_begin_session(name, exe);
   checkpoint_phase(longan::launch_phase::preparing);
   g_worker_fault_recorded.store(false);
   longan::launch_worker_fault_write(g_local_state, {});
@@ -1638,12 +1752,17 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       return r;
     }
   }
+  struct mod_overlay_scope {
+    ~mod_overlay_scope() { trt_vfs_clear_mod_overlays(); }
+  } mod_scope;
+  int armed_mods = 0;
   {
     std::string mod_summary;
-    longan::mod_mgr_arm_vfs(g_local_state, game_dir, name, image_mounted,
-                            longan::trt_settings_mods_enabled(),
-                            fallback_mod_profile, fallback_mod_path,
-                            &mod_summary);
+    armed_mods = longan::mod_mgr_arm_vfs(
+        g_local_state, game_dir, name, image_mounted,
+        longan::trt_settings_mods_enabled(),
+        fallback_mod_profile, fallback_mod_path,
+        &mod_summary);
     longan::log_line(("mods: " + mod_summary).c_str());
   }
   checkpoint_phase(longan::launch_phase::mounted);
@@ -1724,8 +1843,12 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     exe_path = hexe;
   }
   trt_engine_profile synth_prof;
-  const bool synth_ok = image_mounted
-      ? trt_synthesize_engine_for_file(exe_path.c_str(), &synth_prof)
+  const std::string synth_override_exe =
+      (!image_mounted && armed_mods > 0)
+          ? longan::mod_mgr_resolve_guest_path(guest_exe, exe_path)
+          : exe_path;
+  const bool synth_ok = (image_mounted || synth_override_exe != exe_path)
+      ? trt_synthesize_engine_for_file(synth_override_exe.c_str(), &synth_prof)
       : trt_synthesize_engine(game_dir.c_str(), exe.c_str(), &synth_prof);
   if (!synth_ok) {
     r.map_rc = TRT_ERR_BAD_PE;
@@ -1763,6 +1886,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       exe_path = synth_prof.main_exe_abs;
       std::string target_exe = synth_prof.main_exe_rel;
       effective_exe = target_exe;
+      longan::telemetry_set_session_exe(effective_exe);
       guest_exe = "Z:\\" + target_exe;
       trt_bridge_set_exe_path(guest_exe.c_str());
       const size_t rel_sl = target_exe.find_last_of("/\\");
@@ -1793,6 +1917,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     }
   }
 
+  longan::telemetry_set_session_engine(trt_engine_type_name(synth_prof.engine_type));
   char synth_msg[512];
   snprintf(synth_msg, sizeof(synth_msg),
            "host: [ENGINE SYNTHESIZER] %s engine=%s arch=%s gfx=%s audio=%s universal_flags=%u",
@@ -1841,9 +1966,30 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   }
   const std::string tdir = game_dir + "\\.tiramisu";
   CreateDirectoryA(tdir.c_str(), nullptr);
-  const int xlated = trt_pc2xb_translate_file(exe_path.c_str(),
-                                              (tdir + "\\xb").c_str());
-  if (xlated >= 0) {
+  // The translate reports are a pure function of the exe and already live
+  // in the game folder: when xb_profile.json is at least as new as the exe
+  // they are current, and re-running the full import enumeration on every
+  // launch is wasted boot time.
+  bool xlate_fresh = false;
+  {
+    WIN32_FILE_ATTRIBUTE_DATA ef{}, pf{};
+    if (GetFileAttributesExA(exe_path.c_str(), GetFileExInfoStandard, &ef) &&
+        GetFileAttributesExA((tdir + "\\xb_profile.json").c_str(),
+                             GetFileExInfoStandard, &pf)) {
+      const uint64_t et = ((uint64_t)ef.ftLastWriteTime.dwHighDateTime << 32) |
+                          ef.ftLastWriteTime.dwLowDateTime;
+      const uint64_t pt = ((uint64_t)pf.ftLastWriteTime.dwHighDateTime << 32) |
+                          pf.ftLastWriteTime.dwLowDateTime;
+      xlate_fresh = pt >= et;
+    }
+  }
+  const int xlated = xlate_fresh
+                         ? 0
+                         : trt_pc2xb_translate_file(exe_path.c_str(),
+                                                    (tdir + "\\xb").c_str());
+  if (xlate_fresh) {
+    longan::log_line("host: [PC->XBOX] translate cached (reports current)");
+  } else if (xlated >= 0) {
     char xl_msg[192];
     snprintf(xl_msg, sizeof(xl_msg),
              "host: [PC->XBOX] translated %d import symbols -> %s\\xb_imports.json",
@@ -1912,6 +2058,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       const size_t got = static_cast<size_t>(f.gcount());
       if (got >= 64 && trt_pe_is_managed(hdr_buf, got)) {
         is_managed = true;
+        longan::telemetry_set_session_engine("Managed (.NET / Mono Host)");
       }
     }
   }
@@ -1921,7 +2068,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     std::vector<std::string> mono_mod_dirs;
     std::string mono_preloader;
     std::string mono_exe = exe_path;
-    if (longan::trt_settings_mods_enabled()) {
+    if (armed_mods > 0) {
       longan::mod_mgr_collect_mono_config(g_local_state, game_dir, name,
                                           guest_exe, exe_path, &mono_mod_dirs,
                                           &mono_preloader, &mono_exe);
@@ -1979,7 +2126,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   trt_image* img = nullptr;
   checkpoint_phase(longan::launch_phase::native_mapping);
   const std::string resolved_exe_path =
-      longan::trt_settings_mods_enabled()
+      (armed_mods > 0)
           ? longan::mod_mgr_resolve_guest_path(guest_exe, exe_path)
           : exe_path;
   {
@@ -2031,18 +2178,18 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   if (effective_exe != exe) {
     trt_images_register_alias(img, exe.c_str());
   }
-  if (longan::trt_settings_mods_enabled()) {
-    const auto asi_plugins = longan::mod_mgr_collect_preload_dlls(
+  if (armed_mods > 0) {
+    const auto preload_plugins = longan::mod_mgr_collect_preload_dlls(
         g_local_state, game_dir, name, img->is_pe32 != 0);
-    for (const auto& asi_path : asi_plugins) {
-      const size_t sl = asi_path.find_last_of("/\\");
+    for (const auto& plug_path : preload_plugins) {
+      const size_t sl = plug_path.find_last_of("/\\");
       const std::string bname =
-          (sl == std::string::npos) ? asi_path : asi_path.substr(sl + 1);
-      trt_image* asi_img = trt_load_pe(asi_path.c_str(), bname.c_str(), 1);
+          (sl == std::string::npos) ? plug_path : plug_path.substr(sl + 1);
+      trt_image* plug_img = trt_load_pe(plug_path.c_str(), bname.c_str(), 1);
       char alog[512];
-      snprintf(alog, sizeof(alog), "mods: preload %s ASI plugin '%s' -> %s",
+      snprintf(alog, sizeof(alog), "mods: preload %s plugin '%s' -> %s",
                img->is_pe32 ? "PE32" : "PE64", bname.c_str(),
-               asi_img ? "LOADED" : "FAILED");
+               plug_img ? "LOADED" : "FAILED");
       longan::log_line(alog);
     }
   }
@@ -2052,7 +2199,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     longan::log_line(line);
     x86_context xctx = {};
     x86_cpu_init(&xctx);
-    xctx.log = [](const char* s) { longan::log_line(s); };
+    xctx.log = &uwp_log;
     checkpoint_phase(longan::launch_phase::x86_execution);
     int rc = x86_run_pe32(&xctx, img->base, img->size_of_image,
                           img->guest_base, img->entry_rva, 0x00100000, 0x00100000, img);
@@ -2071,7 +2218,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
 }
 
 // ---------------- Steam account sync & overlay bridge ----------------
-void rescan_games();
+void rescan_games(const char* reason);
 
 void sync_steam_to_ui() {
   static ULONGLONG next_refresh = 0;
@@ -2107,15 +2254,42 @@ void sync_steam_to_ui() {
   }
   longan::ui_set_steam_items(ui_items);
 
+  longan::steam_client_tick_social();
+  const auto social=longan::steam_client_social();
   std::vector<longan::ui_steam_friend> ui_friends;
-  const int nf = trt_steam_get_friend_count();
-  for (int i = 0; i < nf; ++i) {
-    trt_steam_friend_info fi{};
-    if (trt_steam_get_friend_at(i, &fi) == 0) {
-      ui_friends.push_back({u82ws(fi.persona), fi.state, u82ws(fi.game_name)});
+  if (social.friends_loaded) {
+    ui_friends.reserve(social.friends.size());
+    for (const auto& friend_info : social.friends) {
+      const auto name=friend_info.name.empty() ?
+          L"Steam friend" : u82ws(friend_info.name);
+      ui_friends.push_back({name, friend_info.state, u82ws(friend_info.game)});
+    }
+  } else if (acct.signed_in) {
+    const int nf=trt_steam_get_friend_count();
+    for (int i=0; i<nf; ++i) {
+      trt_steam_friend_info fi{};
+      if (trt_steam_get_friend_at(i,&fi)==0)
+        ui_friends.push_back({u82ws(fi.persona),fi.state,u82ws(fi.game_name)});
     }
   }
   longan::ui_set_steam_friends(ui_friends);
+  static uint64_t last_social_notification=0;
+  std::vector<std::wstring> notifications;
+  notifications.reserve(social.notifications.size());
+  for (const auto& event : social.notifications) {
+    const auto person=std::find_if(social.friends.begin(),social.friends.end(),
+                                 [&](const auto& f){return f.id==event.friend_id;});
+    auto notice=u82ws(event.text);
+    if (person!=social.friends.end() && !person->name.empty())
+      notice+=L" from "+u82ws(person->name);
+    if (event.id>last_social_notification) {
+      last_social_notification=event.id;
+      longan::ui_toast(notice,4.5f);
+    }
+    notifications.push_back(std::move(notice));
+  }
+  longan::ui_set_steam_social(u82ws(social.status), social.friends_loaded, social.needs_relink,
+                             std::move(notifications));
 
   std::vector<longan::ui_steam_ach> ui_achs;
   const int na = trt_steam_get_achievement_count();
@@ -2140,6 +2314,12 @@ void steam_begin() {
 const wchar_t* k_input_choices[4] = {L"auto", L"controller", L"kbm",
                                      L"pad2kbm"};
 const wchar_t* k_cap_choices[4] = {L"0", L"30", L"60", L"120"};
+const wchar_t* k_theme_choices[8] = {
+    L"Champagne", L"Azure", L"Crimson", L"Emerald",
+    L"Ultraviolet", L"Sunset", L"Sakura", L"Ghost"};
+const wchar_t* k_bg_style_choices[8] = {
+    L"Waves", L"Gradient", L"Solid", L"Aurora",
+    L"Starfield", L"Particles", L"Plasma", L"Neon Grid"};
 
 void sync_settings_rows() {
   const auto s = longan::settings_get_global();
@@ -2261,6 +2441,36 @@ void sync_settings_rows() {
   wcscpy(g_set_rows[i].label, L"FMOD FSB5 audio decode");
   set_bool(g_set_rows[i], s.fsb_decode);
   ++i;
+  // 21 Anonymous crash & launch telemetry
+  wcscpy(g_set_rows[i].label, L"Anonymous crash & launch reports");
+  set_bool(g_set_rows[i], s.crash_report);
+  ++i;
+  // 22 Color theme
+  wcscpy(g_set_rows[i].label, L"Color theme");
+  g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = true;
+  g_set_rows[i].is_int = false;
+  wcscpy(g_set_rows[i].value, k_theme_choices[std::clamp(s.theme_preset, 0, 7)]);
+  ++i;
+  // 23 Background style
+  wcscpy(g_set_rows[i].label, L"Background");
+  g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = true;
+  g_set_rows[i].is_int = false;
+  wcscpy(g_set_rows[i].value, k_bg_style_choices[std::clamp(s.bg_style, 0, 7)]);
+  ++i;
+  // 24 Background brightness
+  wcscpy(g_set_rows[i].label, L"Background brightness (50-100)");
+  g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
+  g_set_rows[i].is_int = true;
+  swprintf(g_set_rows[i].value, 64, L"%d", s.bg_brightness);
+  ++i;
+  // 25 Background animation
+  wcscpy(g_set_rows[i].label, L"Background animation");
+  set_bool(g_set_rows[i], s.bg_motion);
+  ++i;
+  wcscpy(g_set_rows[i].label, L"Animations");
+  wcscpy(g_set_rows[i].value, L"Open");
+  g_set_rows[i].is_choice = true;
+  ++i;
   g_set_count = i;
 }
 
@@ -2304,7 +2514,20 @@ void apply_settings_rows() {
       else if (wcscmp(r.value, L"Ultra") == 0) s.texture_quality = 3;
       else s.texture_quality = 2;
     } else if (i == 20) s.fsb_decode = (wcscmp(r.value, L"1") == 0);
+    else if (i == 21) s.crash_report = (wcscmp(r.value, L"1") == 0);
+    else if (i == 22) {
+      for (int k = 0; k < 8; ++k)
+        if (wcscmp(r.value, k_theme_choices[k]) == 0) { s.theme_preset = k; break; }
+    } else if (i == 23) {
+      for (int k = 0; k < 8; ++k)
+        if (wcscmp(r.value, k_bg_style_choices[k]) == 0) { s.bg_style = k; break; }
+    } else if (i == 24) {
+      s.bg_brightness = _wtoi(r.value);
+    } else if (i == 25) {
+      s.bg_motion = (wcscmp(r.value, L"1") == 0);
+    }
   }
+  if (!s.crash_report) longan::telemetry_purge_queue(g_local_state);
   if (!longan::settings_store(s, g_local_state)) {
     sync_settings_rows();
     longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
@@ -2320,12 +2543,14 @@ void apply_settings_rows() {
 
 void reset_all_settings() {
   longan::host_settings def{};
+  def.telemetry_prompt_done = longan::settings_get_global().telemetry_prompt_done;
   if (!longan::settings_store(def, g_local_state)) {
     sync_settings_rows();
     longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
     longan::ui_toast(L"Could not save settings. Check free storage.", 4.0f);
     return;
   }
+  longan::telemetry_purge_queue(g_local_state);
   apply_bridge_launch_settings();
   sync_settings_rows();
   longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
@@ -2350,6 +2575,10 @@ void request_settings_reset() {
 // toggle for bools. Returns true when something changed.
 bool edit_setting_row(int dir) {
   if (g_set_selected < 0 || g_set_selected >= g_set_count) return false;
+  if (g_set_selected == 26) {
+    longan::motion::editor.open();
+    return false;
+  }
   longan::ui_setting& r = g_set_rows[g_set_selected];
   if (r.is_bool) {
     r.value[0] = (wcscmp(r.value, L"1") == 0) ? L'0' : L'1';
@@ -2358,13 +2587,16 @@ bool edit_setting_row(int dir) {
   }
   if (r.is_choice) {
     static const wchar_t* k_tex_choices[4] = {L"Low", L"Medium", L"High", L"Ultra"};
-    const wchar_t** list = (g_set_selected == 13) ? k_cap_choices
-                         : (g_set_selected == 19) ? k_tex_choices
-                                                  : k_input_choices;
+    const wchar_t** list = k_input_choices;
+    int count = 4;
+    if (g_set_selected == 13) { list = k_cap_choices; count = 4; }
+    else if (g_set_selected == 19) { list = k_tex_choices; count = 4; }
+    else if (g_set_selected == 22) { list = k_theme_choices; count = 8; }
+    else if (g_set_selected == 23) { list = k_bg_style_choices; count = 8; }
     int cur = 0;
-    for (int k = 0; k < 4; ++k)
+    for (int k = 0; k < count; ++k)
       if (wcscmp(r.value, list[k]) == 0) cur = k;
-    cur = (cur + dir + 4) % 4;
+    cur = (cur + dir + count) % count;
     wcscpy(r.value, list[cur]);
     return true;
   }
@@ -2375,6 +2607,7 @@ bool edit_setting_row(int dir) {
     else if (g_set_selected == 15) { step = 5; lo = 0; hi = 50; }
     else if (g_set_selected == 16) { step = 5; lo = 10; hi = 50; }
     else if (g_set_selected == 18) { step = 10; lo = 50; hi = 200; }
+    else if (g_set_selected == 24) { step = 5; lo = 50; hi = 100; }
     int v = _wtoi(r.value) + dir * step;
     if (v < lo) v = lo;
     if (v > hi) v = hi;
@@ -2407,7 +2640,6 @@ struct tiramisu_host
   bool m_rescan_pending = false;
   bool m_rescan_pending_full = false;
   std::string m_rescan_pending_game;
-  ULONGLONG m_next_full_rescan_ms = 0;  // periodic root rescan (30 s)
 
   IFrameworkView CreateView() { return *this; }
   void Initialize(CoreApplicationView const&) {
@@ -2720,7 +2952,7 @@ struct tiramisu_host
       const auto install = longan::inspect_steam_install(it.install_dir);
       if (install.app_id != app_id || install.state != longan::steam_install_state::ready) {
         longan::steam_client_rescan_local();
-        rescan_games_root_only();
+        rescan_games_root_only("steam");
         longan::ui_toast(L"Steam install is incomplete or its executable is missing", 4.0f);
         return;
       }
@@ -2729,11 +2961,11 @@ struct tiramisu_host
       };
       auto game = std::find_if(g_games.begin(), g_games.end(), matches_install);
       if (game == g_games.end()) {
-        rescan_games_root_only();
+        rescan_games_root_only("steam");
         game = std::find_if(g_games.begin(), g_games.end(), matches_install);
       }
       if (game == g_games.end()) {
-        rescan_games();
+        rescan_games("steam");
         game = std::find_if(g_games.begin(), g_games.end(), matches_install);
       }
       std::string launch_name = it.title;
@@ -2765,8 +2997,120 @@ struct tiramisu_host
     }
   }
 
+  void dispatch_steam_click(const longan::ui_click& hit) {
+    switch (hit.type) {
+      case longan::ui_click_type::steam_action:
+        trigger_steam_item_action(
+            hit.index > 0 ? static_cast<unsigned>(hit.index)
+                          : longan::ui_steam_selected_app());
+        break;
+      case longan::ui_click_type::steam_qr:
+        steam_begin();
+        longan::ui_toast(L"Generating Steam Mobile QR code…", 2.5f);
+        break;
+      case longan::ui_click_type::steam_sign_out:
+        longan::steam_client_sign_out();
+        longan::ui_toast(L"Signed out of Steam", 2.5f);
+        break;
+      case longan::ui_click_type::steam_refresh:
+        longan::steam_client_refresh_remote(
+            []() { g_steam_needs_rescan.store(true); });
+        longan::ui_toast(L"Refreshing Steam library…", 2.4f);
+        break;
+      default:
+        break;
+    }
+  }
+
+  enum class tools_view { root, mods_games, mods_detail };
+  tools_view g_tools_view = tools_view::root;
+  std::string g_tools_mods_game;
+
+  const game_entry* find_tools_mods_game() const {
+    for (const auto& ge : g_games) {
+      if (_stricmp(ge.name.c_str(), g_tools_mods_game.c_str()) == 0) return &ge;
+    }
+    return nullptr;
+  }
+
   void sync_tools_list() {
+    if (g_tools_view == tools_view::mods_games) {
+      longan::ui_set_tools_title(L"Mods — Select Game");
+      std::vector<longan::ui_tool_item> items;
+      items.push_back({L"← Back to Tools", L"Return to Console Tools", L"BACK"});
+      for (const auto& ge : g_games) {
+        longan::mod_game_state mst;
+        longan::mod_mgr_load_state(g_local_state, ge.dir, ge.name, &mst);
+        std::wstring desc;
+        std::wstring badge;
+        if (mst.mods.empty()) {
+          desc = L"No mods installed";
+          badge = L"NONE";
+        } else if (!longan::trt_settings_mods_enabled()) {
+          desc = L"Global mods disabled in Settings · " +
+                 std::to_wstring(mst.mods.size()) + L" installed";
+          badge = L"OFF";
+        } else if (!mst.mods_enabled ||
+                   _stricmp(mst.active_profile.c_str(), "vanilla") == 0) {
+          desc = L"Profile: " + u82ws(mst.active_profile) + L" · " +
+                 std::to_wstring(mst.mods.size()) + L" installed (paused)";
+          badge = L"OFF";
+        } else {
+          const int en = mst.enabled_count();
+          desc = L"Profile: " + u82ws(mst.active_profile) + L" · " +
+                 std::to_wstring(en) + L"/" + std::to_wstring(mst.mods.size()) +
+                 L" active";
+          badge = en > 0 ? L"ON" : L"OFF";
+        }
+        items.push_back({u82ws(ge.name), desc, badge});
+      }
+      longan::ui_set_tools(items, longan::ui_tools_selected(), g_tool_result);
+      return;
+    }
+    if (g_tools_view == tools_view::mods_detail) {
+      const game_entry* ge = find_tools_mods_game();
+      if (!ge) {
+        g_tools_view = tools_view::mods_games;
+        sync_tools_list();
+        return;
+      }
+      longan::ui_set_tools_title(L"Mods — " + u82ws(ge->name));
+      longan::mod_game_state mst;
+      longan::mod_mgr_load_state(g_local_state, ge->dir, ge->name, &mst);
+      std::vector<longan::ui_tool_item> items;
+      items.push_back({L"← Back to Games", L"Choose another game", L"BACK"});
+      items.push_back({L"Master Mods Toggle",
+                       longan::trt_settings_mods_enabled()
+                           ? L"Enable or disable all mods for this game"
+                           : L"Global mods_enabled=0 in Settings",
+                       mst.mods_enabled ? L"ON" : L"OFF"});
+      items.push_back({L"Active Profile",
+                       L"Press A to cycle profile (" +
+                           std::to_wstring(mst.profiles.size()) + L" available)",
+                       u82ws(mst.active_profile)});
+      if (mst.mods.empty()) {
+        items.push_back({L"No mods installed",
+                         L"Drop a .zip or mod folder on the LAN dashboard",
+                         L"NONE"});
+      } else {
+        for (size_t i = 0; i < mst.mods.size(); ++i) {
+          const auto& m = mst.mods[i];
+          std::wstring desc = u82ws(m.loader_kind) + L" · " +
+                              std::to_wstring(m.file_count) + L" files";
+          if (m.conflict_count > 0) {
+            desc += L" · " + std::to_wstring(m.conflict_count) + L" overlap";
+          }
+          items.push_back({L"#" + std::to_wstring(i + 1) + L" " + u82ws(m.name),
+                           desc, m.enabled ? L"ON" : L"OFF"});
+        }
+      }
+      longan::ui_set_tools(items, longan::ui_tools_selected(), g_tool_result);
+      return;
+    }
+
+    longan::ui_set_tools_title(L"Console Tools");
     std::vector<longan::ui_tool_item> items = {
+        {L"Mods", L"Toggle per-game mods, profiles & master switch", L"OPEN"},
         {L"Rescan Game Library", L"Internal and accessible USB game folders", L"RUN"},
         {L"Refresh Game Cover Art", L"Refresh available cover art", L"RUN"},
         {L"Run Runtime Self-Test", L"Verify PE64 loader & syscall hooks", L"RUN"},
@@ -2781,33 +3125,112 @@ struct tiramisu_host
   }
 
   void run_console_tool(int idx) {
+    if (g_tools_view == tools_view::mods_games) {
+      if (idx == 0) {
+        g_tools_view = tools_view::root;
+        g_tool_result.clear();
+        longan::ui_set_tools({}, 0, g_tool_result);
+        sync_tools_list();
+        longan::ui_sfx_back();
+        return;
+      }
+      const int gi = idx - 1;
+      if (gi >= 0 && gi < static_cast<int>(g_games.size())) {
+        g_tools_mods_game = g_games[gi].name;
+        g_tools_view = tools_view::mods_detail;
+        g_tool_result.clear();
+        longan::ui_set_tools({}, 0, g_tool_result);
+        sync_tools_list();
+        longan::ui_sfx_confirm();
+      }
+      return;
+    }
+    if (g_tools_view == tools_view::mods_detail) {
+      const game_entry* ge = find_tools_mods_game();
+      if (!ge || idx == 0) {
+        g_tools_view = tools_view::mods_games;
+        g_tool_result.clear();
+        longan::ui_set_tools({}, 0, g_tool_result);
+        sync_tools_list();
+        longan::ui_sfx_back();
+        return;
+      }
+      longan::mod_game_state mst;
+      longan::mod_mgr_load_state(g_local_state, ge->dir, ge->name, &mst);
+      if (idx == 1) {
+        const bool next_en = !mst.mods_enabled;
+        if (longan::mod_mgr_toggle_master(g_local_state, ge->dir, ge->name, next_en)) {
+          g_mod_badge_dirty.store(true);
+          g_tool_result = next_en ? L"Mods enabled" : L"Mods disabled (vanilla)";
+        }
+      } else if (idx == 2) {
+        if (mst.profiles.empty()) mst.profiles = {"default", "vanilla"};
+        int cur = 0;
+        for (int i = 0; i < static_cast<int>(mst.profiles.size()); ++i) {
+          if (_stricmp(mst.profiles[i].c_str(), mst.active_profile.c_str()) == 0) {
+            cur = i;
+            break;
+          }
+        }
+        const std::string& next_prof =
+            mst.profiles[(cur + 1) % static_cast<int>(mst.profiles.size())];
+        if (longan::mod_mgr_set_profile(g_local_state, ge->dir, ge->name, next_prof)) {
+          g_mod_badge_dirty.store(true);
+          g_tool_result = L"Profile: " + u82ws(next_prof);
+        }
+      } else {
+        const int mi = idx - 3;
+        if (mi >= 0 && mi < static_cast<int>(mst.mods.size())) {
+          const auto& mod = mst.mods[static_cast<size_t>(mi)];
+          const bool next_en = !mod.enabled;
+          if (longan::mod_mgr_toggle_mod(g_local_state, ge->dir, ge->name,
+                                         mod.name, next_en)) {
+            g_mod_badge_dirty.store(true);
+            g_tool_result = u82ws(mod.name) + (next_en ? L" -> ON" : L" -> OFF");
+          }
+        }
+      }
+      sync_tools_list();
+      longan::ui_sfx_confirm();
+      if (!g_tool_result.empty()) longan::ui_toast(g_tool_result, 2.5f);
+      return;
+    }
+
     switch (idx) {
       case 0:
+        g_tools_view = tools_view::mods_games;
+        g_tool_result = g_games.empty() ? L"No games installed yet"
+                                        : L"Pick a game to manage mods";
+        longan::ui_set_tools({}, 0, g_tool_result);
+        sync_tools_list();
+        longan::ui_sfx_confirm();
+        return;
+      case 1:
         longan::usb_storage::poll(true);
-        rescan_games();
+        rescan_games("manual");
         g_tool_result = L"Rescanned: " + std::to_wstring(g_games.size()) + L" games";
         break;
-      case 1:
+      case 2:
         longan::cover_art_reset_queue();
-        rescan_games();
+        rescan_games("manual");
         g_tool_result = L"Cover art refresh queued for " +
                         std::to_wstring(g_games.size()) + L" games";
         break;
-      case 2: {
+      case 3: {
         const auto gr = run_game("selftest", "guest_hello.exe", package_install_path());
         g_tool_result = L"Self-test: " + u82ws(trt_errstr(gr.map_rc));
         break;
       }
-      case 3:
+      case 4:
         g_mouse_mode = !g_mouse_mode;
         g_tool_result = g_mouse_mode ? L"Gamepad-as-Mouse ON" : L"Gamepad-as-Mouse OFF";
         break;
-      case 4:
+      case 5:
         g_kbd_mouse_mode = !g_kbd_mouse_mode;
         refresh_control_hint();
         g_tool_result = g_kbd_mouse_mode ? L"KBM Cursor ON (F8)" : L"KBM Cursor OFF";
         break;
-      case 5:
+      case 6:
         try {
           winrt::Windows::UI::ViewManagement::InputPane::GetForCurrentView().TryShow();
           g_tool_result = L"On-Screen Keyboard requested";
@@ -2815,7 +3238,7 @@ struct tiramisu_host
           g_tool_result = L"On-Screen Keyboard unavailable";
         }
         break;
-      case 6:
+      case 7:
         refresh_storage_stats();
         run_probes();
         g_tool_result = L"Storage & hardware probes refreshed";
@@ -2858,7 +3281,7 @@ struct tiramisu_host
         ok = delete_dir_recursive_host(dir);
       }
       longan::ui_sfx_delete();
-      rescan_games();
+      rescan_games("uninstall");
       refresh_storage_stats();
       longan::ui_toast(
           ok ? (L"Uninstalled " + u82ws(name))
@@ -2879,7 +3302,7 @@ struct tiramisu_host
     if (qsel == 0) {
       g_quick_menu_open = false;
       longan::ui_set_quick_menu(false);
-    } else if (qsel == 1 || qsel == 4) {
+    } else if (qsel == 1) {
       longan::steam_client_refresh_remote(
           []() { g_steam_needs_rescan.store(true); });
       longan::ui_toast(L"Refreshing Steam profile & friends…", 2.5f);
@@ -2893,6 +3316,72 @@ struct tiramisu_host
     }
   }
 
+  // In-game overlay (F9 / View+Menu / POST /api/overlay). Opening starves
+  // the guest's input (trt input.cpp) after releasing anything held, so
+  // menu navigation can never leak into the game; closing hands input
+  // back. The guest keeps running throughout -- nothing is suspended.
+  void overlay_set_open(bool open) {
+    if (open) {
+      // OVERLAY SHIP GATE (2026-12-04): the state machine, triggers and
+      // input isolation are verified, but the Present-path composite does
+      // not reliably reach the screen (invisible over bridge guests) and
+      // crashed the system graphics stack with a heap-corruption
+      // fail-fast over a passthrough guest (Celeste). Opening stays
+      // disabled until the composite draws on the host's own present.
+      // Closing is never gated. Remove this return to re-enable.
+      return;
+      if (!g_guest_running.load() || g_overlay_open) return;
+      if (g_quick_menu_open) {
+        g_quick_menu_open = false;
+        longan::ui_set_quick_menu(false);
+      }
+      trt_input_release_all();
+      trt_input_set_guest_starved(true);
+      longan::ui_overlay_set_open(true);
+      if (!longan::ui_overlay_is_open()) {
+        trt_input_set_guest_starved(false);
+        return;
+      }
+      g_overlay_open = true;
+      longan::webxfer_set_overlay_open(true);
+      longan::log_line("host: overlay opened");
+    } else {
+      if (!g_overlay_open) return;
+      g_overlay_open = false;
+      longan::ui_overlay_set_open(false);
+      longan::webxfer_set_overlay_open(false);
+      trt_input_set_guest_starved(false);
+      longan::log_line("host: overlay closed");
+    }
+  }
+
+  void execute_overlay_action(longan::overlay_action act) {
+    using longan::overlay_action;
+    switch (act) {
+      case overlay_action::resume:
+        overlay_set_open(false);
+        break;
+      case overlay_action::go_home:
+        overlay_set_open(false);
+        longan::ui_set_screen(longan::UI_SHELF);
+        request_guest_stop();
+        break;
+      case overlay_action::launch_game: {
+        const std::string name = longan::ui_overlay_selected_game_key();
+        overlay_set_open(false);
+        if (!name.empty()) {
+          // The existing launch funnel: the dispatch below consumes
+          // g_pending_launch once the current guest has exited.
+          g_pending_launch = {name, {}, {}};
+          request_guest_stop();
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
   void launcher_click() {
     if (longan::boot_anim_is_active()) {
       longan::boot_anim_skip();
@@ -2902,6 +3391,11 @@ struct tiramisu_host
     g_controller_active.store(false);
     int x, y;
     trt_mouse_pos(&x, &y);
+    if (longan::motion::session.editing) {
+      longan::ui_motion_click(x, y);
+      return;
+    }
+    longan::ui_motion_confirm(x, y);
     const auto hit = longan::ui_hit_test(x, y);
     switch (hit.type) {
       case longan::ui_click_type::quick_menu_item:
@@ -2960,7 +3454,7 @@ struct tiramisu_host
         break;
       case longan::ui_click_type::rescan_usb:
         longan::usb_storage::poll(true);
-        rescan_games();
+        rescan_games("manual");
         longan::ui_sfx_confirm();
         longan::ui_toast(L"Rescanned USB & Library: " + std::to_wstring(g_games.size()) + L" games", 2.5f);
         break;
@@ -3016,7 +3510,7 @@ struct tiramisu_host
         if (hit.index >= 0 && hit.index < g_set_count) {
           const bool same = (g_set_selected == hit.index);
           g_set_selected = hit.index;
-          if ((g_set_rows[hit.index].is_bool || same) && edit_setting_row(1))
+          if ((g_set_rows[hit.index].is_bool || same || hit.index == 26) && edit_setting_row(1))
             apply_settings_rows();
           longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
         }
@@ -3033,13 +3527,19 @@ struct tiramisu_host
       case longan::ui_click_type::select_steam:
         break;
       case longan::ui_click_type::steam_action:
-        trigger_steam_item_action(longan::ui_steam_selected_app());
-        break;
       case longan::ui_click_type::steam_qr:
-        steam_begin();
+      case longan::ui_click_type::steam_sign_out:
+      case longan::ui_click_type::steam_refresh:
+        dispatch_steam_click(hit);
         break;
       case longan::ui_click_type::run_tool:
         run_console_tool(hit.index);
+        break;
+      case longan::ui_click_type::telemetry_opt_in:
+        finish_telemetry_prompt(true);
+        break;
+      case longan::ui_click_type::telemetry_opt_out:
+        finish_telemetry_prompt(false);
         break;
       case longan::ui_click_type::none:
         break;
@@ -3079,6 +3579,9 @@ struct tiramisu_host
     // ---- persisted settings (dashboard-editable; consumed by bridges) ----
     // Load first: apply_console_hardware_profile starts from the stored
     // settings and must not overwrite them with defaults on every boot.
+    longan::motion::store_root = g_local_state;
+    longan::motion::read_config(0, longan::motion::session.applied);
+    update_system_motion_setting();
     const int applied = longan::settings_load(g_local_state);
     g_network_games_dir = longan::settings_get().network_games_root;
     longan::webxfer_set_network_games_dir(g_network_games_dir);
@@ -3191,9 +3694,8 @@ struct tiramisu_host
                  L"Audio ready", url_step},
                 L"Scanning for games…", false);
     longan::usb_storage::poll(true);
-    rescan_games();
+    rescan_games("boot");
     longan::steam_client_init(g_local_state, g_games_dir);
-    trt_steam_load_account(g_local_state.c_str());
     setup_steps({L"Storage ready", graphics_step, L"Gamepads probed",
                  L"Audio ready", url_step, L"Game shelf scanned"},
                 L"Running the built-in self-test…", false);
@@ -3232,8 +3734,61 @@ struct tiramisu_host
     longan::ui_dismiss_first_run();
     g_screen = longan::UI_SHELF;
     longan::ui_set_screen(g_screen);
-    if (!install.empty()) {
+    bool answered = longan::settings_get_global().telemetry_prompt_done;
+    if (!answered && !g_local_state.empty()) {
+      const std::string marker = g_local_state + "\\telemetry_prompt_done.flag";
+      if (FILE* f = fopen(marker.c_str(), "rb")) {
+        char ch = '0';
+        (void)fread(&ch, 1, 1, f);
+        fclose(f);
+        answered = true;
+        auto s = longan::settings_get_global();
+        s.telemetry_prompt_done = true;
+        s.crash_report = (ch == '1');
+        if (!longan::settings_store(s, g_local_state)) {
+          longan::log_line("telemetry: failed to self-heal settings.ini from telemetry_prompt_done.flag");
+        }
+        sync_settings_rows();
+        longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
+      }
+    }
+    if (!answered) {
+      longan::ui_set_telemetry_modal(true);
+    }
+    if (longan::trt_settings_crash_report()) {
+      longan::telemetry_start_upload_async(g_local_state);
+    } else {
+      longan::telemetry_purge_queue(g_local_state);
+    }
+    if (!install.empty() && !longan::motion::reduced()) {
       longan::boot_anim_start(install + "\\boot_anim.tanim");
+    }
+  }
+
+  void finish_telemetry_prompt(bool opt_in) {
+    longan::ui_set_telemetry_modal(false);
+    if (!g_local_state.empty()) {
+      const std::string marker = g_local_state + "\\telemetry_prompt_done.flag";
+      if (FILE* f = fopen(marker.c_str(), "wb")) {
+        const char ch = opt_in ? '1' : '0';
+        fwrite(&ch, 1, 1, f);
+        fclose(f);
+      }
+    }
+    auto s = longan::settings_get_global();
+    s.telemetry_prompt_done = true;
+    if (opt_in) s.crash_report = true;
+    if (!longan::settings_store(s, g_local_state)) {
+      longan::log_line("telemetry: settings_store failed in finish_telemetry_prompt");
+    }
+    sync_settings_rows();
+    longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
+    longan::ui_sfx_confirm();
+    if (opt_in) {
+      longan::ui_toast(L"Anonymous crash & launch reports enabled", 2.8f);
+      longan::telemetry_start_upload_async(g_local_state);
+    } else {
+      longan::telemetry_purge_queue(g_local_state);
     }
   }
 
@@ -3547,7 +4102,8 @@ struct tiramisu_host
         const bool guest_running = g_guest_running.load();
         const bool virtual_pointer = g_mouse_mode || g_kbd_mouse_mode ||
             longan::pointer_event_recent(now_input_ms, m_last_web_pointer_ms, 12000);
-        const bool launcher_drawing = !guest_running || g_quick_menu_open;
+        const bool launcher_drawing =
+            !guest_running || g_quick_menu_open || g_overlay_open;
         const auto cursor = longan::choose_cursor({
             g_input_focused, longan::boot_anim_is_active(), guest_running,
             g_quick_menu_open, launcher_drawing && longan::ui_can_draw_cursor(),
@@ -3576,11 +4132,14 @@ struct tiramisu_host
         longan::set_guest_cursor_visible(draw_pointer && cursor == longan::cursor_owner::guest);
 
         // Launcher mouse wheel scrolling across all screens
-        if (!g_guest_running.load() && !g_setup_active) {
+        if (!g_guest_running.load() && !g_setup_active &&
+            !longan::ui_telemetry_modal_visible()) {
           const i32 wh = trt_mouse_wheel();
           if (wh != 0) {
             const int dir = (wh > 0) ? -1 : 1;
-            if (g_screen == longan::UI_SETTINGS && g_set_count > 0) {
+            if (longan::motion::session.editing)
+              longan::motion::editor.move(dir);
+            else if (g_screen == longan::UI_SETTINGS && g_set_count > 0) {
               g_set_selected = longan::ui_settings_step(dir);
               longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
             } else if (g_screen == longan::UI_STEAM) {
@@ -3618,7 +4177,8 @@ struct tiramisu_host
         const bool want_lb = (b & XINPUT_GAMEPAD_LEFT_SHOULDER) ||
                              (trt_key_down(0x10 /*VK_SHIFT*/) &&
                               launcher_key(0x09 /*VK_TAB*/));
-        if (!g_guest_running.load() && g_setup_active == false) {
+        if (!g_guest_running.load() && g_setup_active == false &&
+            !longan::ui_telemetry_modal_visible()) {
           if (want_rb && !rb_btn) {
             rb_btn = true;
             on_screen_enter((longan::ui_screen)(((int)g_screen + 1) % longan::UI_TAB_COUNT));
@@ -3718,8 +4278,8 @@ struct tiramisu_host
           }
         }
         const bool alt_f4 = g_guest_running.load() &&
-                            trt_key_down(0x12 /*VK_MENU*/) &&
-                            trt_key_down(0x73 /*VK_F4*/);
+                            trt_key_down_host(0x12 /*VK_MENU*/) &&
+                            trt_key_down_host(0x73 /*VK_F4*/);
         if (alt_f4 && !alt_f4_was) {
           alt_f4_was = true;
           request_guest_stop();
@@ -3732,22 +4292,30 @@ struct tiramisu_host
         const bool ls_dn = pad_ok && !g_mouse_mode && xs.Gamepad.sThumbLY < -15000;
         const bool ls_lt = pad_ok && !g_mouse_mode && xs.Gamepad.sThumbLX < -15000;
         const bool ls_rt = pad_ok && !g_mouse_mode && xs.Gamepad.sThumbLX > 15000;
+        const bool search_typing = !g_guest_running.load() && longan::ui_steam_search_typing();
+        if (!g_guest_running.load()) {
+          u32 chars[64];
+          int count=trt_input_take_chars(chars,64);
+          if (search_typing) {
+            for (int i=0; i<count; ++i) longan::ui_steam_search_append(chars[i]);
+          }
+        }
         const bool want_up = (b & XINPUT_GAMEPAD_DPAD_UP) || ls_up ||
-                             (!km_lock && (launcher_key(0x26 /*VK_UP*/) || launcher_key('W')));
+                             (!km_lock && (launcher_key(0x26 /*VK_UP*/) || (!search_typing && launcher_key('W'))));
         const bool want_dn = (b & XINPUT_GAMEPAD_DPAD_DOWN) || ls_dn ||
-                             (!km_lock && (launcher_key(0x28 /*VK_DOWN*/) || launcher_key('S')));
+                             (!km_lock && (launcher_key(0x28 /*VK_DOWN*/) || (!search_typing && launcher_key('S'))));
         const bool want_lt = (b & XINPUT_GAMEPAD_DPAD_LEFT) || ls_lt ||
-                             (!km_lock && (launcher_key(0x25 /*VK_LEFT*/) || launcher_key('A')));
+                             (!km_lock && (launcher_key(0x25 /*VK_LEFT*/) || (!search_typing && launcher_key('A'))));
         const bool want_rt = (b & XINPUT_GAMEPAD_DPAD_RIGHT) || ls_rt ||
-                             (!km_lock && (launcher_key(0x27 /*VK_RIGHT*/) || launcher_key('D')));
+                             (!km_lock && (launcher_key(0x27 /*VK_RIGHT*/) || (!search_typing && launcher_key('D'))));
         const bool want_go = (b & XINPUT_GAMEPAD_A) ||
-                             (!km_lock && (launcher_key(0x0D /*VK_RETURN*/) ||
+                             (!km_lock && !search_typing && (launcher_key(0x0D /*VK_RETURN*/) ||
                                            launcher_key(0x20 /*VK_SPACE*/)));
         const bool want_back = (b & XINPUT_GAMEPAD_B) ||
                                (!km_lock && launcher_key(0x1B /*VK_ESCAPE*/));
         const bool want_x = ((b & XINPUT_GAMEPAD_X) && !(b & XINPUT_GAMEPAD_BACK)) ||
-                            (!km_lock && launcher_key('X'));
-        const bool want_st = (b & XINPUT_GAMEPAD_Y) || (!km_lock && launcher_key('Y'));
+                            (!km_lock && !search_typing && launcher_key('X'));
+        const bool want_st = (b & XINPUT_GAMEPAD_Y) || (!km_lock && !search_typing && launcher_key('Y'));
         const bool pad_vm = (b & XINPUT_GAMEPAD_BACK) && (b & XINPUT_GAMEPAD_START);
         if (g_guest_running.load()) {
           if (longan::webxfer_poll_stop()) request_guest_stop();
@@ -3759,20 +4327,20 @@ struct tiramisu_host
               (u64)GetTickCount64() - g_guest_stop_since.load() > 10000ull) {
             force_kill_guest("stop ignored 10s");
           }
-          // Back+Start exits the running game immediately. It used to toggle
-          // the quick menu, which made the requested shortcut indistinguishable
-          // from opening an overlay. The quick menu remains available on
-          // Shift+Tab and through Steam's overlay shortcut.
+          // View+Menu (Back+Start) toggles the in-game overlay. It used
+          // to exit the game immediately; exiting now lives in the
+          // overlay's Tiramisu Home row (and on F5 / Alt+F4), so the chord
+          // opens the menu the player asked for instead of killing the
+          // session. The quick menu remains on Shift+Tab / Steam overlay.
           if (pad_vm && !back_start_was) {
             back_start_was = true;
-            if (g_quick_menu_open) {
-              g_quick_menu_open = false;
-              longan::ui_set_quick_menu(false);
-            }
-            request_guest_stop();
+            overlay_set_open(!g_overlay_open);
           } else if (!pad_vm) {
             back_start_was = false;
           }
+          if (g_f9_pressed.exchange(false)) overlay_set_open(!g_overlay_open);
+          if (longan::webxfer_poll_overlay_toggle())
+            overlay_set_open(!g_overlay_open);
           static bool qm_was = false;
           const bool shift_tab =
               trt_key_down(0x10 /*VK_SHIFT*/) && trt_key_down(0x09 /*VK_TAB*/);
@@ -3782,6 +4350,7 @@ struct tiramisu_host
             // reserved for exiting the game (above).
             if (!qm_was) {
               qm_was = true;
+              if (g_overlay_open) overlay_set_open(false);
               g_quick_menu_open = !g_quick_menu_open;
               longan::ui_set_quick_menu(g_quick_menu_open);
             }
@@ -3792,11 +4361,14 @@ struct tiramisu_host
           back_start_was = false;
           longan::webxfer_poll_stop();
           if (guest_was_running) {
+            if (g_overlay_open) overlay_set_open(false);
+            g_f9_pressed.store(false);
             trt_input_release_all();
             trt_input_reset_cursor_mode(false);
             g_mouse_mode = false;
             g_guest_input_mode = longan::guest_input_mode::automatic;
             longan::webxfer_set_running_game("");
+            longan::ui_set_running_game(false, {});
             const std::string gs = get_guest_status();
             if (!gs.empty() && gs != "idle") longan::ui_toast(u82ws(gs), 3.6f);
           }
@@ -3827,6 +4399,8 @@ struct tiramisu_host
         const bool step_lt = nav_pulse(want_lt, d_lt, rep_lt);
         const bool step_rt = nav_pulse(want_rt, d_rt, rep_rt);
 
+        if (want_go && !a_btn && !g_guest_running.load())
+          longan::ui_motion_confirm(-1, -1);
         if (longan::boot_anim_is_active()) {
           // Allow skipping the startup boot animation cleanly with any face button / key
           const bool skip_btn =
@@ -3837,6 +4411,18 @@ struct tiramisu_host
             longan::boot_anim_skip();
             a_btn = b_btn = true;  // latch so skip press never launches a game
           }
+        } else if (!g_guest_running.load() && longan::ui_telemetry_modal_visible()) {
+          if (step_lt || step_up) longan::ui_telemetry_modal_select(0);
+          if (step_rt || step_dn) longan::ui_telemetry_modal_select(1);
+          if (want_go && !a_btn) {
+            a_btn = true;
+            finish_telemetry_prompt(longan::ui_telemetry_modal_selected() == 0);
+          } else if (!want_go) {
+            a_btn = false;
+          }
+          b_btn = want_back;
+          x_btn = want_x;
+          y_btn = want_st;
         } else if (!g_guest_running.load() && g_screen == longan::UI_SHELF) {
           // Home screen: Left/Right (or Up/Down) moves across Continue Playing cards,
           // A launches (or opens Tools if empty), X cycles exe, Y jumps to Tools/Transfer.
@@ -3897,7 +4483,7 @@ struct tiramisu_host
             if (want_st && !y_btn) {
               y_btn = true;
               longan::usb_storage::poll(true);
-              rescan_games();
+              rescan_games("manual");
               longan::ui_sfx_confirm();
               longan::ui_toast(L"Rescanned USB drives (NTFS / exFAT)", 2.5f);
             } else if (!want_st) y_btn = false;
@@ -3954,7 +4540,7 @@ struct tiramisu_host
             if (want_st && !y_btn) {
               y_btn = true;
               longan::usb_storage::poll(true);
-              rescan_games();
+              rescan_games("manual");
               longan::ui_sfx_confirm();
               longan::ui_toast(L"Library rescanned: " + std::to_wstring(g_games.size()) + L" games", 2.5f);
             } else if (!want_st) y_btn = false;
@@ -3983,42 +4569,87 @@ struct tiramisu_host
           } else if (!want_st) y_btn = false;
           if (want_back && !b_btn) {
             b_btn = true;
-            on_screen_enter(longan::UI_SHELF);
+            if (g_tools_view == tools_view::mods_detail) {
+              g_tools_view = tools_view::mods_games;
+              g_tool_result.clear();
+              longan::ui_set_tools({}, 0, g_tool_result);
+              sync_tools_list();
+              longan::ui_sfx_back();
+            } else if (g_tools_view == tools_view::mods_games) {
+              g_tools_view = tools_view::root;
+              g_tool_result.clear();
+              longan::ui_set_tools({}, 0, g_tool_result);
+              sync_tools_list();
+              longan::ui_sfx_back();
+            } else {
+              on_screen_enter(longan::UI_SHELF);
+            }
           } else if (!want_back) b_btn = false;
         } else if (!g_guest_running.load() && g_screen == longan::UI_SETTINGS) {
-          // settings screen nav: up/down select (auto-repeat), LR edit + persist,
-          // A toggle, Y reset defaults, B Home
-          if (step_up || step_dn) {
-            g_set_selected = longan::ui_settings_step(step_up ? -1 : 1);
-            longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
+          if (longan::motion::session.editing) {
+            auto& editor = longan::motion::editor;
+            if (step_up || step_dn)
+              editor.move(step_up ? -1 : 1);
+            if (step_lt || step_rt)
+              editor.activate(step_lt ? -1 : 1, false);
+            if (want_x && !x_btn)
+              editor.select_tab(editor.tab + 1);
+            if (want_go && !a_btn)
+              editor.activate(1, true);
+            if (want_back && !b_btn)
+              longan::motion::session.cancel();
+            x_btn = want_x;
+            a_btn = want_go;
+            b_btn = want_back;
+          } else {
+            // settings screen nav: up/down select (auto-repeat), LR edit + persist,
+            // A toggle, Y reset defaults, B Home
+            if (step_up || step_dn) {
+              g_set_selected = longan::ui_settings_step(step_up ? -1 : 1);
+              longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
+            }
+            if (want_x && !x_btn) {
+              g_set_selected = longan::ui_settings_next_section();
+              longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
+            }
+            x_btn = want_x;
+            if (step_lt && edit_setting_row(-1))
+              apply_settings_rows();
+            if (step_rt && edit_setting_row(1))
+              apply_settings_rows();
+            if (want_go && !a_btn) {
+              a_btn = true;
+              if (edit_setting_row(1))
+                apply_settings_rows();
+            } else if (!want_go)
+              a_btn = false;
+            if (want_st && !y_btn) {
+              y_btn = true;
+              request_settings_reset();
+            } else if (!want_st)
+              y_btn = false;
+            if (want_back && !b_btn) {
+              b_btn = true;
+              on_screen_enter(longan::UI_SHELF);
+            } else if (!want_back)
+              b_btn = false;
           }
-          if (want_x && !x_btn) {
-            g_set_selected = longan::ui_settings_next_section();
-            longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
-          }
-          x_btn = want_x;
-          if (step_lt && edit_setting_row(-1)) apply_settings_rows();
-          if (step_rt && edit_setting_row(1)) apply_settings_rows();
-          if (want_go && !a_btn) {
-            a_btn = true;
-            if (edit_setting_row(1)) apply_settings_rows();
-          } else if (!want_go) a_btn = false;
-          if (want_st && !y_btn) {
-            y_btn = true;
-            request_settings_reset();
-          } else if (!want_st) y_btn = false;
-          if (want_back && !b_btn) {
-            b_btn = true;
-            on_screen_enter(longan::UI_SHELF);
-          } else if (!want_back) b_btn = false;
         } else if (!g_guest_running.load() && g_screen == longan::UI_STEAM) {
-          // on-console Steam screen: up/down select title (auto-repeat), A download/play,
-          // X refresh library, Y QR login, B Home
+          // Steam's Room: D-pad/arrows navigate focus zones (sidebar/content/overlay),
+          // A/Enter opens detail or activates, X/R refreshes library, Y generates QR,
+          // Esc/B closes detail overlay or buy QR (stays on screen if no overlay).
           if (step_up) longan::ui_steam_nav_up();
           if (step_dn) longan::ui_steam_nav_down();
-          if (step_lt) longan::ui_steam_cycle_filter(-1);
-          if (step_rt) longan::ui_steam_cycle_filter(1);
-          const bool want_ref = want_x || (!km_lock && launcher_key('R'));
+          if (step_lt) longan::ui_steam_nav_left();
+          if (step_rt) longan::ui_steam_nav_right();
+          static bool search_enter_was = false, search_erase_was = false;
+          const bool search_enter = search_typing && launcher_key(0x0d);
+          const bool search_erase = search_typing && launcher_key(0x08);
+          const bool submit = search_enter && !search_enter_was;
+          if (search_erase && !search_erase_was) longan::ui_steam_search_erase();
+          search_enter_was = search_enter;
+          search_erase_was = search_erase;
+          const bool want_ref = !search_typing && (want_x || (!km_lock && launcher_key('R')));
           if (want_ref && !x_btn) {
             x_btn = true;
             longan::steam_client_refresh_remote(
@@ -4029,16 +4660,20 @@ struct tiramisu_host
           }
           if (want_go && !a_btn) {
             a_btn = true;
-            trigger_steam_item_action(longan::ui_steam_selected_app());
-          } else if (!want_go) a_btn = false;
-          if (want_st && !y_btn) {
+            dispatch_steam_click(longan::ui_steam_activate());
+          } else if (!want_go && !launcher_key(0x0d)) a_btn = false;
+          if (submit) {
+            a_btn = true;
+            longan::ui_steam_search_submit();
+          }
+          if (!search_typing && want_st && !y_btn) {
             y_btn = true;
             steam_begin();
             longan::ui_toast(L"Generating Steam Mobile QR code…", 2.5f);
           } else if (!want_st) y_btn = false;
           if (want_back && !b_btn) {
             b_btn = true;
-            on_screen_enter(longan::UI_SHELF);
+            longan::ui_steam_back();
           } else if (!want_back) b_btn = false;
         } else {
           a_btn = b_btn = x_btn = y_btn = false;
@@ -4142,7 +4777,7 @@ struct tiramisu_host
       if (!g_guest_running.load()) {
         longan::portal_drop_poll(g_local_state, g_portal_games_dir);
         longan::usb_storage::poll_folder_picker();
-        if (longan::usb_storage::poll()) rescan_games();
+        if (longan::usb_storage::poll()) rescan_games("usb-poll");
         {
           std::string u_id, u_name;
           if (longan::webxfer_poll_usb_install(&u_id, &u_name)) {
@@ -4153,7 +4788,7 @@ struct tiramisu_host
           std::string tmsg;
           if (longan::usb_storage::poll_install_finished(&tmsg)) {
             longan::usb_storage::poll(true);
-            rescan_games();
+            rescan_games("install");
             if (!tmsg.empty()) longan::ui_toast(u82ws(tmsg), 3.4f);
           }
         }
@@ -4161,8 +4796,7 @@ struct tiramisu_host
         // file, and a full rescan re-walks every root + drive on the UI
         // thread — the prime wedge suspect. Pending rescans coalesce and
         // fire at most once per 2 s; when every pending change is for the
-        // same game, only that game's dir is re-scanned. A full (root-only)
-        // rescan still runs every 30 s so other changes surface.
+        // same game, only that game's dir is re-scanned.
         {
           std::string rescan_game;
           if (longan::webxfer_poll_rescan(&rescan_game)) {
@@ -4178,33 +4812,22 @@ struct tiramisu_host
             }
           }
           const ULONGLONG now_ms = (ULONGLONG)GetTickCount64();
-          if (m_next_full_rescan_ms == 0)
-            m_next_full_rescan_ms = now_ms + 30000ull;
           if (m_rescan_pending && now_ms - g_last_rescan_ms >= 2000ull) {
             m_rescan_pending = false;
             if (m_rescan_pending_full) {
               m_rescan_pending_full = false;
               m_rescan_pending_game.clear();
               longan::usb_storage::poll(true);
-              rescan_games();
+              rescan_games("webxfer");
             } else if (!m_rescan_pending_game.empty()) {
               const std::string game = m_rescan_pending_game;
               m_rescan_pending_game.clear();
               // A transfer just landed: arm the in-console autopilot for it.
               longan::host_ap_arm(game);
               longan::log_line(("host: autopilot armed for " + game).c_str());
-              trt_engine_profile sprof;
-              std::string gdir = g_local_state + "\\games\\" + game;
-              trt_synthesize_engine(gdir.c_str(), nullptr, &sprof);
-              rescan_one_game(game);
+              rescan_one_game(game, "install");
               longan::ui_toast(L"Transfer ready: " + u82ws(game), 3.5f);
             }
-            // any rescan resets the periodic clock
-            m_next_full_rescan_ms = now_ms + 30000ull;
-          }
-          if (now_ms >= m_next_full_rescan_ms) {
-            m_next_full_rescan_ms = now_ms + 30000ull;
-            rescan_games_root_only();
           }
         }
         std::string webname;
@@ -4218,7 +4841,7 @@ struct tiramisu_host
           bool found = false;
           for (const auto& ge : g_games)
             if (_stricmp(ge.name.c_str(), webname.c_str()) == 0) { found = true; break; }
-          if (!found) rescan_games();
+          if (!found) rescan_games("launch-miss");
         }
         if (!g_pending_launch.name.empty()) {
           const auto request = std::move(g_pending_launch);
@@ -4315,6 +4938,7 @@ struct tiramisu_host
               }
               g_running_game_name = want;
               g_guest_running.store(true);
+              longan::ui_set_running_game(true, u82ws(want));
               const std::string exe = request.executable.empty() ? ge.exe : request.executable;
               const std::string gdir = ge.dir;
               const std::string img = ge.image;
@@ -4353,10 +4977,70 @@ struct tiramisu_host
       }
 
       trt_openal_pump(8);
+      longan::steam_client_tick_social();
 
       // While a guest owns the host swapchain, do not touch D3D11/DXGI from the UI
       // loop; keep pumping CoreWindow events, XInput, virtual mouse, and OpenAL.
       // EXCEPTION: if the quick menu is open, render it on top of the game.
+      if (g_guest_running.load())
+        longan::swapchain_suspend_motion();
+      if (g_guest_running.load() && g_overlay_open) {
+        // Overlay navigation: D-Pad + left stick + keyboard (host-side
+        // reads -- the guest is input-starved) + kbm cursor click. The
+        // menu itself is composited by the guest's Present hook; this
+        // branch only feeds it input and keeps a parked guest's menu
+        // alive via the throttled fallback composite.
+        static bool ov_up = false, ov_dn = false, ov_go = false,
+                    ov_back = false, ov_click = false;
+        XINPUT_STATE ov_xs{};
+        ZeroMemory(&ov_xs, sizeof(ov_xs));
+        const bool ov_pad = (XInputGetState(0, &ov_xs) == ERROR_SUCCESS);
+        const u16 ov_b = ov_pad ? ov_xs.Gamepad.wButtons : 0;
+        const bool want_up = (ov_b & XINPUT_GAMEPAD_DPAD_UP) != 0 ||
+                             (ov_pad && ov_xs.Gamepad.sThumbLY > 16000) ||
+                             trt_key_down_host(0x26 /*VK_UP*/) ||
+                             trt_key_down_host('W');
+        const bool want_dn = (ov_b & XINPUT_GAMEPAD_DPAD_DOWN) != 0 ||
+                             (ov_pad && ov_xs.Gamepad.sThumbLY < -16000) ||
+                             trt_key_down_host(0x28 /*VK_DOWN*/) ||
+                             trt_key_down_host('S');
+        const bool want_go = (ov_b & XINPUT_GAMEPAD_A) != 0 ||
+                             trt_key_down_host(0x0D /*VK_RETURN*/) ||
+                             trt_key_down_host(0x20 /*VK_SPACE*/);
+        const bool want_bk = (ov_b & XINPUT_GAMEPAD_B) != 0 ||
+                             trt_key_down_host(0x1B /*VK_ESCAPE*/);
+        if (want_up && !ov_up) {
+          ov_up = true;
+          longan::ui_overlay_nav(-1);
+        } else if (!want_up) ov_up = false;
+        if (want_dn && !ov_dn) {
+          ov_dn = true;
+          longan::ui_overlay_nav(1);
+        } else if (!want_dn) ov_dn = false;
+        if (want_go && !ov_go) {
+          ov_go = true;
+          execute_overlay_action(longan::ui_overlay_activate());
+        } else if (!want_go) ov_go = false;
+        if (want_bk && !ov_back) {
+          ov_back = true;
+          if (longan::ui_overlay_back()) overlay_set_open(false);
+        } else if (!want_bk) ov_back = false;
+        // kbm cursor click: NUMPAD0 is the host click in kbm mode (fed by
+        // handle_host_cursor_key into g_km_keys, unaffected by the
+        // starve); the physical mouse button is read host-side likewise.
+        // launcher_click() fires on release, so the overlay does too.
+        const bool click_held = km_key_held(0x60 /*VK_NUMPAD0*/) ||
+                                trt_mouse_button_host(0);
+        if (!click_held && ov_click) {
+          int cx, cy;
+          trt_mouse_pos(&cx, &cy);
+          execute_overlay_action(longan::ui_overlay_click(cx, cy));
+        }
+        ov_click = click_held;
+        longan::ui_overlay_composite_fallback();
+        Sleep(4);
+        continue;
+      }
       if (g_guest_running.load() && !g_quick_menu_open) {
         Sleep(4);
         continue;
@@ -4410,6 +5094,7 @@ struct tiramisu_host
         }
         // sync live Steam persona, friends & unlocked achievements + render overlay
         sync_steam_to_ui();
+      if (!g_guest_running.load()) longan::ui_set_running_game(false, {});
         longan::swapchain_restore_d3d11();
         longan::ui_set_screen(longan::UI_QUICKMENU);
         longan::ui_render();
@@ -4421,10 +5106,11 @@ struct tiramisu_host
       longan::swapchain_restore_launcher_format();
 
       if (g_steam_needs_rescan.exchange(false)) {
-        rescan_games();
+        rescan_games("steam");
         longan::steam_client_rescan_local();
       }
       sync_steam_to_ui();
+      if (!g_guest_running.load()) longan::ui_set_running_game(false, {});
 
       // ---- UI ----
       // FPS tracking for overlay
@@ -4510,11 +5196,15 @@ struct tiramisu_host
           }
           std::wstring m_badge;
           if (static_cast<int>(gi) == g_selected) {
-            if (ge.name != s_mod_badge_game || (mod_now_ms - s_mod_badge_ms) > 650ull) {
+            const bool badge_dirty = g_mod_badge_dirty.exchange(false);
+            if (badge_dirty || ge.name != s_mod_badge_game ||
+                (mod_now_ms - s_mod_badge_ms) > 650ull) {
               longan::mod_game_state mst;
               longan::mod_mgr_load_state(g_local_state, ge.dir, ge.name, &mst);
               if (mst.mods.empty()) {
                 s_mod_badge_val = L"Mods: none";
+              } else if (!longan::trt_settings_mods_enabled()) {
+                s_mod_badge_val = L"Mods: disabled";
               } else if (_stricmp(mst.active_profile.c_str(), "vanilla") == 0 || !mst.mods_enabled) {
                 s_mod_badge_val = L"Mods: vanilla";
               } else {
@@ -4548,6 +5238,14 @@ struct tiramisu_host
         longan::ui_set_lines(lines);
       }
       if (g_screen == longan::UI_TOOLS && !g_setup_active) {
+        if (g_tools_view != tools_view::root) {
+          static ULONGLONG s_tools_mods_sync_ms = 0;
+          const ULONGLONG now_tm = GetTickCount64();
+          if (now_tm - s_tools_mods_sync_ms > 750ull) {
+            s_tools_mods_sync_ms = now_tm;
+            sync_tools_list();
+          }
+        }
         // live log tail on the Tools/Transfer screen: pull the in-memory ring
         static char logbuf[16384];
         logbuf[0] = 0;
@@ -4565,6 +5263,16 @@ struct tiramisu_host
       }
       const float t_sec =
           static_cast<float>(GetTickCount64() - g_boot_ms) * 0.001f;
+      static ULONGLONG accessibility_poll = 0;
+      if (GetTickCount64() >= accessibility_poll) {
+        accessibility_poll = GetTickCount64() + 3000;
+        update_system_motion_setting();
+      }
+      longan::motion::gallery_page =
+          longan::motion::session.editing && longan::motion::editor.tab == 0
+              ? longan::motion::gallery_start(longan::motion::session.draft.effect)
+              : -1;
+      longan::motion::focused = g_input_focused;
       longan::swapchain_render_frame(t_sec);
       longan::ui_render();
       longan::swapchain_present();

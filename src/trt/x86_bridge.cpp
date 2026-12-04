@@ -794,6 +794,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"ntdll","NtWaitForSingleObject",3},{"ntdll","NtSetEvent",2},
         {"ntdll","NtTerminateProcess",2},{"ntdll","ZwTerminateProcess",2},
         {"ntdll","NtQueryInformationFile",5},{"ntdll","NtQueryInformationProcess",5},
+        {"ntdll","NtSetInformationThread",4},{"ntdll","ZwSetInformationThread",4},
         {"ntdll","NtQuerySystemInformation",4},{"ntdll","RtlGetVersion",1},
         {"ntdll","RtlVerifyVersionInfo",4},{"ntdll","RtlAddFunctionTable",3},
         {"ntdll","RtlDeleteFunctionTable",1},{"ntdll","RtlCaptureContext",1},

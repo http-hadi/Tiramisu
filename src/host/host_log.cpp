@@ -94,6 +94,8 @@ std::string log_open(const std::string& package_path) {
   return g_local_state;
 }
 
+const std::string& log_local_state() { return g_local_state; }
+
 void log_line(const char* line) {
   if (!line) return;
   ring_push(line);

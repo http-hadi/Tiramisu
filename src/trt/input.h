@@ -32,6 +32,7 @@ void trt_input_key_event(u16 vk, bool down);          // CoreWindow KeyDown/Up
 void trt_input_key_event2(u16 vk, bool down, u16 scan, u8 extended,
                           u8 repeat);                 // with scan code
 void trt_input_char_event(u32 ch);                     // for WM_CHAR
+int trt_input_take_chars(u32* out, int capacity);      // launcher text fields
 void trt_input_mouse_move(int x, int y);               // absolute; deltas accumulate
 void trt_input_pointer_move(int x, int y, bool suppress_delta);  // UWP PointerMoved
 void trt_input_set_cursor_pos(int x, int y);
@@ -50,6 +51,14 @@ void trt_input_pad_state_n(u32 index /*0..3*/, bool connected,
 void trt_input_display_size(int w, int h);             // GetSystemMetrics
 void trt_input_frame_begin();                          // clears per-frame bits
 void trt_input_release_all(void);
+// In-game overlay input isolation: while starved, every guest-facing read
+// below returns neutral (keys up, pad centered, input messages purged) so
+// the overlay owns the devices. The host-side reads bypass the starve so
+// the launcher and the overlay itself keep working.
+void trt_input_set_guest_starved(bool starved);
+bool trt_input_guest_starved(void);
+bool trt_key_down_host(u16 vk);
+bool trt_mouse_button_host(int btn);
 bool trt_cursor_snapshot(int* x, int* y);
 int trt_input_show_cursor(bool show);
 void trt_input_set_cursor_shape(bool visible);

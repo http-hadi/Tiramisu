@@ -2356,6 +2356,8 @@ void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
   char host[1024];
   // A disc image is read-only, exactly like the disc it came from: a write
   // open answers ERROR_WRITE_PROTECT instead of silently diverging from it.
+  // Read opens resolve through trt_vfs_resolve_utf16_rw first so D: mod
+  // overlays and tombstones override the ISO before materializing from disc.
   if (trt_vfs_is_image_utf16(name)) {
     if (for_write) {
       err_ref_for_current_thread() = 19;  // ERROR_WRITE_PROTECT
@@ -2363,25 +2365,32 @@ void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
                    "ERROR_WRITE_PROTECT");
       return (void*)(uintptr_t)-1;
     }
-    int img_dir = 0;
-    if (trt_vfs_image_materialize(name, host, sizeof(host), &img_dir) != 0 ||
-        img_dir) {
-      err_ref_for_current_thread() = img_dir ? 5 : 2;
-      char plog[1100];
-      snprintf(plog, sizeof(plog), "kernel32: CreateFileW(disc image) -> %s",
-               img_dir ? "ERROR_ACCESS_DENIED (directory)"
-                       : "ERROR_FILE_NOT_FOUND");
-      trt_core_log(plog);
-      return (void*)(uintptr_t)-1;
-    }
-    FILE* ios = fopen(host, "rb");
-    if (!ios) {
+    if (trt_vfs_resolve_utf16_rw(name, 0, host, sizeof(host)) != 0) {
       err_ref_for_current_thread() = 2;
+      trt_core_log("kernel32: CreateFileW(disc image) -> ERROR_FILE_NOT_FOUND");
       return (void*)(uintptr_t)-1;
     }
-    char vpath[512];
-    build_guest_vpath(name, vpath, sizeof(vpath));
-    return file_alloc(ios, 'r', vpath);
+    int img_dir = 0;
+    if (trt_vfs_stat(host, &img_dir, nullptr) != 0) {
+      err_ref_for_current_thread() = 2;
+      trt_core_log("kernel32: CreateFileW(disc image) -> ERROR_FILE_NOT_FOUND");
+      return (void*)(uintptr_t)-1;
+    }
+    if (img_dir && !(flags & 0x02000000u)) {
+      err_ref_for_current_thread() = 5;
+      trt_core_log("kernel32: CreateFileW(disc image) -> ERROR_ACCESS_DENIED (directory)");
+      return (void*)(uintptr_t)-1;
+    }
+    if (!img_dir) {
+      FILE* ios = fopen(host, "rb");
+      if (!ios) {
+        err_ref_for_current_thread() = 2;
+        return (void*)(uintptr_t)-1;
+      }
+      char vpath[512];
+      build_guest_vpath(name, vpath, sizeof(vpath));
+      return file_alloc(ios, 'r', vpath);
+    }
   }
   if (trt_vfs_resolve_utf16_rw(name, for_write, host, sizeof(host)) != 0) {
     err_ref_for_current_thread() = 3; // PATH_NOT_FOUND
@@ -3201,6 +3210,28 @@ bool guest_path_to_host(const u16* guest_path, char* out, size_t cap) {
       return k32_try_exact_or_dll(cand, true, out, cap);
     }
     return false;
+  }
+  // When mod overlays are armed, check VFS (CWD-relative + Z:\ + D:\) first so
+  // modded DLLs override shipped game DLLs of the same name.
+  if (trt_vfs_mod_overlay_count() > 0) {
+    char cand[1024];
+    if (trt_vfs_resolve_utf16(guest_path, cand, sizeof(cand)) == 0 &&
+        k32_try_exact_or_dll(cand, true, out, cap)) {
+      return true;
+    }
+    for (char drv : {'Z', 'D'}) {
+      u16 wdrv[520] = {};
+      wdrv[0] = (u16)drv;
+      wdrv[1] = ':';
+      wdrv[2] = '\\';
+      size_t wi = 3;
+      for (size_t pi = 0; p[pi] && wi + 5 < 520; ++pi) wdrv[wi++] = (u16)(u8)p[pi];
+      wdrv[wi] = 0;
+      if (trt_vfs_resolve_utf16(wdrv, cand, sizeof(cand)) == 0 &&
+          k32_try_exact_or_dll(cand, true, out, cap)) {
+        return true;
+      }
+    }
   }
   // 1. Loaded-image parent dirs, game dir, SetDllDirectoryW, AddDllDirectory
   if (trt_runtime_find_dll(p, out, cap) == 0) return true;
@@ -4162,8 +4193,8 @@ bool find_win_mod_accept(find_ctx& c, const WIN32_FIND_DATAW& fd) {
     if (c.z_rel[0]) snprintf(child, sizeof(child), "%s/%s", c.z_rel, nm);
     else snprintf(child, sizeof(child), "%s", nm);
     if (trt_vfs_is_z_deleted_rel(child, 1) != 0) return false;
-    find_seen_push(c, nm);
   }
+  find_seen_push(c, nm);
   return true;
 }
 
@@ -4183,12 +4214,13 @@ bool find_advance_win(int slot, void* info) {
         return true;
       }
       if (c.os_dir) { FindClose((HANDLE)c.os_dir); c.os_dir = nullptr; }
-      if (!c.is_z) return false;
+      if (!c.is_z && c.mod_dir_count == 0) return false;
       c.phase = 1;
       c.mod_dir_index = 0;
       continue;
     } else if (c.phase == 1) {
       if (c.mod_dir_index >= c.mod_dir_count) {
+        if (!c.is_z) return false;
         c.phase = 2;
         continue;
       }
@@ -4289,6 +4321,7 @@ bool find_advance_posix(int slot, void* info, char* matched_name,
       return true;
     } else if (c.phase == 1) {
       if (c.mod_dir_index >= c.mod_dir_count) {
+        if (!c.is_z) return false;
         c.phase = 2;
         continue;
       }
@@ -4324,8 +4357,8 @@ bool find_advance_posix(int slot, void* info, char* matched_name,
         if (c.z_rel[0]) snprintf(child, sizeof(child), "%s/%s", c.z_rel, e->d_name);
         else snprintf(child, sizeof(child), "%s", e->d_name);
         if (trt_vfs_is_z_deleted_rel(child, 1)) continue;
-        find_seen_push(c, e->d_name);
       }
+      find_seen_push(c, e->d_name);
       struct stat st;
       char fullp[1100];
       snprintf(fullp, sizeof(fullp), "%s/%s", c.host_path_mod[c.mod_dir_index].c_str(), e->d_name);
@@ -4426,14 +4459,104 @@ void* find_first_file(const u16* name, void* found) {
   for (; dir[wi] && wi < 511; ++wi) wdir[wi] = (u16)(u8)dir[wi];
   wdir[wi] = 0;
 
-  // A mounted disc image answers its own directory listing: real names, real
-  // sizes, no extraction. (D:\... -> the ISO's records.)
+  // A mounted disc image answers its own directory listing merged with any
+  // armed D: mod overlays (higher-priority mod entries & tombstones win).
   {
     char iso_rel[512] = "";
     trt_iso* iso = trt_vfs_image_for_guest_utf16(wdir, iso_rel, sizeof(iso_rel));
     if (iso) {
       int is_dir = 0;
-      if (trt_iso_stat(iso, iso_rel, &is_dir, nullptr) != 0 || !is_dir) {
+      const bool iso_has_dir = (trt_iso_stat(iso, iso_rel, &is_dir, nullptr) == 0 && is_dir);
+      const char* rel_trim = iso_rel;
+      while (*rel_trim == '/') ++rel_trim;
+      std::vector<std::string> d_seen;
+      auto d_has = [&](const char* nm) {
+        std::string low = find_lower_str(nm);
+        for (const auto& s : d_seen) if (s == low) return true;
+        return false;
+      };
+      auto d_push = [&](const char* nm) {
+        if (!d_has(nm)) d_seen.push_back(find_lower_str(nm));
+      };
+      std::vector<std::string> ov_names;
+      std::vector<u64> ov_sizes;
+      std::vector<u8> ov_dirs;
+      bool mod_has_dir = false;
+      const int n_overlays = trt_vfs_mod_overlay_count();
+      for (int i = n_overlays - 1; i >= 0; --i) {
+        char pfx[256] = {}, target[512] = {};
+        int is_redir = 0;
+        if (trt_vfs_get_mod_overlay(i, pfx, sizeof(pfx), target, sizeof(target), &is_redir) != 0 ||
+            is_redir || strcmp(pfx, "d:") != 0)
+          continue;
+        char mdir[1024];
+        if (rel_trim[0]) snprintf(mdir, sizeof(mdir), "%s/%s", target, rel_trim);
+        else snprintf(mdir, sizeof(mdir), "%s", target);
+        int md = 0;
+        if (trt_vfs_stat(mdir, &md, nullptr) != 0 || !md) continue;
+        mod_has_dir = true;
+#if defined(_WIN32)
+        u16 wm[1100];
+        find_win_build_pat(mdir, "*", wm, 1100);
+        WIN32_FIND_DATAW mfd;
+        HANDLE hm = FindFirstFileExW((LPCWSTR)wm, FindExInfoStandard, &mfd,
+                                      FindExSearchNameMatch, nullptr, 0);
+        if (hm != INVALID_HANDLE_VALUE) {
+          do {
+            char nm[260];
+            find_win_name_utf8(mfd, nm, sizeof(nm));
+            if (find_skip_dot(nm)) continue;
+            const size_t nlen = strlen(nm);
+            static const char k_ts[] = ".shim-removed";
+            const size_t tlen = sizeof(k_ts) - 1;
+            if (nlen > tlen && strcmp(nm + nlen - tlen, k_ts) == 0) {
+              char bn[260];
+              size_t bl = std::min(nlen - tlen, sizeof(bn) - 1);
+              memcpy(bn, nm, bl); bn[bl] = 0;
+              d_push(bn);
+              continue;
+            }
+            if (d_has(nm)) continue;
+            d_push(nm);
+            ov_names.push_back(nm);
+            const u64 sz = ((u64)mfd.nFileSizeHigh << 32) | mfd.nFileSizeLow;
+            ov_sizes.push_back(sz);
+            ov_dirs.push_back((mfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0);
+          } while (FindNextFileW(hm, &mfd));
+          FindClose(hm);
+        }
+#else
+        DIR* dm = opendir(mdir);
+        if (dm) {
+          while (dirent* e = readdir(dm)) {
+            if (find_skip_dot(e->d_name)) continue;
+            const size_t nlen = strlen(e->d_name);
+            static const char k_ts[] = ".shim-removed";
+            const size_t tlen = sizeof(k_ts) - 1;
+            if (nlen > tlen && strcmp(e->d_name + nlen - tlen, k_ts) == 0) {
+              char bn[260];
+              size_t bl = std::min(nlen - tlen, sizeof(bn) - 1);
+              memcpy(bn, e->d_name, bl); bn[bl] = 0;
+              d_push(bn);
+              continue;
+            }
+            if (d_has(e->d_name)) continue;
+            d_push(e->d_name);
+            struct stat st{};
+            char fp[1100];
+            snprintf(fp, sizeof(fp), "%s/%s", mdir, e->d_name);
+            bool id = (e->d_type == DT_DIR);
+            u64 sz = 0;
+            if (stat(fp, &st) == 0) { id = S_ISDIR(st.st_mode); sz = (u64)st.st_size; }
+            ov_names.push_back(e->d_name);
+            ov_sizes.push_back(sz);
+            ov_dirs.push_back(id ? 1 : 0);
+          }
+          closedir(dm);
+        }
+#endif
+      }
+      if (!iso_has_dir && !mod_has_dir) {
         char line[640];
         snprintf(line, sizeof(line),
                  "kernel32: FindFirstFileExW('%s') -> INVALID_HANDLE_VALUE "
@@ -4456,16 +4579,22 @@ void* find_first_file(const u16* name, void* found) {
       c.iso_pos = 0;
       snprintf(c.pattern, sizeof(c.pattern), "%s", pat);
       c.have_pattern = !(strcmp(pat, "*") == 0 || strcmp(pat, "*.*") == 0);
-      c.iso_names.clear();
-      c.iso_sizes.clear();
-      c.iso_dirs.clear();
-      trt_iso_enum(iso, iso_rel, [](void* user, const char* name, int is_dir,
-                                    uint64_t size) {
-        find_ctx* cc = (find_ctx*)user;
-        cc->iso_names.push_back(name);
-        cc->iso_sizes.push_back(size);
-        cc->iso_dirs.push_back((u8)(is_dir ? 1 : 0));
-      }, &c);
+      c.iso_names = std::move(ov_names);
+      c.iso_sizes = std::move(ov_sizes);
+      c.iso_dirs = std::move(ov_dirs);
+      c.seen = std::move(d_seen);
+      if (iso_has_dir) {
+        trt_iso_enum(iso, iso_rel, [](void* user, const char* name, int is_dir,
+                                      uint64_t size) {
+          find_ctx* cc = (find_ctx*)user;
+          if (find_seen_has(*cc, name)) return;
+          find_seen_push(*cc, name);
+          cc->iso_names.push_back(name);
+          cc->iso_sizes.push_back(size);
+          cc->iso_dirs.push_back((u8)(is_dir ? 1 : 0));
+        }, &c);
+      }
+      c.seen.clear();
       g_find_used[slot] = true;
       if (!find_iso_next(slot, found)) {
         find_free(slot);
@@ -4513,13 +4642,70 @@ void* find_first_file(const u16* name, void* found) {
   c.seen.clear();
   c.os_dir = nullptr;
   c.os_dir2 = nullptr;
+  c.os_dir_mod.clear();
+  c.host_path_mod.clear();
+  c.mod_dir_count = 0;
+  c.mod_dir_index = 0;
   c.is_z = is_z;
   c.opaque_ro = is_z && zrel[0] && trt_vfs_is_z_opaque_rel(zrel) != 0;
   snprintf(c.pattern, sizeof(c.pattern), "%s", pat);
   c.have_pattern = !strchr(pat, '*') && !strchr(pat, '?');
   snprintf(c.z_rel, sizeof(c.z_rel), "%s", zrel);
 
+  // Collect matching subtree redirect overlays when !is_z (e.g. stacked
+  // Unreal Content/Paks/~mods or Z:\Mods redirects).
+  if (!is_z) {
+    char norm_guest[1024] = {};
+    if (trt_vfs_normalize_guest_utf16(wdir, norm_guest, sizeof(norm_guest)) == 0) {
+      for (char* q = norm_guest; *q; ++q) {
+        *q = (*q == '\\') ? '/' : find_lower_c(*q);
+      }
+      size_t nlen = strlen(norm_guest);
+      while (nlen > 2 && norm_guest[nlen - 1] == '/') norm_guest[--nlen] = 0;
+      const int n_overlays = trt_vfs_mod_overlay_count();
+      for (int i = n_overlays - 1; i >= 0; --i) {
+        char pfx[256] = {}, target[512] = {};
+        int is_redir = 0;
+        if (trt_vfs_get_mod_overlay(i, pfx, sizeof(pfx), target, sizeof(target), &is_redir) != 0 ||
+            !is_redir)
+          continue;
+        const size_t plen = strlen(pfx);
+        if (strcmp(norm_guest, pfx) == 0 ||
+            (strncmp(norm_guest, pfx, plen) == 0 && norm_guest[plen] == '/')) {
+          const char* sub = (nlen > plen) ? (norm_guest + plen + 1) : "";
+          char mpath[1024];
+          if (sub[0]) snprintf(mpath, sizeof(mpath), "%s/%s", target, sub);
+          else snprintf(mpath, sizeof(mpath), "%s", target);
+          int is_d = 0;
+          if (trt_vfs_stat(mpath, &is_d, nullptr) == 0 && is_d) {
 #if defined(_WIN32)
+            c.os_dir_mod.push_back(nullptr);
+            c.host_path_mod.push_back(mpath);
+            ++c.mod_dir_count;
+#else
+            if (DIR* dm = opendir(mpath)) {
+              c.os_dir_mod.push_back(dm);
+              c.host_path_mod.push_back(mpath);
+              ++c.mod_dir_count;
+            }
+#endif
+          }
+        }
+      }
+    }
+  }
+
+#if defined(_WIN32)
+  if (!is_z && c.mod_dir_count > 0) {
+    c.phase = 1;
+    g_find_used[slot] = true;
+    if (find_advance_win(slot, found)) {
+      return (void*)(uintptr_t)(0x88800000u | (u32)slot);
+    }
+    find_free(slot);
+    err_ref_for_current_thread() = 2;
+    return (void*)(uintptr_t)-1;
+  }
   if (!is_z) {
     u16 wfull[1100];
     find_win_build_pat(host, pat, wfull, 1100);
@@ -4598,7 +4784,11 @@ void* find_first_file(const u16* name, void* found) {
   err_ref_for_current_thread() = 2;
   return (void*)(uintptr_t)-1;
 #else
-  if (!is_z) {
+  if (!is_z && c.mod_dir_count > 0) {
+    c.os_dir = nullptr;
+    c.os_dir2 = nullptr;
+    c.phase = 1;
+  } else if (!is_z) {
     DIR* d = opendir(host);
     if (!d) {
       if (strstr(dir, "windows\\fonts") || strstr(dir, "windows/fonts") ||

@@ -1010,6 +1010,13 @@ inline u32 hk_sync_buffer(u64 buf_id, u32 usage, const void* data, u64 bytes, vo
     }
   }
 
+  // JG-FLUSH: a long blocking load issues thousands of large
+  // UpdateSubresource copies with no Present to drain the immediate
+  // context; the driver pins every staged copy and the app hits the
+  // 5120MiB cap (one interval grew +3.5GB during a 64MiB staging
+  // buffer sync storm). Flush after large uploads so queued work
+  // retires and staging allocations recycle.
+  if (bytes >= (16ull * 1024ull * 1024ull) && g_vkrt.ctx) g_vkrt.ctx->Flush();
   if (data && bytes) {
     if (b.shadow.size() < bytes) b.shadow.resize((size_t)bytes);
     memcpy(b.shadow.data(), data, (size_t)bytes);

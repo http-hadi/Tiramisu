@@ -12,6 +12,10 @@
 //   4. d3dcompiler_47.dll!D3DCompile (DELAY-loaded)
 //      -> delay import: bound eagerly, unresolved -> fail-visible stub,
 //         the load must NOT die because an optional DLL is missing.
+//   5. kernel32.dll!SetLastError/GetLastError (DELAY-loaded)
+//      -> a delay import that RESOLVES: the eagerly bound IAT slots must
+//         reach the real bridge implementation (set a value, read it back),
+//         not a stub that returns 0.
 //
 // Returns a bitmask the host test asserts exactly.
 typedef unsigned int u32;
@@ -47,6 +51,10 @@ __attribute__((dllimport)) void* GSTD D3DCompile(const void* src, u64 len,
                                                   void* pch, u32 flags,
                                                   u32* code, void** errors);
 
+// kernel32: DELAY-loaded but resolvable (real bridge implementation)
+__attribute__((dllimport)) void GSTD SetLastError(u32 err);
+__attribute__((dllimport)) u32 GSTD GetLastError(void);
+
 u32 GSTD real_load_boot(u64 a, u64 b, u64 c) {
   (void)a; (void)b; (void)c;
   u32 bits = 0;
@@ -75,6 +83,10 @@ u32 GSTD real_load_boot(u64 a, u64 b, u64 c) {
   void* r4 = D3DCompile(src, 4, (void*)0, (void*)0, (void*)0, (void*)0, 0,
                         &code_len, &errs);
   bits |= (r4 == (void*)0) ? 0x8u : 0u;
+
+  // 5. resolvable delay import: must reach the REAL implementation
+  SetLastError(0x1234ABCDu);
+  bits |= (GetLastError() == 0x1234ABCDu) ? 0x10u : 0u;
 
   return 0x5A000000u | bits;
 }

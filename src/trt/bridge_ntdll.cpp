@@ -991,6 +991,20 @@ u32 TRT_GUEST_ABI nt_NtQuerySystemInformation(u32 cls, void* buf, u32 len,
   return 0xC0000002u; // STATUS_NOT_IMPLEMENTED
 }
 
+u32 TRT_GUEST_ABI nt_NtSetInformationThread(void* thread, u32 cls, void* info,
+                                            u32 len) {
+  (void)thread;
+  (void)cls;
+  (void)info;
+  (void)len;
+  // Advisory thread settings (ThreadHideFromDebugger=17, ThreadName=38,
+  // priority/affinity classes): the bridge owns the real threads, so accept
+  // and succeed. This must never fall through to the system ntdll: the raw
+  // call hard-fails under the console sandbox and takes the host down with
+  // STATUS_INVALID_HANDLE (Bloons TD Battles, PE32 Unity, 0xc0000008).
+  return 0u;
+}
+
 u32 TRT_GUEST_ABI nt_NtQueryInformationProcess(void* proc, u32 cls, void* buf,
                                                 u32 len, u32* ret_len) {
   (void)proc;
@@ -1240,6 +1254,8 @@ int trt_bridge_register_ntdll(void) {
        (void*)&nt_NtSignalAndWaitForSingleObject},
       {"NtQuerySystemInformation", (void*)&nt_NtQuerySystemInformation},
       {"NtQueryInformationProcess", (void*)&nt_NtQueryInformationProcess},
+      {"NtSetInformationThread", (void*)&nt_NtSetInformationThread},
+      {"ZwSetInformationThread", (void*)&nt_NtSetInformationThread},
       {"NtQueryVirtualMemory", (void*)&nt_NtQueryVirtualMemory},
       {"RaiseFailFastException", (void*)&nt_RaiseFailFastException},
       {"RtlExitUserProcess", (void*)&nt_RtlExitUserProcess},

@@ -173,8 +173,10 @@ rm -f "$out/delayimp.lib"
 "$LLD_LINK" "$out/guest_realload.obj" \
   "$out/api-ms-win-core-synch-l1-2-0.lib" "$out/api-ms-win-core-winrt-l1-1-0.lib" \
   "$out/advapi32.lib" "$out/d3dcompiler_47.lib" "$out/delayimp.lib" \
+  "$out/kernel32.lib" \
   /NODEFAULTLIB /ENTRY:real_load_boot /SUBSYSTEM:WINDOWS /MACHINE:X64 \
   /DYNAMICBASE /BASE:0x1A00000 /DELAYLOAD:d3dcompiler_47.dll \
+  /DELAYLOAD:kernel32.dll \
   /OUT:"$out/guest_realload.exe"
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_real_load.cpp "$out/libtrt.a" \
@@ -863,6 +865,18 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_settings_linkage"
 "$out/test_settings_linkage"
 
+# --- 34c. In-game overlay state machine (header-only): open gating, nav,
+#          page flow, actions, guest-exit auto-close ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_overlay.cpp \
+  -o "$out/test_overlay"
+"$out/test_overlay"
+
+# Dashboard appearance drafts, presets, accessibility, and effect controls.
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_dashboard_motion.cpp -o "$out/test_dashboard_motion"
+"$out/test_dashboard_motion"
+
 # --- 35. PE resource directory: .rsrc walk + FindResource/LoadResource/
 #         LockResource/SizeofResource/LoadStringW/EnumResourceNamesW ---
 bash tools/build_guest_res.sh
@@ -1099,6 +1113,13 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_crash_report.cpp src/host/crash_report.cpp \
   -o "$out/test_crash_report"
 "$out/test_crash_report"
+
+# --- 49b. Anonymous telemetry: queue, JSON shape, caps, opt-out purge ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_telemetry.cpp src/host/telemetry.cpp src/host/crash_report.cpp \
+  src/host/console_detect.cpp src/host/settings.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_telemetry"
+"$out/test_telemetry"
 
 # --- 50. ABI conformance ratchet: every claimed BUILTIN symbol must answer the
 #         x86 dispatcher's argument-count question. A symbol without an entry

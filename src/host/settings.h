@@ -44,6 +44,7 @@ struct host_settings {
   bool fsb_decode = false;             // let FMOD Studio decode FSB5 on console
                                        // (off: heap corruption history, Series S)
   bool crash_report = false;            // opt-in crash reporting (default off)
+  bool telemetry_prompt_done = false;   // first-run welcome opt-in prompt shown
   bool show_qr = true;                 // QR overlay on the TV dashboard
   int log_lines = 14;                  // dashboard log tail lines, 4..40
 
@@ -68,11 +69,30 @@ struct host_settings {
   std::string mod_path;                // optional explicit host path for mods
   bool mods_enabled = true;            // master toggle for mod overlays
 
+  // ---- theme & background ----
+  int theme_preset = 0;                // 0..7, index into the theme table
+  int bg_style = 0;                    // 0=Waves, 1=Gradient, 2=Solid, 3=Aurora, 4=Starfield, 5=Particles, 6=Plasma, 7=Neon Grid
+  int bg_brightness = 100;             // 50..100 percent
+  bool bg_motion = true;               // animate background shader
+
   std::string to_ini() const;
   // Apply parsed ini on top of the current values (missing keys keep
   // defaults). Returns the number of keys applied (0 for an empty file).
   int apply_ini(const std::string& text);
 };
+
+struct trt_theme_def {
+  const char* name;
+  float accent[3];
+  float accent2[3];
+  float champ_hi[3];
+  float champ_lo[3];
+  float glass[3];
+  float glass2[3];
+  float tint[3];
+};
+const trt_theme_def& trt_theme_at(int preset);  // clamps to range
+int trt_theme_count();
 
 // Load from <local_state>\settings.ini (missing file = defaults) and store
 // as the live settings. Returns the applied-key count.
@@ -146,6 +166,10 @@ int trt_settings_deferred_vmem_threshold_mb();
 std::string trt_settings_mod_profile();
 std::string trt_settings_mod_path();
 bool trt_settings_mods_enabled();
+int trt_settings_theme_preset();
+int trt_settings_bg_style();
+int trt_settings_bg_brightness();
+bool trt_settings_bg_motion();
 // Directory for the persistent SPIR-V->HLSL cache (<LocalState>\cache\shaders).
 // C linkage so the bridge can take it as a weak symbol.
 extern "C" const char* trt_settings_shader_cache_dir();

@@ -8,6 +8,8 @@
 //      call site names itself instead of silently succeeding.
 //   3. a DELAY-loaded DLL (d3dcompiler_47) does not kill the load when it
 //      cannot be resolved; the call site names itself.
+//   4. a DELAY-loaded DLL that DOES resolve (kernel32 SetLastError /
+//      GetLastError) is bound eagerly to the real implementation.
 //
 // The guest is a real PE64 built by the Windows-target clang, imported
 // through the same module table the console host uses.
@@ -222,7 +224,10 @@ int main(int argc, char** argv) {
 
   const u64 ret = win64_call(img->base + img->entry_rva, 0, 0, 0);
   printf("  guest returned 0x%llx\n", (unsigned long long)ret);
-  CHECK(ret == 0x5A00000Full, "guest ran the full contract/stub/delay path");
+  CHECK(ret == 0x5A00001Full, "guest ran the full contract/stub/delay path");
+  CHECK((ret & 0x10u) != 0,
+        "delay-imported kernel32 SetLastError/GetLastError reach the real "
+        "bridge implementation");
 
   // evidence, not vibes:
   CHECK(log_has("apiset api-ms-win-core-synch-l1-2-0.dll -> kernel32.dll"),
@@ -231,6 +236,10 @@ int main(int argc, char** argv) {
         "api-set contract redirected (winrt -> combase)");
   CHECK(log_has("DELAY import d3dcompiler_47.dll"),
         "delay import bound and logged");
+  CHECK(log_has("DELAY import kernel32.dll"),
+        "resolvable delay DLL bound through the normal loader path");
+  CHECK(log_has("delay imports modules=2 bound=3 stub=0 skipped=0"),
+        "delay summary: 2 modules, 3 bindings (kernel32 real + synthesized D3DCompile), 0 skipped");
   CHECK(log_has("advapi32.dll"),
         "advapi32 is a real module now (the registry bridge)");
   CHECK(log_has("d3dcompiler_47.dll!D3DCompile called (unimplemented)"),
@@ -245,6 +254,43 @@ int main(int argc, char** argv) {
         "synch + winrt contracts bind REAL bridges (fake count == 0)");
 
   trt_unmap(&be, img);
+
+  // A structurally unusable delay descriptor must not kill the whole load:
+  // corrupt the FIRST descriptor's name RVA (bit0 'RVA based' kept) so it
+  // points outside the image. The loader names the descriptor, skips it,
+  // and still binds the rest.
+  {
+    u8* bad = (u8*)malloc(size);
+    memcpy(bad, file, size);
+    const u32 lfanew = *(u32*)(bad + 0x3C);
+    const u8* opt = bad + lfanew + 24;
+    const u32 dd_rva = *(const u32*)(opt + 112 + 13 * 8);
+    // map RVA -> file offset through the section table
+    const u16 nsec = *(u16*)(bad + lfanew + 6);
+    const u16 optsz = *(u16*)(bad + lfanew + 20);
+    const u8* sec = bad + lfanew + 24 + optsz;
+    u32 dd_off = 0;
+    for (u16 i = 0; i < nsec; ++i, sec += 40) {
+      const u32 vsz = *(const u32*)(sec + 8), va = *(const u32*)(sec + 12);
+      const u32 raw = *(const u32*)(sec + 20);
+      if (dd_rva >= va && dd_rva < va + vsz) { dd_off = raw + (dd_rva - va); break; }
+    }
+    CHECK(dd_off != 0, "fixture: located the delay-load directory in the file");
+    if (dd_off) {
+      *(u32*)(bad + dd_off + 4) = 0x7FFFFF00u;  // name_rva far outside image
+      g_log_len = 0;
+      g_log[0] = 0;
+      trt_image* bimg = nullptr;
+      const int brc = trt_map_pe(&be, &rs, bad, size, &bimg);
+      CHECK(brc == TRT_OK, "unusable delay descriptor does not fail the load");
+      CHECK(log_has("DELAY descriptor #0 unusable"),
+            "unusable descriptor is named in the log");
+      CHECK(log_has("skipped=1"), "unusable descriptor counted as skipped");
+      if (brc == TRT_OK && bimg) trt_unmap(&be, bimg);
+    }
+    free(bad);
+  }
+
   free(file);
   printf("\nRESULT: %s\n", failures ? "FAILURES" : "ALL PASS");
   return failures ? 1 : 0;

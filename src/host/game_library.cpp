@@ -20,7 +20,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 namespace longan {
 
@@ -246,6 +248,178 @@ void scan_compat_stream(std::istream& f, char* out, unsigned cap) {
   snprintf(out, cap, "compat: %s;%s", arch, mods[0] ? mods : " no imports");
 }
 
+struct exe_stat_stamp {
+  bool valid = false;
+  uint64_t size = 0;
+  uint64_t mtime = 0;
+};
+
+struct synth_cache_entry {
+  exe_stat_stamp stamp;
+  std::string compat;
+  bool has_synth = false;
+  bool synthesized = false;
+  std::string engine_name;
+  std::string gfx_name;
+  std::string audio_name;
+  std::string default_input_mode;
+  std::string main_exe_rel;
+};
+
+std::mutex g_synth_cache_mu;
+std::unordered_map<std::string, synth_cache_entry> g_synth_cache;
+
+std::string make_synth_cache_key(const std::string& dir,
+                                 const std::string& image,
+                                 const std::string& exe);
+
+// ---- synth cache persistence --------------------------------------------
+// The cache used to live only in memory, so the first scan after every app
+// start re-ran the full engine synthesis for every game on the shelf (the
+// expensive part of a cold launch). It now round-trips through
+// <local_state>\cache\synth_cache.txt; entries are still validated by the
+// exe size+mtime stamp on every use, so a stale row is simply ignored.
+bool g_synth_cache_loaded = false;
+bool g_synth_cache_dirty = false;
+
+std::string synth_cache_path() {
+  if (log_local_state().empty()) return std::string();
+  return log_local_state() + "\\cache\\synth_cache.txt";
+}
+
+std::string synth_field_clean(std::string v) {
+  for (char& c : v) {
+    if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+  }
+  return v;
+}
+
+// Caller holds g_synth_cache_mu.
+void synth_cache_load_locked() {
+  if (g_synth_cache_loaded) return;
+  g_synth_cache_loaded = true;
+  const std::string path = synth_cache_path();
+  if (path.empty()) return;
+  std::ifstream in(path);
+  if (!in) return;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    std::vector<std::string> f;
+    size_t pos = 0;
+    while (true) {
+      const size_t tab = line.find('\t', pos);
+      if (tab == std::string::npos) {
+        f.push_back(line.substr(pos));
+        break;
+      }
+      f.push_back(line.substr(pos, tab - pos));
+      pos = tab + 1;
+    }
+    if (f.size() != 14) continue;
+    synth_cache_entry ce;
+    ce.stamp.valid = true;
+    ce.stamp.size = strtoull(f[3].c_str(), nullptr, 10);
+    ce.stamp.mtime = strtoull(f[4].c_str(), nullptr, 10);
+    ce.has_synth = f[5] == "1";
+    ce.synthesized = f[6] == "1";
+    ce.compat = f[7];
+    ce.engine_name = f[8];
+    ce.gfx_name = f[9];
+    ce.audio_name = f[10];
+    ce.default_input_mode = f[11];
+    ce.main_exe_rel = f[12];
+    const std::string key = make_synth_cache_key(f[0], f[1], f[2]);
+    if (g_synth_cache.find(key) == g_synth_cache.end())
+      g_synth_cache[key] = std::move(ce);
+  }
+}
+
+// Caller holds g_synth_cache_mu.
+void synth_cache_save_locked() {
+  if (!g_synth_cache_dirty) return;
+  g_synth_cache_dirty = false;
+  const std::string path = synth_cache_path();
+  if (path.empty()) return;
+  const std::string dir = log_local_state() + "\\cache";
+  CreateDirectoryW(host_u82ws(dir).c_str(), nullptr);
+  std::ofstream out(path, std::ios::trunc);
+  if (!out) return;
+  out << "# tiramisu synth cache v1\n";
+  for (const auto& kv : g_synth_cache) {
+    // The key is dir\nimage\nexe (normalized); split it back into fields.
+    const std::string& k = kv.first;
+    const size_t n1 = k.find('\n');
+    const size_t n2 =
+        n1 == std::string::npos ? std::string::npos : k.find('\n', n1 + 1);
+    if (n1 == std::string::npos || n2 == std::string::npos) continue;
+    const synth_cache_entry& ce = kv.second;
+    if (!ce.stamp.valid) continue;
+    out << synth_field_clean(k.substr(0, n1)) << '\t'
+        << synth_field_clean(k.substr(n1 + 1, n2 - n1 - 1)) << '\t'
+        << synth_field_clean(k.substr(n2 + 1)) << '\t' << ce.stamp.size
+        << '\t' << ce.stamp.mtime << '\t' << (ce.has_synth ? 1 : 0) << '\t'
+        << (ce.synthesized ? 1 : 0) << '\t' << synth_field_clean(ce.compat)
+        << '\t' << synth_field_clean(ce.engine_name) << '\t'
+        << synth_field_clean(ce.gfx_name) << '\t'
+        << synth_field_clean(ce.audio_name) << '\t'
+        << synth_field_clean(ce.default_input_mode) << '\t'
+        << synth_field_clean(ce.main_exe_rel) << "\t0\n";
+  }
+}
+
+std::string normalize_cache_token(std::string s) {
+  std::replace(s.begin(), s.end(), '/', '\\');
+  while (s.size() > 1 && s.back() == '\\') s.pop_back();
+  return lower_ascii(std::move(s));
+}
+
+std::string make_synth_cache_key(const std::string& dir,
+                                 const std::string& image,
+                                 const std::string& exe) {
+  return normalize_cache_token(dir) + "\n" +
+         normalize_cache_token(image) + "\n" +
+         normalize_cache_token(exe);
+}
+
+exe_stat_stamp stat_file_stamp(const std::string& path) {
+  if (path.empty()) return {};
+  const std::wstring wpath = host_u82ws(path);
+  if (wpath.empty()) return {};
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (!GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &fad)) {
+    return {};
+  }
+  if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+    return {};
+  }
+  exe_stat_stamp st;
+  st.valid = true;
+  st.size = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+  st.mtime = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) |
+             fad.ftLastWriteTime.dwLowDateTime;
+  return st;
+}
+
+bool cache_stamp_matches(const exe_stat_stamp& cached,
+                         const exe_stat_stamp& current) {
+  // Skip validation only if stat is unavailable (then key by dir+exe alone).
+  if (!cached.valid || !current.valid) return true;
+  return cached.size == current.size && cached.mtime == current.mtime;
+}
+
+void apply_main_exe_pick(game_entry* ge, const std::string& main_exe_rel) {
+  if (!ge || main_exe_rel.empty() || main_exe_rel == ge->exe) return;
+  for (size_t k = 0; k < ge->exes.size(); ++k) {
+    if (!_stricmp(ge->exes[k].c_str(), main_exe_rel.c_str())) {
+      ge->exe_idx = (int)k;
+      ge->exe = ge->exes[k];
+      break;
+    }
+  }
+}
+
 }  // namespace
 
 void scan_compat(const std::string& path, char* out, unsigned cap) {
@@ -336,9 +510,29 @@ void scan_game_entry(
     ge.image = img_path;
     for (const auto& c : icands) ge.exes.push_back(c.rel);
     ge.exe = ge.exes[0];
-    char compat[280];
-    scan_compat_iso(iso, ge.exe, compat, (unsigned)sizeof(compat));
-    ge.compat = compat;
+    const std::string cache_key = make_synth_cache_key(ge.dir, ge.image, ge.exe);
+    const exe_stat_stamp stamp = stat_file_stamp(ge.image);
+    bool cache_hit = false;
+    {
+      std::lock_guard<std::mutex> lk(g_synth_cache_mu);
+      synth_cache_load_locked();
+      auto it = g_synth_cache.find(cache_key);
+      if (it != g_synth_cache.end() && cache_stamp_matches(it->second.stamp, stamp)) {
+        ge.compat = it->second.compat;
+        cache_hit = true;
+      }
+    }
+    if (!cache_hit) {
+      char compat[280];
+      scan_compat_iso(iso, ge.exe, compat, (unsigned)sizeof(compat));
+      ge.compat = compat;
+      synth_cache_entry ce;
+      ce.stamp = stamp;
+      ce.compat = ge.compat;
+      std::lock_guard<std::mutex> lk(g_synth_cache_mu);
+      g_synth_cache[cache_key] = std::move(ce);
+      g_synth_cache_dirty = true;
+    }
     trt_iso_close(iso);
     cover_art_request(ge.name, ge.dir, 0);
     games.push_back(std::move(ge));
@@ -469,37 +663,71 @@ void scan_game_entry(
   }
   ge.exe = ge.exes[ge.exe_idx];
   ge.image = image_path;
-  char compat[280];
-  if (!ge.image.empty()) {
-    trt_iso* iso = trt_iso_open(ge.image.c_str());
-    scan_compat_iso(iso, ge.exe, compat, (unsigned)sizeof(compat));
-    trt_iso_close(iso);
-  } else {
-    scan_compat(gdir + "\\" + ge.exe, compat, (unsigned)sizeof(compat));
+  const std::string cache_key = make_synth_cache_key(ge.dir, ge.image, ge.exe);
+  const std::string stat_target =
+      ge.image.empty() ? (gdir + "\\" + ge.exe) : ge.image;
+  const exe_stat_stamp stamp = stat_file_stamp(stat_target);
+  const bool need_synth = ge.image.empty() && !ge.dir.empty() && !ge.exe.empty();
+  bool cache_hit = false;
+  {
+    std::lock_guard<std::mutex> lk(g_synth_cache_mu);
+    synth_cache_load_locked();
+    auto it = g_synth_cache.find(cache_key);
+    if (it != g_synth_cache.end() &&
+        cache_stamp_matches(it->second.stamp, stamp) &&
+        (!need_synth || it->second.has_synth)) {
+      ge.compat = it->second.compat;
+      if (need_synth && it->second.synthesized) {
+        ge.engine_name = it->second.engine_name;
+        ge.gfx_name = it->second.gfx_name;
+        ge.audio_name = it->second.audio_name;
+        ge.synthesized = true;
+        if ((ge.input_mode.empty() || ge.input_mode == "auto") &&
+            !it->second.default_input_mode.empty()) {
+          ge.input_mode = it->second.default_input_mode;
+        }
+        apply_main_exe_pick(&ge, it->second.main_exe_rel);
+      }
+      cache_hit = true;
+    }
   }
-  ge.compat = compat;
-  if (ge.image.empty() && !ge.dir.empty() && !ge.exe.empty()) {
-    trt_engine_profile prof;
-    if (trt_synthesize_engine(ge.dir.c_str(), ge.exe.c_str(), &prof)) {
-      ge.engine_name = trt_engine_type_name(prof.engine_type);
-      ge.gfx_name = trt_graphics_api_name(prof.preferred_gfx);
-      ge.audio_name = trt_audio_middleware_name(prof.preferred_audio);
-      ge.synthesized = true;
-      if (ge.input_mode.empty() || ge.input_mode == "auto") {
-        if (!prof.default_input_mode.empty()) {
+  if (!cache_hit) {
+    char compat[280];
+    if (!ge.image.empty()) {
+      trt_iso* iso = trt_iso_open(ge.image.c_str());
+      scan_compat_iso(iso, ge.exe, compat, (unsigned)sizeof(compat));
+      trt_iso_close(iso);
+    } else {
+      scan_compat(gdir + "\\" + ge.exe, compat, (unsigned)sizeof(compat));
+    }
+    ge.compat = compat;
+    synth_cache_entry ce;
+    ce.stamp = stamp;
+    ce.compat = ge.compat;
+    if (need_synth) {
+      ce.has_synth = true;
+      trt_engine_profile prof;
+      if (trt_synthesize_engine(ge.dir.c_str(), ge.exe.c_str(), &prof)) {
+        ge.engine_name = trt_engine_type_name(prof.engine_type);
+        ge.gfx_name = trt_graphics_api_name(prof.preferred_gfx);
+        ge.audio_name = trt_audio_middleware_name(prof.preferred_audio);
+        ge.synthesized = true;
+        if ((ge.input_mode.empty() || ge.input_mode == "auto") &&
+            !prof.default_input_mode.empty()) {
           ge.input_mode = prof.default_input_mode;
         }
-      }
-      if (!prof.main_exe_rel.empty() && prof.main_exe_rel != ge.exe) {
-        for (size_t k = 0; k < ge.exes.size(); ++k) {
-          if (!_stricmp(ge.exes[k].c_str(), prof.main_exe_rel.c_str())) {
-            ge.exe_idx = (int)k;
-            ge.exe = ge.exes[k];
-            break;
-          }
-        }
+        apply_main_exe_pick(&ge, prof.main_exe_rel);
+        ce.synthesized = true;
+        ce.engine_name = ge.engine_name;
+        ce.gfx_name = ge.gfx_name;
+        ce.audio_name = ge.audio_name;
+        ce.default_input_mode = prof.default_input_mode;
+        ce.main_exe_rel = prof.main_exe_rel;
       }
     }
+    std::lock_guard<std::mutex> lk(g_synth_cache_mu);
+    g_synth_cache[cache_key] = std::move(ce);
+    g_synth_cache_dirty = true;
   }
   {
     uint32_t appid = 0;
@@ -585,6 +813,10 @@ void sort_games_shelf(std::vector<game_entry>& games) {
               if (ra != rb) return ra < rb;
               return lower_ascii(a.name) < lower_ascii(b.name);
             });
+  {
+    std::lock_guard<std::mutex> lk(g_synth_cache_mu);
+    synth_cache_save_locked();
+  }
 }
 
 }  // namespace longan

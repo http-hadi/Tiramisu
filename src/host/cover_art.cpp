@@ -41,13 +41,16 @@ struct fetch_job {
   std::string game_name;
   std::string game_dir;
   uint32_t appid = 0;
+  bool portrait = false;
 };
 
 std::mutex g_mu;
 std::string g_covers_dir;
 std::unordered_map<std::string, cover_entry> g_cache;
 std::unordered_map<std::string, cover_entry> g_hero_cache;
+std::unordered_map<std::string, cover_entry> g_portrait_cache;
 std::set<std::string> g_queued;
+std::set<std::string> g_portrait_queued;
 std::deque<fetch_job> g_jobs;
 std::atomic<bool> g_worker_started{false};
 
@@ -207,13 +210,14 @@ std::string clean_search_name(const std::string& raw) {
   return s;
 }
 
-void store_decoded_cover(const std::string& game_name, const uint8_t* raw,
+void store_decoded_entry(std::unordered_map<std::string, cover_entry>& cache,
+                         const std::string& key_name, const uint8_t* raw,
                          size_t raw_len, const std::string& disk_path) {
   std::vector<uint8_t> bgra;
   unsigned w = 0, h = 0;
   if (!decode_to_bgra(raw, raw_len, &bgra, &w, &h)) return;
   std::lock_guard<std::mutex> lk(g_mu);
-  auto& e = g_cache[lower_key(game_name)];
+  auto& e = cache[lower_key(key_name)];
   e.bgra = std::move(bgra);
   e.w = w;
   e.h = h;
@@ -221,18 +225,41 @@ void store_decoded_cover(const std::string& game_name, const uint8_t* raw,
   if (!disk_path.empty()) e.disk_path = disk_path;
 }
 
+void store_decoded_cover(const std::string& game_name, const uint8_t* raw,
+                         size_t raw_len, const std::string& disk_path) {
+  store_decoded_entry(g_cache, game_name, raw, raw_len, disk_path);
+}
+
 void store_decoded_hero(const std::string& game_name, const uint8_t* raw,
                         size_t raw_len, const std::string& disk_path) {
-  std::vector<uint8_t> bgra;
-  unsigned w = 0, h = 0;
-  if (!decode_to_bgra(raw, raw_len, &bgra, &w, &h)) return;
-  std::lock_guard<std::mutex> lk(g_mu);
-  auto& e = g_hero_cache[lower_key(game_name)];
-  e.bgra = std::move(bgra);
-  e.w = w;
-  e.h = h;
-  e.version++;
-  if (!disk_path.empty()) e.disk_path = disk_path;
+  store_decoded_entry(g_hero_cache, game_name, raw, raw_len, disk_path);
+}
+
+void store_decoded_portrait(const std::string& key, const uint8_t* raw,
+                            size_t raw_len, const std::string& disk_path) {
+  store_decoded_entry(g_portrait_cache, key, raw, raw_len, disk_path);
+}
+
+bool try_load_local_portrait(const std::string& key) {
+  std::string covers_dir;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    covers_dir = g_covers_dir;
+  }
+  if (covers_dir.empty()) return false;
+  const std::string sk = sanitize_key(key);
+  const std::string candidates[2] = {
+      covers_dir + "\\" + sk + ".jpg",
+      covers_dir + "\\" + sk + ".png",
+  };
+  for (const auto& p : candidates) {
+    std::vector<uint8_t> bytes;
+    if (read_file_bytes(p, &bytes)) {
+      store_decoded_portrait(key, bytes.data(), bytes.size(), p);
+      return true;
+    }
+  }
+  return false;
 }
 
 bool try_load_local_cover(const std::string& game_name,
@@ -306,6 +333,48 @@ void cover_worker_loop() {
       }
       job = std::move(g_jobs.front());
       g_jobs.pop_front();
+    }
+
+    if (job.portrait) {
+      if (try_load_local_portrait(job.game_name)) continue;
+      if (job.appid > 0 && job.appid != 480) {
+        const std::string id_s = std::to_string(job.appid);
+        const std::string purls[2] = {
+            "https://cdn.akamai.steamstatic.com/steam/apps/" + id_s +
+                "/library_600x900.jpg",
+            "https://cdn.akamai.steamstatic.com/steam/apps/" + id_s +
+                "/library_capsule.jpg",
+        };
+        std::vector<uint8_t> img_bytes;
+        for (const auto& u : purls) {
+          if (http_get_bytes(u, &img_bytes)) break;
+        }
+        if (!img_bytes.empty()) {
+          std::string save_path;
+          {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (!g_covers_dir.empty()) {
+              save_path =
+                  g_covers_dir + "\\" + sanitize_key(job.game_name) + ".jpg";
+            }
+          }
+          if (!save_path.empty()) {
+            FILE* f = fopen(save_path.c_str(), "wb");
+            if (f) {
+              fwrite(img_bytes.data(), 1, img_bytes.size(), f);
+              fclose(f);
+            }
+          }
+          store_decoded_portrait(job.game_name, img_bytes.data(),
+                                 img_bytes.size(), save_path);
+          char msg[192];
+          snprintf(msg, sizeof(msg),
+                   "cover_art: fetched portrait %s (appid=%u, %zu bytes)",
+                   job.game_name.c_str(), job.appid, img_bytes.size());
+          log_line(msg);
+        }
+      }
+      continue;
     }
 
     const bool have_cover = try_load_local_cover(job.game_name, job.game_dir);
@@ -526,8 +595,10 @@ void cover_worker_loop() {
 void cover_art_reset_queue() {
   std::lock_guard<std::mutex> lk(g_mu);
   g_queued.clear();
+  g_portrait_queued.clear();
   g_cache.clear();
   g_hero_cache.clear();
+  g_portrait_cache.clear();
 }
 
 void cover_art_init(const std::string& state_dir) {
@@ -557,7 +628,27 @@ void cover_art_request(const std::string& game_name,
 
   {
     std::lock_guard<std::mutex> lk(g_mu);
-    g_jobs.push_back({game_name, game_dir, steam_appid});
+    g_jobs.push_back({game_name, game_dir, steam_appid, false});
+  }
+  if (!g_worker_started.exchange(true)) {
+    std::thread(cover_worker_loop).detach();
+  }
+}
+
+void cover_art_request_portrait(const std::string& key_in, uint32_t steam_appid) {
+  if (key_in.empty()) return;
+  const std::string key = lower_key(key_in);
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = g_portrait_cache.find(key);
+    if (it != g_portrait_cache.end() && !it->second.bgra.empty()) return;
+    if (g_portrait_queued.count(key)) return;
+    g_portrait_queued.insert(key);
+  }
+  if (try_load_local_portrait(key_in)) return;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_jobs.push_back({key_in, {}, steam_appid, true});
   }
   if (!g_worker_started.exchange(true)) {
     std::thread(cover_worker_loop).detach();
@@ -605,6 +696,20 @@ bool cover_art_get_bgra(const std::string& game_name,
   std::lock_guard<std::mutex> lk(g_mu);
   auto it = g_cache.find(lower_key(game_name));
   if (it == g_cache.end() || it->second.bgra.empty()) return false;
+  if (out_version) *out_version = it->second.version;
+  if (out_w) *out_w = it->second.w;
+  if (out_h) *out_h = it->second.h;
+  if (out_bgra) *out_bgra = it->second.bgra;
+  return true;
+}
+
+bool cover_art_get_portrait_bgra(const std::string& key,
+                                 std::vector<uint8_t>* out_bgra,
+                                 unsigned* out_w, unsigned* out_h,
+                                 uint64_t* out_version) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  auto it = g_portrait_cache.find(lower_key(key));
+  if (it == g_portrait_cache.end() || it->second.bgra.empty()) return false;
   if (out_version) *out_version = it->second.version;
   if (out_w) *out_w = it->second.w;
   if (out_h) *out_h = it->second.h;

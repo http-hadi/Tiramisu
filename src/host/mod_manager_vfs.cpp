@@ -105,6 +105,18 @@ void list_v(const std::string& dir, std::vector<ent_v>* out) {
 #endif
 }
 
+int count_files_v(const std::string& dir, int depth = 0) {
+  if (depth > 8) return 0;
+  std::vector<ent_v> ents;
+  list_v(dir, &ents);
+  int total = 0;
+  for (const auto& e : ents) {
+    if (e.is_dir) total += count_files_v(join_v(dir, e.name), depth + 1);
+    else if (!ends_with_ci_v(e.name, ".shim-removed")) ++total;
+  }
+  return total;
+}
+
 std::string find_unreal_paks_prefix(const std::string& game_dir) {
   if (game_dir.empty()) return {};
   if (dir_exists_v(join_v(game_dir, "Content/Paks"))) {
@@ -158,18 +170,20 @@ int mod_mgr_arm_vfs(const std::string& local_state,
   const bool master_on = settings_mods_enabled && st.mods_enabled && !ieq_v(eff_profile, "vanilla");
   if (!master_on) {
     if (summary_out) {
-      *summary_out = std::string("vanilla / disabled (profile='") + eff_profile + "')";
+      *summary_out = std::string("none for ") + game_name;
     }
     return 0;
   }
 
   int armed_mods = 0;
+  int armed_files = 0;
   const std::string ue_paks_prefix = find_unreal_paks_prefix(game_dir);
 
   for (const auto& mod : st.mods) {
     if (!mod.enabled || mod.path.empty()) continue;
     if (trt_vfs_mount_mod_overlay("z:", mod.path.c_str(), 0) == 0) {
       ++armed_mods;
+      armed_files += mod.file_count;
     }
     if (is_disc_image) {
       trt_vfs_mount_mod_overlay("d:", mod.path.c_str(), 0);
@@ -184,6 +198,7 @@ int mod_mgr_arm_vfs(const std::string& local_state,
   if (!legacy_mod_path.empty() && dir_exists_v(legacy_mod_path)) {
     if (trt_vfs_mount_mod_overlay("z:", legacy_mod_path.c_str(), 0) == 0) {
       ++armed_mods;
+      armed_files += count_files_v(legacy_mod_path);
     }
     if (is_disc_image) {
       trt_vfs_mount_mod_overlay("d:", legacy_mod_path.c_str(), 0);
@@ -205,7 +220,8 @@ int mod_mgr_arm_vfs(const std::string& local_state,
     for (const auto& e : root_ents) {
       if (ieq_v(e.name, "mods.ini") || ieq_v(e.name, "items")) continue;
       has_loose = true;
-      break;
+      if (e.is_dir) armed_files += count_files_v(join_v(st.mods_root, e.name));
+      else if (!ends_with_ci_v(e.name, ".shim-removed")) ++armed_files;
     }
     if (has_loose) {
       if (trt_vfs_mount_mod_overlay("z:", st.mods_root.c_str(), 0) == 0) {
@@ -218,10 +234,14 @@ int mod_mgr_arm_vfs(const std::string& local_state,
   }
 
   if (summary_out) {
-    char buf[512];
-    snprintf(buf, sizeof(buf), "profile='%s' mods_armed=%d conflicts=%zu",
-             eff_profile.c_str(), armed_mods, st.conflicts.size());
-    *summary_out = buf;
+    if (armed_mods > 0) {
+      char buf[512];
+      snprintf(buf, sizeof(buf), "armed %d overlay(s) for %s profile=%s files=%d",
+               armed_mods, game_name.c_str(), eff_profile.c_str(), armed_files);
+      *summary_out = buf;
+    } else {
+      *summary_out = std::string("none for ") + game_name;
+    }
   }
   return armed_mods;
 }

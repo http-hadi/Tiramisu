@@ -13,6 +13,7 @@
 #include "bridge_audio.h"
 #include "bridge_ole.h"
 #include "trt.h"
+#include "thunk.h"
 
 #include <atomic>
 #include <deque>
@@ -21,11 +22,34 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
+#include <unordered_set>
 
 namespace {
 
-constexpr int E_NOTIMPL_ = 0x80004001;
+constexpr int k_xa_e_notimpl = static_cast<int>(0x80004001u);
 constexpr int S_OK_ = 0;
+
+int xa_notimpl(const char* fn) {
+  // Never log from per-buffer hot path (SubmitSourceBuffer arg guard).
+  if (fn && strcmp(fn, "xv_SubmitSourceBuffer") != 0) {
+    static std::mutex s_mu;
+    static std::unordered_set<std::string> s_logged;
+    bool emit = false;
+    {
+      std::lock_guard<std::mutex> lk(s_mu);
+      emit = s_logged.emplace(fn).second;
+    }
+    if (emit) {
+      char line[128];
+      snprintf(line, sizeof(line), "xaudio2: %s called (unimplemented)", fn);
+      trt_core_log(line);
+    }
+  }
+  return k_xa_e_notimpl;
+}
+
+#define E_NOTIMPL_ xa_notimpl(__func__)
 
 // ---- the host audio sink (the console fills this in) ----
 struct audio_hooks {

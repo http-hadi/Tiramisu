@@ -354,6 +354,7 @@ bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content*
   for (const auto& node : depots->kids) {
     const auto depot = public_depot(node);
     if (depot.id < 10 || depot.id == 228980 || depot.id == 228990 ||
+        depot.source_app == 228980 || depot.source_app == 228990 ||
         (!depot.manifest && !depot.source_app)) continue;
     const auto* config = child(&node, "config");
     const auto os = value(child(config, "oslist"));

@@ -209,7 +209,33 @@ void* try_native_override(const char* module, const char* symbol,
   // CRT API-set contracts resolve to the shipped ucrtbase.dll.
   if (strncmp(module, "api-ms-win-crt-", 15) == 0) module = "ucrtbase.dll";
   char host[1024];
-  if (trt_runtime_find_dll(module, host, sizeof(host)) != 0) {
+  bool resolved = false;
+  if (trt_vfs_mod_overlay_count() > 0) {
+    // When mod overlays are armed, check VFS Z:\<module> and D:\<module> first
+    // so a mod DLL overriding a shipped game DLL takes precedence.
+    const char drives[2] = {'Z', 'D'};
+    for (int di = 0; di < 2; ++di) {
+      u16 wguest[300] = {};
+      wguest[0] = (u16)(unsigned char)drives[di];
+      wguest[1] = ':';
+      wguest[2] = '\\';
+      size_t wi = 3;
+      for (size_t mi = 0; module[mi] && wi + 5 < 300; ++mi) {
+        wguest[wi++] = (u16)(unsigned char)module[mi];
+      }
+      wguest[wi] = 0;
+      char vcand[1024] = {};
+      if (trt_vfs_resolve_utf16(wguest, vcand, sizeof(vcand)) == 0 && vcand[0]) {
+        int is_dir = 0;
+        if (trt_vfs_stat(vcand, &is_dir, nullptr) == 0 && !is_dir) {
+          snprintf(host, sizeof(host), "%s", vcand);
+          resolved = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!resolved && trt_runtime_find_dll(module, host, sizeof(host)) != 0) {
     bool found_via_vfs = false;
     // Also check VFS Z:\<module> and D:\<module> (covers stacked mod overlays)
     const char drives[2] = {'Z', 'D'};

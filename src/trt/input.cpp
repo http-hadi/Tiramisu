@@ -1,6 +1,7 @@
 // tiramisu/src/trt/input.cpp
 #include "input.h"
 #include "trt_trace.h"
+#include <algorithm>
 #include <cstdio>
 
 #include <math.h>
@@ -216,6 +217,7 @@ void trt_input_accept_pointer(const trt_msg* msg, u64 window, u32 time) {
 }
 
 bool trt_input_get_mouse_pointer(u32 id, trt_mouse_pointer* out) {
+  if (trt_input_guest_starved()) return false;
   if (id != 1 || !out || !t_mouse_pointer.frame) return false;
   *out = t_mouse_pointer;
   return true;
@@ -275,6 +277,14 @@ void trt_input_char_event(u32 ch) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
   if (g.char_count < 64) g.char_q[g.char_count++] = ch;
   trt_msg_post(0x0102 /*WM_CHAR*/, ch, 0);
+}
+
+int trt_input_take_chars(u32* out, int capacity) {
+  std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  const int count = std::min(capacity, g.char_count);
+  for (int i = 0; i < count; ++i) out[i] = g.char_q[i];
+  g.char_count = 0;
+  return count;
 }
 
 void trt_input_mouse_delta_raw(i32 dx, i32 dy) {
@@ -474,21 +484,74 @@ void trt_input_frame_begin() {
   g.char_count = 0;
 }
 
+
+// ---------------- overlay input isolation ----------------
+// While the in-game overlay is open, the host starves every guest-facing
+// read in this file: keys read up, the pad reads centered, mouse buttons
+// up, deltas/wheel drain to zero, and input-class messages are purged from
+// the ring so menu navigation can never leak into the game (and nothing
+// queued while the menu was open can flush into it on close). The host's
+// own reads (trt_key_down_host / trt_mouse_button_host) bypass the starve
+// so the launcher and the overlay itself keep working.
+static bool g_guest_starved = false;
+
+void trt_input_set_guest_starved(bool starved) {
+  std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  g_guest_starved = starved;
+}
+
+bool trt_input_guest_starved(void) {
+  std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  return g_guest_starved;
+}
+
+bool trt_key_down_host(u16 vk) {
+  std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  return vk < TRT_MAX_VK && g.down[vk] != 0;
+}
+
+bool trt_mouse_button_host(int btn) {
+  std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  return (btn >= 0 && btn <= 4) && (g.mbtn & (1u << btn)) != 0;
+}
+
+static bool msg_is_guest_input(u32 m) {
+  return m == 0x00FFu ||                    // WM_INPUT
+         (m >= 0x0100u && m <= 0x0109u) ||  // WM_KEYDOWN..WM_UNICHAR
+         (m >= 0x0200u && m <= 0x020Eu) ||  // WM_MOUSEMOVE..WM_MOUSEHWHEEL
+         (m >= 0x0240u && m <= 0x0243u);    // WM_POINTERUPDATE..CAPTURECHANGED
+}
+
+// Caller holds g_input_mu. Drops input-class messages so a starved guest
+// pump can neither see nor later receive them.
+static void purge_guest_input_locked() {
+  int kept = 0;
+  for (int i = 0; i < g.ring_count; ++i) {
+    const auto msg = g.ring[(g.ring_head + i) % TRT_MSG_RING];
+    if (!msg_is_guest_input(msg.message))
+      g.ring[(g.ring_head + kept++) % TRT_MSG_RING] = msg;
+  }
+  g.ring_count = kept;
+}
+
 // ---------------- guest read ----------------
 bool trt_key_down(u16 vk) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) return false;
   return vk < TRT_MAX_VK && g.down[vk] != 0;
 }
 
 i16 trt_key_async(u16 vk) {
   if (vk >= TRT_MAX_VK) return 0;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) return 0;
   return (i16)((g.down[vk] ? -0x8000 : 0) | (g.pressed[vk] ? 1 : 0));
 }
 
 i16 trt_key_sync(u16 vk) {
   if (vk >= TRT_MAX_VK) return 0;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) return 0;
   const i16 tog = (vk == 0x14 || vk == 0x90 || vk == 0x91) ? (i16)(g.toggle[vk] & 1u)
                                                             : (i16)(g.pressed[vk] ? 1 : 0);
   return (i16)((g.down[vk] ? -0x8000 : 0) | tog);
@@ -498,11 +561,19 @@ int trt_mouse_pos(int* x, int* y) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
   if (x) *x = g.mx;
   if (y) *y = g.my;
-  return g.mbtn;
+  return g_guest_starved ? 0 : g.mbtn;
 }
 
 void trt_mouse_delta(int* dx, int* dy) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) {
+    // Drain while starved so the guest does not lurch when the menu closes.
+    if (dx) *dx = 0;
+    if (dy) *dy = 0;
+    g.dx_acc = 0;
+    g.dy_acc = 0;
+    return;
+  }
   if (dx) *dx = g.dx_acc;
   if (dy) *dy = g.dy_acc;
   g.dx_acc = 0;
@@ -511,18 +582,19 @@ void trt_mouse_delta(int* dx, int* dy) {
 
 void trt_mouse_delta_raw(int* dx, int* dy) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
-  if (dx) *dx = g.rdx;
-  if (dy) *dy = g.rdy;
+  if (dx) *dx = g_guest_starved ? 0 : g.rdx;
+  if (dy) *dy = g_guest_starved ? 0 : g.rdy;
 }
 
 bool trt_mouse_button(int btn) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) return false;
   return (btn >= 0 && btn <= 4) && (g.mbtn & (1u << btn)) != 0;
 }
 
 i32 trt_mouse_wheel() {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
-  const i32 w = g.wheel_acc;
+  const i32 w = g_guest_starved ? 0 : g.wheel_acc;
   g.wheel_acc = 0;
   return w;
 }
@@ -538,12 +610,14 @@ bool trt_pad_read_sample(u32 index, trt_pad_sample* out) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
   if (!out || !trt_pad_connected(index)) return false;
   *out = g.pads[index].sample;
+  if (g_guest_starved) out->controls = {};  // pad stays connected, reads neutral
   return true;
 }
 
 bool trt_pad_down_n(u32 index, u16 bit) {
   if (index >= 4) return false;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) return false;
   return trt_pad_connected(index) && (g.pads[index].sample.controls.buttons & bit) != 0;
 }
 
@@ -551,6 +625,7 @@ bool trt_pad_down(u16 bit) { return trt_pad_down_n(0, bit); }
 
 float trt_pad_stick(int s) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) return 0.0f;
   const auto& p = g.pads[0].sample.controls;
   switch (s) {
     case 0: return (float)clamp_axis(p.lx) / 100.0f;
@@ -564,6 +639,7 @@ float trt_pad_stick(int s) {
 i16 trt_pad_thumb_n(u32 index, int s) {
   if (index >= 4) return 0;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) return 0;
   const auto& p = g.pads[index].sample.controls;
   switch (s) {
     case 0: return p.lx;
@@ -579,6 +655,7 @@ i16 trt_pad_thumb(int s) { return trt_pad_thumb_n(0, s); }
 u8 trt_pad_trigger_n(u32 index, int t) {
   if (index >= 4) return 0;
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) return 0;
   return t == 0 ? g.pads[index].sample.controls.tl : g.pads[index].sample.controls.tr;
 }
 
@@ -636,6 +713,7 @@ u16 trt_key_scan(u16 vk) {
 void trt_input_copy_dik_state(u8 out[256]) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
   memset(out, 0, 256);
+  if (g_guest_starved) return;
   for (u16 vk = 0; vk < TRT_MAX_VK; ++vk) {
     // The generic modifier states mirror the left and right states.
     if (!g.down[vk] || vk == 0x10 || vk == 0x11 || vk == 0x12) continue;
@@ -820,6 +898,7 @@ u64 trt_raw_target_window(u64 handle) {
 
 bool trt_raw_copy(u64 handle, u8 out[48], u32* size) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) return false;
   const auto* raw = raw_record_locked(handle);
   if (!raw) return false;
   *size = raw->size;
@@ -829,6 +908,10 @@ bool trt_raw_copy(u64 handle, u8 out[48], u32* size) {
 
 u32 trt_raw_read_buffer(void* out, u32* size) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) {
+    if (size) *size = 0;
+    return 0;
+  }
   const u32 capacity = out ? *size : 0;
   u32 written = 0, read = 0, next_size = 0;
   int kept = 0;
@@ -914,6 +997,7 @@ bool trt_msg_post(u32 message, u64 wparam, i64 lparam) {
 
 bool trt_msg_peek_range(trt_msg* out, u32 minimum, u32 maximum, bool remove) {
   std::lock_guard<std::recursive_mutex> lk(g_input_mu);
+  if (g_guest_starved) purge_guest_input_locked();
   for (int i = 0; i < g.ring_count; ++i) {
     const int index = (g.ring_head + i) % TRT_MSG_RING;
     const auto& msg = g.ring[index];

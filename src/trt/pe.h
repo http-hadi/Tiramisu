@@ -59,7 +59,7 @@ enum {
   TRT_ERR_IMPORT = 11,        // unresolvable import (last_error_detail)
   TRT_ERR_TLS_BOUNDS = 12,    // TLS callbacks array outside image
   TRT_ERR_SEAL = 13,          // final protect() failed
-  TRT_ERR_DELAY_IMPORT = 14,  // delay-load dir present (unprocessed in v0)
+  TRT_ERR_DELAY_IMPORT = 14,  // delay-load bind failed (PE32 trap table full)
   TRT_ERR_BAD_ARGS = 15,
   TRT_ERR_MANAGED = 16,  // .NET assembly (COM descriptor present); no CLR here
   TRT_ERR_MONO = 17,          // Mono embedding failure (see trt_mono_last_error)

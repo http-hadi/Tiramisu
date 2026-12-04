@@ -902,7 +902,6 @@ int trt_vfs_resolve_utf16_rw(const u16* guest_path, int for_write, char* out,
   size_t gn_len = strlen(guest_norm);
   while (gn_len > 2 && guest_norm[gn_len - 1] == '/') guest_norm[--gn_len] = 0;
 
-  int best_match_idx = -1;
   size_t best_match_len = 0;
   for (int i = 0; i < g_mod_overlay_count; ++i) {
     if (!g_mod_overlays[i].enabled || !g_mod_overlays[i].is_redirect) continue;
@@ -911,23 +910,50 @@ int trt_vfs_resolve_utf16_rw(const u16* guest_path, int for_write, char* out,
     if ((strcmp(guest_norm, pfx) == 0 ||
          (strncmp(guest_norm, pfx, plen) == 0 && (guest_norm[plen] == '/' || guest_norm[plen] == '\0'))) &&
         plen > best_match_len) {
-      best_match_idx = i;
       best_match_len = plen;
     }
   }
 
-  if (best_match_idx >= 0) {
-    const vfs_overlay& ov = g_mod_overlays[best_match_idx];
-    const char* sub = "";
-    if (gn_len > best_match_len) {
-      const char* pfx_rel = strchr(ov.guest_prefix, '/');
-      size_t skip_chars = pfx_rel ? strlen(pfx_rel + 1) : 0;
-      if (strlen(rest) > skip_chars) {
-        sub = rest + skip_chars;
-        while (*sub == '/' || *sub == '\\') ++sub;
+  if (best_match_len > 0) {
+    // Walk matching redirects at best_match_len from highest priority to lowest
+    // so multiple stacked mods targeting the same redirect prefix (e.g. two
+    // Unreal .pak mods in Content/Paks/~mods) are all reachable and higher wins.
+    char fallback[1024] = {};
+    for (int i = g_mod_overlay_count - 1; i >= 0; --i) {
+      if (!g_mod_overlays[i].enabled || !g_mod_overlays[i].is_redirect) continue;
+      const char* pfx = g_mod_overlays[i].guest_prefix;
+      const size_t plen = strlen(pfx);
+      if (plen != best_match_len) continue;
+      if (!(strcmp(guest_norm, pfx) == 0 ||
+            (strncmp(guest_norm, pfx, plen) == 0 && (guest_norm[plen] == '/' || guest_norm[plen] == '\0'))))
+        continue;
+      const vfs_overlay& ov = g_mod_overlays[i];
+      const char* sub = "";
+      if (gn_len > best_match_len) {
+        const char* pfx_rel = strchr(ov.guest_prefix, '/');
+        size_t skip_chars = pfx_rel ? strlen(pfx_rel + 1) : 0;
+        if (strlen(rest) > skip_chars) {
+          sub = rest + skip_chars;
+          while (*sub == '/' || *sub == '\\') ++sub;
+        }
+      }
+      char cand[1024];
+      join_norm(cand, sizeof(cand), ov.host_target, "", sub);
+      if (!fallback[0]) snprintf(fallback, sizeof(fallback), "%s", cand);
+      if (for_write) {
+        snprintf(out, out_cap, "%s", cand);
+        vfs_unlock();
+        return 0;
+      }
+      trt_vfs_resolve_case_insensitive(cand, sizeof(cand));
+      int is_d = 0;
+      if (trt_vfs_stat(cand, &is_d, nullptr) == 0) {
+        snprintf(out, out_cap, "%s", cand);
+        vfs_unlock();
+        return 0;
       }
     }
-    join_norm(out, out_cap, ov.host_target, "", sub);
+    snprintf(out, out_cap, "%s", fallback);
     vfs_unlock();
     if (!for_write) {
       trt_vfs_resolve_case_insensitive(out, out_cap);

@@ -41,6 +41,31 @@ struct steam_account_snapshot {
   bool busy = false;
 };
 
+struct steam_social_friend {
+  uint64_t id = 0;
+  std::string name;
+  int state = 0;
+  std::string game;
+};
+
+struct steam_social_notification {
+  uint64_t id = 0;
+  uint64_t friend_id = 0;
+  std::string text;
+};
+
+struct steam_social_snapshot {
+  std::string status;
+  bool friends_loaded = false;
+  bool needs_relink = false;
+  std::vector<steam_social_friend> friends;
+  std::vector<steam_social_notification> notifications;
+};
+
+// Start or reconnect the linked account's social session when due.
+void steam_client_tick_social();
+steam_social_snapshot steam_client_social();
+
 // Initialize Steam client state from persisted token/identity + local library.
 void steam_client_init(const std::string& state_dir, const std::string& games_dir);
 
@@ -62,9 +87,43 @@ bool steam_client_download_app(uint32_t app_id,
                                std::function<void()> on_complete = nullptr);
 bool steam_client_cancel_download(uint32_t app_id);
 
+struct steam_store_item {
+  uint32_t app_id = 0;
+  std::string title;
+  std::string price_str;
+  bool windows = true;
+  std::string controller_support;
+  bool owned = false;
+  bool installed = false;
+  bool downloading = false;
+  bool queued = false;
+  float download_pct = 0.0f;
+  std::string status_text;
+  bool discounted = false;
+  int discount_percent = 0;
+  std::string original_price_str;
+  std::string short_description;
+  std::string genres;
+};
+
 // Snapshot current account + library items for UI/main loop (thread-safe).
 steam_account_snapshot steam_client_account();
 std::vector<steam_library_item> steam_client_items();
+
+// Public Steam Store catalog search (no account required). Matches are tagged
+// with local ownership/install/download status from the current library.
+bool steam_client_search_store(const std::string& query,
+                               std::vector<steam_store_item>* out,
+                               std::string* err = nullptr);
+
+// Public Steam Store featured categories (kind: 0=top_sellers, 1=specials,
+// 2=new_releases). Fetches once and caches all three categories for 10 minutes.
+bool steam_client_store_featured(int kind, std::vector<steam_store_item>& out,
+                                 std::string& err);
+
+// Public Steam Store single appdetails lookup (cached per appid).
+bool steam_client_app_details(uint32_t app_id, steam_store_item& out,
+                              std::string& err);
 
 } // namespace longan
 

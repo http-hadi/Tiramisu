@@ -31,6 +31,7 @@ void* trt_pe_find_export(const trt_backend*, const trt_resolver*,
 int trt_runtime_find_dll(const char*, char*, size_t) { return 0; }
 int trt_vfs_resolve_utf16(const u16*, char*, size_t) { return 0; }
 int trt_vfs_stat(const char*, int*, u64*) { return 0; }
+int trt_vfs_mod_overlay_count(void) { return 0; }
 void* trt_dynamic_synthesize_api(const char*, const char*, u16) {
   return nullptr;
 }

@@ -9,6 +9,7 @@
 // No network is used: trt_steam_set_http_hook() substitutes the transport.
 #include "../src/trt/steam_auth.h"
 #include "../src/trt/steam_library.h"
+#include "../src/host/steam_protocol.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -477,6 +478,272 @@ int main() {
     CHECK(!trt_steam_auth_load(state_dir, &loaded), "signed out afterwards");
 
     trt_steam_set_http_hook(nullptr);
+  }
+
+  printf("steam_library: 228980 shared redistributable filtering\n");
+  {
+    const std::string celeste_like_vdf = R"vdf(
+      "504230" {
+        "config" { "launch" {
+          "0" { "executable" "Celeste.exe" "type" "default"
+                "config" { "oslist" "windows" } }
+        } }
+        "depots" {
+          "229005" { "config" { "oslist" "windows" } "depotfromapp" "228980" "sharedinstall" "1" }
+          "229012" { "config" { "oslist" "windows" } "depotfromapp" "228980" "sharedinstall" "1" }
+          "504231" { "config" { "oslist" "windows" }
+                     "manifests" { "public" { "gid" "708531128774243067" "size" "1164449173" } } }
+        }
+      })vdf";
+    trt_steam_app_content c;
+    CHECK(trt_steam_parse_app_content(celeste_like_vdf, &c) &&
+              c.depots.size() == 1 && c.depots[0].id == 504231 &&
+              c.executable == "Celeste.exe",
+          "228980 shared redist depots filtered while game depot kept");
+  }
+
+  printf("steam_protocol: protobuf framing, negative sessionid, service response\n");
+  {
+    using namespace longan;
+    const int32_t neg_sess = -2081588948;  // 0x83ED79CC (observed live on Steam CM)
+    pb_writer body;
+    body.write_uint32(1, 504230);
+    std::vector<uint8_t> pkt = cm_build_proto_packet(
+        151, 76561197960287930ull, neg_sess, 42,
+        "ContentServerDirectory.GetCDNAuthToken#1", {}, body);
+    cm_packet_view view;
+    CHECK(cm_parse_packet_header(pkt.data(), pkt.size(), &view) &&
+              view.is_proto && view.emsg == 151 &&
+              view.steamid == 76561197960287930ull &&
+              view.has_session_id && view.session_id == neg_sess &&
+              view.jobid_source == 42 &&
+              view.target_job_name == "ContentServerDirectory.GetCDNAuthToken#1",
+          "CM proto frame preserves negative int32 session_id and job header");
+
+    // Non-protobuf EMsg 5500 (ClientServerUnavailable) must not misread body as hlen.
+    const uint8_t unavail_pkt[8] = {0x7c, 0x15, 0x00, 0x00, 0x24, 0x02, 0x00, 0xff};
+    CHECK(cm_parse_packet_header(unavail_pkt, sizeof(unavail_pkt), &view) &&
+              !view.is_proto && view.emsg == 5500,
+          "non-protobuf EMsg 5500 parsed without hlen overflow");
+
+    // EMsg 147 ServiceMethodResponse for GetCDNAuthToken#1 has string at field 1.
+    pb_writer tok_resp;
+    tok_resp.write_string(1, "cdn_tok_abc123");
+    tok_resp.write_uint32(2, 1700000000);
+    std::vector<uint8_t> unwrapped;
+    std::string uerr;
+    CHECK(cm_unwrap_service_response(tok_resp.buf.data(), tok_resp.buf.size(),
+                                     false, 1, true, &unwrapped, &uerr) &&
+              unwrapped == tok_resp.buf,
+          "EMsg 147 unwrap preserves string field 1 (CDN auth token)");
+
+    CHECK(!cm_unwrap_service_response(nullptr, 0, false, 15, true, &unwrapped, &uerr) &&
+              uerr.find("15") != std::string::npos,
+          "EMsg 147 unwrap fails visibly on non-1 eresult");
+
+    // JWT sub + exp extraction
+    const std::string hdr_b64 = steam_b64_encode((const uint8_t*)"{\"alg\":\"EdDSA\"}", 15);
+    const std::string pay_json = "{\"sub\":\"76561197960287930\",\"exp\":2000000000}";
+    const std::string pay_b64 = steam_b64_encode((const uint8_t*)pay_json.data(), pay_json.size());
+    const std::string jwt = hdr_b64 + "." + pay_b64 + ".sig";
+    CHECK(steam_extract_steamid_from_jwt(jwt) == 76561197960287930ull &&
+              steam_extract_jwt_exp(jwt) == 2000000000 &&
+              !steam_is_jwt_expired(jwt, 1900000000) &&
+              steam_is_jwt_expired(jwt, 1999999950),
+          "JWT sub/exp extraction and expiry check");
+  }
+
+  printf("steam_protocol: manifest parsing, adler32, CDN selection\n");
+  {
+    using namespace longan;
+    auto make_manifest = [](const std::string& fname, bool encrypted) {
+      pb_writer ck;
+      uint8_t sha[20] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20};
+      ck.write_bytes(1, sha, 20);
+      const uint8_t sample[] = "hello";
+      ck.write_fixed32(2, adler32_steam(sample, 5));
+      ck.write_uint64(3, 0);
+      ck.write_uint32(4, 5);
+      ck.write_uint32(5, 16);
+
+      pb_writer fm;
+      fm.write_string(1, fname);
+      fm.write_uint64(2, 5);
+      fm.write_uint32(3, 0x20);
+      fm.write_bytes(6, ck.buf.data(), ck.buf.size());
+
+      pb_writer payload;
+      payload.write_bytes(1, fm.buf.data(), fm.buf.size());
+
+      pb_writer meta;
+      meta.write_uint32(1, 504231);
+      meta.write_uint32(4, encrypted ? 1u : 0u);
+
+      std::vector<uint8_t> blob;
+      auto append_sec = [&](uint32_t magic, const std::vector<uint8_t>& b) {
+        uint32_t sz = (uint32_t)b.size();
+        blob.insert(blob.end(), (uint8_t*)&magic, (uint8_t*)&magic + 4);
+        blob.insert(blob.end(), (uint8_t*)&sz, (uint8_t*)&sz + 4);
+        blob.insert(blob.end(), b.begin(), b.end());
+      };
+      append_sec(0x71F617D0u, payload.buf);
+      append_sec(0x1F4812BEu, meta.buf);
+      append_sec(0x32C415ABu, {});
+      return blob;
+    };
+
+    const uint8_t key[32] = {};
+    std::vector<depot_file_t> files;
+    std::string merr;
+    auto blob = make_manifest("Bin/Game.exe", false);
+    CHECK(parse_manifest_blob_core(blob, key, nullptr, nullptr, &files, &merr) &&
+              files.size() == 1 && files[0].filename == "Bin\\Game.exe" &&
+              files[0].chunks.size() == 1 && files[0].chunks[0].cb_orig == 5 &&
+              depot_file_has_complete_chunks(&files[0]),
+          "manifest payload + metadata parsed and chunk completeness verified");
+
+    // Encrypted filename path
+    const std::string raw_enc = "Game\\Data.pak\0\0";
+    const std::string b64_enc = steam_b64_encode((const uint8_t*)raw_enc.data(), raw_enc.size());
+    auto enc_blob = make_manifest(b64_enc, true);
+    auto mock_dec = [](const uint8_t* c, size_t n, const uint8_t[32],
+                       std::vector<uint8_t>* p) -> bool {
+      p->assign(c, c + n);
+      return true;
+    };
+    files.clear();
+    CHECK(parse_manifest_blob_core(enc_blob, key, mock_dec, nullptr, &files, &merr) &&
+              files.size() == 1 && files[0].filename == "Game\\Data.pak",
+          "encrypted manifest filename decrypts and trims trailing NULs");
+
+    // Reject .tiramisu metadata overwrite
+    files.clear();
+    auto bad_blob = make_manifest(".tiramisu/steam-launch-exe.txt", false);
+    CHECK(!parse_manifest_blob_core(bad_blob, key, nullptr, nullptr, &files, &merr),
+          "manifest writing .tiramisu metadata is rejected");
+
+    // Zero-seed Adler-32 check ("hello" -> 0x06270214 in zero-seed vs 0x062c0215 in zlib)
+    CHECK(adler32_steam((const uint8_t*)"hello", 5) == 0x06270214u,
+          "adler32_steam uses Steam zero initial seed");
+
+    // CDN filtering & ranking
+    std::vector<steam_cdn_server> cdns = {
+        {"OpenCache", "lan.cache", "lan.cache", "mandatory", 1, {}},
+        {"CDN", "bad.cdn", "bad.cdn", "unavailable", 1, {}},
+        {"SteamCache", "restricted.cache", "restricted.cache", "mandatory", 1, {999}},
+        {"CDN", "edge.cdn", "edge.cdn", "mandatory", 10, {}},
+        {"SteamCache", "cache1.steamcontent.com", "cache1.steamcontent.com", "mandatory", 20, {}},
+    };
+    std::vector<std::string> hosts, vhosts;
+    select_cdn_servers(cdns, 504230, 6, &hosts, &vhosts);
+    CHECK(hosts.size() == 3 && hosts[0] == "cache1.steamcontent.com" &&
+              hosts[1] == "edge.cdn" && hosts[2] == "lan.cache",
+          "CDN selector drops unavailable/restricted hosts and ranks SteamCache first");
+  }
+
+  printf("steam_protocol: store search JSON parsing\n");
+  {
+    using namespace longan;
+    const std::string store_json = R"json({
+      "total": 3,
+      "items": [
+        {"type": "app", "name": "Celeste\u2122", "id": 504230,
+         "price": {"currency": "USD", "initial": 1999, "final": 499},
+         "tiny_image": "https://cdn.example/504230.jpg",
+         "platforms": {"windows": true, "mac": true, "linux": true},
+         "controller_support": "full"},
+        {"type": "app", "name": "HoloCure - Save the Fans!", "id": 2420510,
+         "price": null, "platforms": {"windows": true}, "controller_support": null},
+        {"type": "bundle", "name": "Ignore Bundle", "id": 999999}
+      ]
+    })json";
+    std::vector<steam_store_entry> entries;
+    std::string serr;
+    CHECK(parse_store_search_json(store_json, &entries, &serr) &&
+              entries.size() == 2 &&
+              entries[0].app_id == 504230 &&
+              entries[0].price_str == "$4.99" &&
+              entries[0].controller_support == "full" &&
+              entries[0].windows &&
+              entries[1].app_id == 2420510 &&
+              entries[1].price_str == "Steam Store",
+          "storesearch JSON parses paid/free apps, unicode, platforms, and skips bundles");
+
+    const std::string ad_json = R"json({
+      "504230": {
+        "success": true,
+        "data": {
+          "type": "game",
+          "name": "Celeste",
+          "short_description": "Help Madeline survive &amp; climb Celeste Mountain.",
+          "genres": [{"id": "1", "description": "Action"}, {"id": "23", "description": "Indie"}],
+          "is_free": false,
+          "price_overview": {"discount_percent": 75, "initial_formatted": "$19.99", "final_formatted": "$4.99"},
+          "platforms": {"windows": true, "linux": true},
+          "controller_support": "full"
+        }
+      }
+    })json";
+    steam_store_entry ad_entry;
+    CHECK(parse_store_appdetails_json(ad_json, 504230, &ad_entry) &&
+              ad_entry.title == "Celeste" && ad_entry.price_str == "$4.99" &&
+              ad_entry.discounted && ad_entry.discount_percent == 75 &&
+              ad_entry.original_price_str == "$19.99" &&
+              ad_entry.short_description == "Help Madeline survive & climb Celeste Mountain." &&
+              ad_entry.genres == "Action, Indie" &&
+              ad_entry.windows && ad_entry.controller_support == "full",
+          "appdetails JSON parses description, genres, discount, and price");
+
+    const std::string featured_json = R"json({
+      "top_sellers": {
+        "id": "cat_topsellers",
+        "name": "Top Sellers",
+        "items": [
+          {"id": 504230, "type": 0, "name": "Celeste", "discounted": true,
+           "discount_percent": 75, "original_price": 1999, "final_price": 499,
+           "currency": "USD", "windows_available": true},
+          {"id": 999001, "type": 1, "name": "Bundle Sub", "discounted": false,
+           "discount_percent": 0, "original_price": 0, "final_price": 1999,
+           "currency": "USD"}
+        ]
+      },
+      "specials": {
+        "id": "cat_specials",
+        "name": "Specials",
+        "items": [
+          {"id": 367520, "type": 0, "name": "Hollow Knight", "discounted": true,
+           "discount_percent": 50, "original_price": 1499, "final_price": 749,
+           "currency": "USD", "windows_available": true}
+        ]
+      },
+      "new_releases": {
+        "id": "cat_newreleases",
+        "name": "New Releases",
+        "items": [
+          {"id": 2420510, "type": 0, "name": "HoloCure", "discounted": false,
+           "discount_percent": 0, "original_price": null, "final_price": 0,
+           "currency": "USD", "windows_available": true}
+        ]
+      },
+      "status": 1
+    })json";
+    std::vector<steam_store_entry> feat_kinds[3];
+    std::string ferr;
+    CHECK(parse_store_featured_json(featured_json, feat_kinds, &ferr) &&
+              feat_kinds[0].size() == 1 && feat_kinds[0][0].app_id == 504230 &&
+              feat_kinds[0][0].discounted && feat_kinds[0][0].discount_percent == 75 &&
+              feat_kinds[0][0].original_price_str == "$19.99" &&
+              feat_kinds[0][0].price_str == "$4.99" &&
+              feat_kinds[1].size() == 1 && feat_kinds[1][0].app_id == 367520 &&
+              feat_kinds[1][0].price_str == "$7.49" &&
+              feat_kinds[2].size() == 1 && feat_kinds[2][0].app_id == 2420510 &&
+              feat_kinds[2][0].price_str == "Free",
+          "featuredcategories JSON parses top_sellers, specials, and new_releases");
+
+    CHECK(!parse_store_search_json("{broken", &entries, &serr),
+          "malformed storesearch JSON rejected");
+    CHECK(!parse_store_featured_json("{broken", feat_kinds, &ferr),
+          "malformed featuredcategories JSON rejected");
   }
 
   printf("\nRESULT: %s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);

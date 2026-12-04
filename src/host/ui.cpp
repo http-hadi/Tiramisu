@@ -2,10 +2,15 @@
 // Native Direct2D / DirectWrite implementation of the Tiramisu Xbox Series X|S
 // Obsidian & Champagne Glassmorphic Dashboard UI.
 #include "ui.h"
+#include "dashboard_motion_editor.h"
+#include "host_log.h"
+#include <d2d1effects.h>
+#include <winrt/base.h>
 #include "cursor_art.h"
 #include "boot_anim.h"
 #include "cover_art.h"
 #include "settings.h"
+#include "steam_client.h"
 #include "tiramisu_mascot.h"
 #include "ui_sfx.h"
 
@@ -14,8 +19,11 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <d2d1_1.h>
@@ -53,10 +61,63 @@ ID2D1SolidColorBrush* g_br_border = nullptr;    // rgba(255,255,255,0.16)
 ID2D1SolidColorBrush* g_br_border_hi = nullptr; // rgba(255,255,255,0.38)
 ID2D1SolidColorBrush* g_br_pill_bg = nullptr;   // rgba(255,255,255,0.10)
 ID2D1SolidColorBrush* g_br_shadow = nullptr;    // rgba(0,0,0,0.62) text shadow
+ID2D1SolidColorBrush* g_br_scrim = nullptr;     // rgba(8,9,13,0.58) hero scrim
+ID2D1SolidColorBrush* g_br_scrim_deep = nullptr; // rgba(8,9,13,0.82) deep bottom scrim
 ID2D1SolidColorBrush* g_br_xbox_a = nullptr;    // #35C759
 ID2D1SolidColorBrush* g_br_xbox_b = nullptr;    // #E5484D
 ID2D1SolidColorBrush* g_br_xbox_x = nullptr;    // #2B8AFF
 ID2D1SolidColorBrush* g_br_xbox_y = nullptr;    // #F5B700
+
+// Steam's Room hardcoded palette (ignores dashboard color theme)
+ID2D1SolidColorBrush* g_br_stm_panel = nullptr;     // rgba(23,32,46,0.92)
+ID2D1SolidColorBrush* g_br_stm_panel_hi = nullptr;  // rgba(32,45,64,0.96)
+ID2D1SolidColorBrush* g_br_stm_border = nullptr;    // rgba(102,192,244,0.25)
+ID2D1SolidColorBrush* g_br_stm_blue = nullptr;      // #1a9fff
+ID2D1SolidColorBrush* g_br_stm_blue_hi = nullptr;   // #66c0f4
+ID2D1SolidColorBrush* g_br_stm_blue_dim = nullptr;  // rgba(26,159,255,0.18)
+ID2D1SolidColorBrush* g_br_stm_green_bg = nullptr;  // #4c6b22
+ID2D1SolidColorBrush* g_br_stm_green_txt = nullptr; // #a4d007
+ID2D1SolidColorBrush* g_br_stm_online = nullptr;    // #4cd964
+ID2D1SolidColorBrush* g_br_stm_gray = nullptr;      // #8f98a0
+ID2D1SolidColorBrush* g_br_stm_white = nullptr;     // #ffffff
+ID2D1SolidColorBrush* g_br_stm_scrim = nullptr;     // rgba(10,16,23,0.76)
+ID2D1SolidColorBrush* g_br_stm_track = nullptr;     // rgba(15,23,34,0.85)
+ID2D1SolidColorBrush* g_br_stm_danger = nullptr;    // #d94a4a
+
+// Live theme state (updated by ui_apply_theme_if_dirty)
+int g_applied_theme = -1;
+int g_applied_bg_style = -1;
+int g_applied_bg_brightness = -1;
+D2D1_COLOR_F g_champ_hi = D2D1::ColorF(0.905f, 0.855f, 0.835f, 1.0f);
+D2D1_COLOR_F g_champ_lo = D2D1::ColorF(0.796f, 0.725f, 0.702f, 1.0f);
+
+void ui_apply_theme_if_dirty() {
+  const int preset = motion::theme_index(trt_settings_theme_preset());
+  const int style = trt_settings_bg_style();
+  const int bright = trt_settings_bg_brightness();
+  if (preset == g_applied_theme && style == g_applied_bg_style &&
+      bright == g_applied_bg_brightness) {
+    return;
+  }
+  const trt_theme_def& th = trt_theme_at(preset);
+  if (g_br_accent) {
+    g_br_accent->SetColor(D2D1::ColorF(th.accent[0], th.accent[1], th.accent[2], 1.0f));
+  }
+  if (g_br_accent2) {
+    g_br_accent2->SetColor(D2D1::ColorF(th.accent2[0], th.accent2[1], th.accent2[2], 1.0f));
+  }
+  if (g_br_glass) {
+    g_br_glass->SetColor(D2D1::ColorF(th.glass[0], th.glass[1], th.glass[2], 0.86f));
+  }
+  if (g_br_glass2) {
+    g_br_glass2->SetColor(D2D1::ColorF(th.glass2[0], th.glass2[1], th.glass2[2], 0.92f));
+  }
+  g_champ_hi = D2D1::ColorF(th.champ_hi[0], th.champ_hi[1], th.champ_hi[2], 1.0f);
+  g_champ_lo = D2D1::ColorF(th.champ_lo[0], th.champ_lo[1], th.champ_lo[2], 1.0f);
+  g_applied_theme = preset;
+  g_applied_bg_style = style;
+  g_applied_bg_brightness = bright;
+}
 
 // Typography
 IDWriteTextFormat* g_f_hero = nullptr;    // 50pt Bold
@@ -79,6 +140,7 @@ struct gpu_cover {
 };
 std::unordered_map<std::string, gpu_cover> g_cover_bmps;
 std::unordered_map<std::string, gpu_cover> g_hero_bmps;
+std::unordered_map<std::string, gpu_cover> g_portrait_bmps;
 ID2D1Bitmap* g_boot_bmp = nullptr;
 uint64_t g_boot_frame_ver = 0;
 
@@ -103,6 +165,15 @@ int g_qr_size = 0;
 ui_screen g_screen = UI_SHELF;
 bool g_quick_menu = false;
 float g_fps = 0.0f;
+// ---- in-game overlay (state machine: overlay_state.h) ----
+overlay_state g_overlay;
+ULONGLONG g_overlay_open_ms = 0;       // open-animation clock
+ULONGLONG g_overlay_last_draw_ms = 0;  // last composite, either path
+ULONGLONG g_overlay_fps_ms = 0;        // FPS window start
+ULONGLONG g_session_start_ms = 0;      // guest session start (header clock)
+unsigned g_overlay_frames = 0;         // composites in the current window
+float g_overlay_fps = 0.0f;            // guest present rate while open
+std::mutex g_overlay_draw_mu;          // serializes Present-hook vs loop draws
 std::wstring g_sysinfo;
 std::vector<ui_setting> g_set_rows;
 int g_set_selected = 0;
@@ -113,9 +184,12 @@ struct settings_section {
 };
 const settings_section k_settings_sections[] = {
     {L"Input", L"Default controls, cursor speed and controller response.", {0, 1, 2, 3, 15}},
-    {L"Display", L"Frame pacing, render targets and on-screen indicators.", {12, 13, 18, 19, 9, 10}},
+    {L"Display",
+     L"Frame pacing, render targets and on-screen indicators.",
+     {12, 13, 18, 19, 9, 10}},
+    {L"Appearance", L"Dashboard colors, backgrounds and animation settings.", {26, 22, 23, 24, 25}},
     {L"Audio", L"Audio latency and decoding options for compatible games.", {16, 20}},
-    {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11}},
+    {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11, 21}},
     {L"Compatibility", L"Guest OS, memory budget and engine compatibility.", {4, 5, 6, 14, 17}},
 };
 
@@ -128,7 +202,8 @@ int selected_settings_section() {
 }
 
 constexpr const wchar_t* k_setting_help[] = {
-    L"Auto exposes connected devices. Controller enables a keyboard gamepad when none is connected.",
+    L"Auto exposes connected devices. Controller enables a keyboard gamepad when none is "
+    L"connected.",
     L"Controls movement speed when a controller drives the pointer.",
     L"Controls scroll speed for the controller wheel shortcut.",
     L"Passes game vibration to a connected controller.",
@@ -149,6 +224,12 @@ constexpr const wchar_t* k_setting_help[] = {
     L"Sets the render scale used by compatible runtime graphics paths.",
     L"Sets the texture preference used by compatible graphics paths.",
     L"Enables the runtime's FSB5 decoding path.",
+    L"Sends anonymous crash codes and launch outcomes to help improve Tiramisu.",
+    L"Chooses the dashboard color theme and background tint. Applies immediately.",
+    L"Selects the animated background style.",
+    L"Adjusts the background brightness from 50% to 100%.",
+    L"Animates the dashboard background. Turn off for a calm still frame.",
+    L"Preview backgrounds and interactions, edit motion, and save presets.",
 };
 
 std::vector<std::wstring> g_log_tail;
@@ -157,6 +238,8 @@ float g_anim_time = 0.0f;
 float g_nav_pill_pos = 0.0f;  // smoothed tab index for fluid sliding pill
 float g_intro_t = 0.0f;       // master dashboard opening choreography clock (sec)
 float g_tab_t = 0.0f;         // per-screen reveal clock (resets on tab change)
+bool g_island_guest_running = false;
+std::wstring g_island_running_game;
 ULONGLONG g_last_frame_ms = 0;
 bool g_boot_was_active = false;
 // Smooth Hero banner crossfade when switching selected games
@@ -165,6 +248,10 @@ std::string g_hero_prev_key;
 float g_hero_xfade_t = 1.0f;  // 0.0 -> 1.0 over 0.34s
 // Two-step Library Delete confirmation highlight (-1 = idle)
 int g_delete_confirm_idx = -1;
+
+// First-run anonymous telemetry opt-in modal
+bool g_telemetry_modal = false;
+int g_telemetry_modal_sel = 0;  // 0 = Opt in, 1 = No thanks
 
 // Adaptive input mode (Controller vs KBM)
 bool g_controller_active = true;
@@ -197,31 +284,40 @@ std::wstring g_upload_label;
 std::vector<ui_tool_item> g_tools;
 int g_tool_selected = 0;
 std::wstring g_tool_result;
+std::wstring g_tools_title = L"Console Tools";
+
+std::string wstring_to_utf8(const std::wstring& w) {
+  if (w.empty()) return {};
+  const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(),
+                                    nullptr, 0, nullptr, nullptr);
+  if (n <= 0) return {};
+  std::string s(n, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr,
+                      nullptr);
+  return s;
+}
+
+std::wstring utf8_to_wstring(const std::string& s) {
+  if (s.empty()) return {};
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(),
+                                    nullptr, 0);
+  if (n <= 0) return std::wstring(s.begin(), s.end());
+  std::wstring w(n, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+  return w;
+}
 
 // Steam state
-int g_steam_selected = 0;
-std::vector<ui_steam_item> g_steam_items;
+enum class steam_section { library = 0, store = 1, downloads = 2 };
+enum class steam_focus_zone { sidebar = 0, content = 1, detail_overlay = 2 };
+
+steam_section g_steam_section = steam_section::library;
+steam_focus_zone g_steam_focus = steam_focus_zone::content;
+int g_steam_sidebar_idx = 0;  // Library, Store, Downloads, Search, Friends, Notifications, Re-Link, Sign Out
+int g_steam_selected = 0;     // Library grid index into g_steam_library
 std::vector<ui_steam_item> g_steam_library;
-int g_steam_filter = 0;
-constexpr const wchar_t* k_steam_filters[] = {L"Library", L"Installed", L"Downloads"};
 size_t g_steam_installed = 0;
 size_t g_steam_downloading = 0;
-
-void filter_steam_items(unsigned selected_app) {
-  g_steam_items.clear();
-  for (const auto& item : g_steam_library) {
-    if ((g_steam_filter == 1 && !item.installed) ||
-        (g_steam_filter == 2 && !item.downloading && !item.queued)) continue;
-    g_steam_items.push_back(item);
-  }
-  const auto selected = std::find_if(g_steam_items.begin(), g_steam_items.end(),
-      [selected_app](const auto& item) { return item.app_id == selected_app; });
-  if (selected != g_steam_items.end())
-    g_steam_selected = static_cast<int>(selected - g_steam_items.begin());
-  else
-    g_steam_selected = std::clamp(g_steam_selected, 0,
-                                std::max(0, static_cast<int>(g_steam_items.size()) - 1));
-}
 
 bool g_steam_signed_in = false;
 uint64_t g_steam_id64 = 0;
@@ -229,6 +325,166 @@ std::wstring g_steam_persona;
 std::wstring g_steam_status_line = L"Sign in with Steam QR to browse & download purchases";
 std::vector<ui_steam_friend> g_steam_friends;
 std::vector<ui_steam_ach> g_steam_achs;
+
+// Store section & Detail overlay state
+int g_store_category = 0;  // 0=Top Sellers, 1=Specials, 2=New Releases
+int g_store_row = 0;       // -1 = category chips focused, >=0 = row index
+int g_dl_selected = 0;
+bool g_steam_relink_modal = false;
+
+struct steam_store_cat_state {
+  bool requested = false;
+  bool loading = false;
+  bool loaded = false;
+  std::string err;
+  std::vector<steam_store_item> items;
+};
+struct steam_appdetail_state {
+  bool loading = false;
+  bool loaded = false;
+  steam_store_item detail;
+};
+std::mutex g_store_mu;
+steam_store_cat_state g_store_cats[3];
+std::unordered_map<uint32_t, steam_appdetail_state> g_store_details;
+
+bool g_detail_open = false;
+bool g_detail_from_store = false;
+uint32_t g_detail_app_id = 0;
+steam_store_item g_detail_store_snapshot{};
+ui_steam_item g_detail_lib_snapshot{};
+bool g_detail_buy_qr = false;
+int g_detail_btn = 0;  // 0=primary action, 1=Back
+
+void sync_store_item_with_library(steam_store_item& si) {
+  const auto it = std::find_if(g_steam_library.begin(), g_steam_library.end(),
+      [&](const ui_steam_item& lib) { return lib.app_id == si.app_id; });
+  if (it != g_steam_library.end()) {
+    si.owned = true;
+    si.installed = it->installed;
+    si.downloading = it->downloading;
+    si.queued = it->queued;
+    si.download_pct = it->download_pct;
+    si.status_text = wstring_to_utf8(it->status_str);
+  } else {
+    si.owned = false;
+    si.installed = false;
+    si.downloading = false;
+    si.queued = false;
+    si.download_pct = 0.0f;
+  }
+}
+
+void ensure_store_category_loaded(int kind, bool force = false) {
+  if (kind < 0 || kind > 2) return;
+  {
+    std::lock_guard<std::mutex> lk(g_store_mu);
+    auto& c = g_store_cats[kind];
+    if (c.loading) return;
+    if (c.loaded) return;
+    if (c.requested && !force) return;
+    c.requested = true;
+    c.loading = true;
+    c.err.clear();
+  }
+  std::thread([kind]() {
+    std::vector<steam_store_item> items;
+    std::string err;
+    const bool ok = steam_client_store_featured(kind, items, err);
+    std::lock_guard<std::mutex> lk(g_store_mu);
+    auto& c = g_store_cats[kind];
+    c.loading = false;
+    if (ok) {
+      c.loaded = true;
+      c.err.clear();
+      c.items = std::move(items);
+    } else {
+      c.loaded = false;
+      c.err = err.empty() ? "Failed to load Steam Store" : err;
+    }
+  }).detach();
+}
+
+void ensure_appdetails_loaded(uint32_t app_id) {
+  if (app_id == 0) return;
+  {
+    std::lock_guard<std::mutex> lk(g_store_mu);
+    auto& st = g_store_details[app_id];
+    if (st.loading || st.loaded) return;
+    st.loading = true;
+  }
+  std::thread([app_id]() {
+    steam_store_item detail;
+    std::string err;
+    const bool ok = steam_client_app_details(app_id, detail, err);
+    std::lock_guard<std::mutex> lk(g_store_mu);
+    auto& st = g_store_details[app_id];
+    st.loading = false;
+    if (ok) {
+      st.loaded = true;
+      st.detail = detail;
+      if (!detail.genres.empty()) {
+        for (int k = 0; k < 3; ++k) {
+          for (auto& item : g_store_cats[k].items) {
+            if (item.app_id == app_id && item.genres.empty()) {
+              item.genres = detail.genres;
+            }
+          }
+        }
+      }
+    } else {
+      st.loaded = true;
+      st.detail = {};
+    }
+  }).detach();
+}
+
+std::vector<ui_steam_item> get_active_steam_downloads() {
+  std::vector<ui_steam_item> out;
+  for (const auto& item : g_steam_library) {
+    if (item.downloading || item.queued) out.push_back(item);
+  }
+  return out;
+}
+
+void select_steam_section(int idx) {
+  idx = std::clamp(idx, 0, 2);
+  g_steam_section = static_cast<steam_section>(idx);
+  if (g_steam_section == steam_section::store) {
+    ensure_store_category_loaded(g_store_category, false);
+  }
+}
+
+int current_store_count() {
+  std::lock_guard<std::mutex> lk(g_store_mu);
+  return static_cast<int>(g_store_cats[g_store_category].items.size());
+}
+
+void open_steam_detail_from_library(const ui_steam_item& item) {
+  g_detail_open = true;
+  g_detail_from_store = false;
+  g_detail_app_id = item.app_id;
+  g_detail_lib_snapshot = item;
+  g_detail_store_snapshot = {};
+  g_detail_buy_qr = false;
+  g_detail_btn = 0;
+  g_steam_focus = steam_focus_zone::detail_overlay;
+  ui_sfx_confirm();
+}
+
+void open_steam_detail_from_store(const steam_store_item& item) {
+  g_detail_open = true;
+  g_detail_from_store = true;
+  g_detail_app_id = item.app_id;
+  g_detail_store_snapshot = item;
+  g_detail_lib_snapshot = {};
+  g_detail_buy_qr = false;
+  g_detail_btn = 0;
+  g_steam_focus = steam_focus_zone::detail_overlay;
+  ensure_appdetails_loaded(item.app_id);
+  ui_sfx_confirm();
+}
+
 int g_qm_selected = 0;
 
 // Scale helpers anchored to 1440x810 design coordinates (16:9)
@@ -255,7 +511,8 @@ struct anim_scope {
 
   anim_scope(float clock, float delay, float dur, float dx, float dy,
              float scale_from = 1.0f, float cx = 0.0f, float cy = 0.0f) {
-    if (clock >= delay + dur) return;
+    if (motion::reduced() || clock >= delay + dur)
+      return;
     if (clock <= delay) {
       visible = false;
       return;
@@ -347,6 +604,31 @@ float measure_text_width(IDWriteTextFormat* fmt, const wchar_t* s) {
   return m.widthIncludingTrailingWhitespace;
 }
 
+float measure_text_height(IDWriteTextFormat* fmt, const wchar_t* s, float max_w) {
+  if (!fmt || !s || !*s || max_w <= 1.0f) return 0.0f;
+  auto fallback_height = [&]() {
+    int lines = 1;
+    for (const wchar_t* p = s; *p; ++p) {
+      if (*p == L'\n') ++lines;
+    }
+    return lines * fmt->GetFontSize() * 1.4f;
+  };
+  if (!g_dw) return fallback_height();
+  IDWriteTextLayout* layout = nullptr;
+  if (FAILED(g_dw->CreateTextLayout(s, (UINT32)wcslen(s), fmt, max_w, 4096.0f,
+                                    &layout)) ||
+      !layout) {
+    return fallback_height();
+  }
+  layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+  layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+  layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+  DWRITE_TEXT_METRICS m{};
+  const HRESULT hr = layout->GetMetrics(&m);
+  layout->Release();
+  return SUCCEEDED(hr) ? std::ceil(m.height) : fallback_height();
+}
+
 void fill_rrect(float x, float y, float w, float h, float rad, ID2D1Brush* br) {
   D2D1_ROUNDED_RECT rr{{x, y, x + w, y + h}, rad, rad};
   g_ctx->FillRoundedRectangle(&rr, br);
@@ -379,7 +661,7 @@ void draw_top_specular_rim(float x, float y, float w, float rad, float alpha = 0
   }
 }
 
-void draw_scrollbar(float x, float y, float h, int start, int vis, int total) {
+[[maybe_unused]] void draw_scrollbar(float x, float y, float h, int start, int vis, int total) {
   if (total <= vis || vis <= 0 || h <= 20.0f) return;
   const float trk_w = sx(5.0f);
   fill_rrect(x, y, trk_w, h, trk_w * 0.5f, g_br_pill_bg);
@@ -389,6 +671,8 @@ void draw_scrollbar(float x, float y, float h, int start, int vis, int total) {
   fill_rrect(x, thumb_y, trk_w, thumb_h, trk_w * 0.5f, g_br_accent);
 }
 
+#include "dashboard_motion_drawing.inl"
+
 void draw_glass_card(float x, float y, float w, float h, float rad = 24.0f,
                      bool focused = false) {
   const float r = sc(rad);
@@ -396,12 +680,17 @@ void draw_glass_card(float x, float y, float w, float h, float rad = 24.0f,
   D2D1_GRADIENT_STOP stops[2] = {
       {0.0f, D2D1::ColorF(0.145f, 0.155f, 0.192f, 0.84f)},
       {1.0f, D2D1::ColorF(0.082f, 0.088f, 0.112f, 0.90f)}};
+  float sweep = 0;
+  if (motion::enabled(motion::glass)) {
+    sweep = .5f + .5f * std::sin(g_anim_time * .33f);
+    stops[0].color = D2D1::ColorF(.16f + sweep * .04f, .18f, .23f, .72f);
+    stops[1].color = D2D1::ColorF(.07f, .085f, .11f, .88f);
+  }
   ID2D1GradientStopCollection* gsc = nullptr;
   if (SUCCEEDED(g_ctx->CreateGradientStopCollection(stops, 2, &gsc))) {
     ID2D1LinearGradientBrush* lgb = nullptr;
     if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties({x, y}, {x, y + h}), gsc,
-            &lgb))) {
+            D2D1::LinearGradientBrushProperties({x + sweep * w, y}, {x, y + h}), gsc, &lgb))) {
       fill_rrect(x, y, w, h, r, lgb);
       lgb->Release();
     }
@@ -417,8 +706,8 @@ void draw_glass_card(float x, float y, float w, float h, float rad = 24.0f,
 void draw_champagne_pill(float x, float y, float w, float h) {
   const float r = h * 0.5f;
   D2D1_GRADIENT_STOP stops[2] = {
-      {0.0f, D2D1::ColorF(0.905f, 0.855f, 0.835f, 1.0f)},  // luminous pearl-champagne
-      {1.0f, D2D1::ColorF(0.796f, 0.725f, 0.702f, 1.0f)}}; // warm champagne
+      {0.0f, g_champ_hi},
+      {1.0f, g_champ_lo}};
   ID2D1GradientStopCollection* gsc = nullptr;
   if (SUCCEEDED(g_ctx->CreateGradientStopCollection(stops, 2, &gsc))) {
     ID2D1LinearGradientBrush* lgb = nullptr;
@@ -456,20 +745,23 @@ void draw_bumper_pill(float x, float y, float w, float h, const wchar_t* label) 
            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
-// Fetch or lazily upload a game's cover art bitmap to Direct2D
-ID2D1Bitmap* get_cover_bitmap(const std::string& key_utf8) {
+template <typename GetterFn>
+ID2D1Bitmap* get_cached_art_bitmap(const std::string& key_utf8,
+                                   std::unordered_map<std::string, gpu_cover>& map,
+                                   GetterFn getter) {
   if (key_utf8.empty() || !g_ctx) return nullptr;
   std::vector<uint8_t> bgra;
   unsigned w = 0, h = 0;
   uint64_t ver = 0;
-  auto it = g_cover_bmps.find(key_utf8);
-  if (!cover_art_get_bgra(key_utf8, nullptr, &w, &h, &ver)) {
-    return (it != g_cover_bmps.end()) ? it->second.bmp : nullptr;
+  auto it = map.find(key_utf8);
+  if (!getter(key_utf8, nullptr, &w, &h, &ver)) {
+    return (it != map.end()) ? it->second.bmp : nullptr;
   }
-  if (it != g_cover_bmps.end() && it->second.bmp && it->second.version == ver) {
+  if (it != map.end() && it->second.bmp && it->second.version == ver &&
+      it->second.w == w && it->second.h == h) {
     return it->second.bmp;
   }
-  if (!cover_art_get_bgra(key_utf8, &bgra, &w, &h, &ver) || w == 0 || h == 0) {
+  if (!getter(key_utf8, &bgra, &w, &h, &ver) || w == 0 || h == 0) {
     return nullptr;
   }
   D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
@@ -478,7 +770,7 @@ ID2D1Bitmap* get_cover_bitmap(const std::string& key_utf8) {
   ID2D1Bitmap* bmp = nullptr;
   if (SUCCEEDED(g_ctx->CreateBitmap(D2D1::SizeU(w, h), bgra.data(), w * 4,
                                     props, &bmp))) {
-    auto& entry = g_cover_bmps[key_utf8];
+    auto& entry = map[key_utf8];
     if (entry.bmp) entry.bmp->Release();
     entry.bmp = bmp;
     entry.version = ver;
@@ -487,47 +779,28 @@ ID2D1Bitmap* get_cover_bitmap(const std::string& key_utf8) {
     return bmp;
   }
   return nullptr;
+}
+
+// Fetch or lazily upload a game's cover art bitmap to Direct2D
+ID2D1Bitmap* get_cover_bitmap(const std::string& key_utf8) {
+  return get_cached_art_bitmap(key_utf8, g_cover_bmps, cover_art_get_bgra);
 }
 
 // Fetch or lazily upload a game's HD Hero banner bitmap (1920px library_hero / 1080p art)
 ID2D1Bitmap* get_hero_bitmap(const std::string& key_utf8) {
-  if (key_utf8.empty() || !g_ctx) return nullptr;
-  std::vector<uint8_t> bgra;
-  unsigned w = 0, h = 0;
-  uint64_t ver = 0;
-  auto it = g_hero_bmps.find(key_utf8);
-  if (!cover_art_get_hero_bgra(key_utf8, nullptr, &w, &h, &ver)) {
-    return (it != g_hero_bmps.end()) ? it->second.bmp : nullptr;
-  }
-  if (it != g_hero_bmps.end() && it->second.bmp && it->second.version == ver &&
-      it->second.w == w && it->second.h == h) {
-    return it->second.bmp;
-  }
-  if (!cover_art_get_hero_bgra(key_utf8, &bgra, &w, &h, &ver) || w == 0 || h == 0) {
-    return nullptr;
-  }
-  D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
-      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                        D2D1_ALPHA_MODE_PREMULTIPLIED));
-  ID2D1Bitmap* bmp = nullptr;
-  if (SUCCEEDED(g_ctx->CreateBitmap(D2D1::SizeU(w, h), bgra.data(), w * 4,
-                                    props, &bmp))) {
-    auto& entry = g_hero_bmps[key_utf8];
-    if (entry.bmp) entry.bmp->Release();
-    entry.bmp = bmp;
-    entry.version = ver;
-    entry.w = w;
-    entry.h = h;
-    return bmp;
-  }
-  return nullptr;
+  return get_cached_art_bitmap(key_utf8, g_hero_bmps, cover_art_get_hero_bgra);
+}
+
+// Fetch or lazily upload a game's Steam portrait capsule bitmap (2:3)
+ID2D1Bitmap* get_portrait_bitmap(const std::string& key_utf8) {
+  return get_cached_art_bitmap(key_utf8, g_portrait_bmps,
+                               cover_art_get_portrait_bgra);
 }
 
 // Draw bitmap aspect-filled inside a clipped rounded rectangle using
 // High-Quality Cubic interpolation for razor-sharp art at any TV resolution.
-void draw_clipped_cover(ID2D1Bitmap* bmp, float x, float y, float w, float h,
-                        float rad, float opacity = 1.0f,
-                        bool bottom_scrim = false) {
+void draw_clipped_cover(ID2D1Bitmap* bmp, float x, float y, float w, float h, float rad,
+                        float opacity = 1.0f, bool bottom_scrim = false, bool tilted = false) {
   if (!bmp || !g_factory) return;
   ID2D1RoundedRectangleGeometry* geom = nullptr;
   D2D1_ROUNDED_RECT rr{{x, y, x + w, y + h}, rad, rad};
@@ -552,8 +825,17 @@ void draw_clipped_cover(ID2D1Bitmap* bmp, float x, float y, float w, float h,
     src.bottom = src.top + nh;
   }
   D2D1_RECT_F dst{x, y, x + w, y + h};
-  g_ctx->DrawBitmap(bmp, &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                    &src);
+  if (tilted && motion::enabled(motion::tilt)) {
+    float u = g_controller_active ? .5f : std::clamp(2 * (g_ptr_x - x) / w - 1, -1.f, 1.f);
+    float v = g_controller_active ? -.3f : std::clamp(2 * (g_ptr_y - y) / h - 1, -1.f, 1.f);
+    auto perspective = D2D1::Matrix4x4F::Translation(-x - w * .5f, -y - h * .5f, 0) *
+                       D2D1::Matrix4x4F::RotationY(u * 7) * D2D1::Matrix4x4F::RotationX(-v * 5) *
+                       D2D1::Matrix4x4F::PerspectiveProjection(std::max(w, h) * 2) *
+                       D2D1::Matrix4x4F::Translation(x + w * .5f, y + h * .5f, 0);
+    // Match the perspective bitmap path's linear sampling on Xbox.
+    g_ctx->DrawBitmap(bmp, &dst, 1, D2D1_INTERPOLATION_MODE_LINEAR, &src, &perspective);
+  } else
+    g_ctx->DrawBitmap(bmp, &dst, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &src);
 
   if (bottom_scrim) {
     // Seamless bottom title scrim clipped strictly inside the card's rounded corners
@@ -577,6 +859,40 @@ void draw_clipped_cover(ID2D1Bitmap* bmp, float x, float y, float w, float h,
 
   g_ctx->PopLayer();
   geom->Release();
+}
+
+// Steam's Room background: vertical navy gradient #101822 -> #1b2838 + top-right radial glow #2a475e
+void draw_steam_background() {
+  D2D1_GRADIENT_STOP st[2] = {
+      {0.0f, D2D1::ColorF(16.0f / 255.0f, 24.0f / 255.0f, 34.0f / 255.0f, 1.0f)},
+      {1.0f, D2D1::ColorF(27.0f / 255.0f, 40.0f / 255.0f, 56.0f / 255.0f, 1.0f)}};
+  ID2D1GradientStopCollection* gsc = nullptr;
+  if (SUCCEEDED(g_ctx->CreateGradientStopCollection(st, 2, &gsc))) {
+    ID2D1LinearGradientBrush* lgb = nullptr;
+    if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties({0.0f, 0.0f}, {0.0f, g_h}),
+            gsc, &lgb))) {
+      g_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, g_w, g_h), lgb);
+      lgb->Release();
+    }
+    gsc->Release();
+  }
+  D2D1_GRADIENT_STOP rst[2] = {
+      {0.0f, D2D1::ColorF(42.0f / 255.0f, 71.0f / 255.0f, 94.0f / 255.0f, 0.72f)},
+      {1.0f, D2D1::ColorF(42.0f / 255.0f, 71.0f / 255.0f, 94.0f / 255.0f, 0.0f)}};
+  ID2D1GradientStopCollection* rgsc = nullptr;
+  if (SUCCEEDED(g_ctx->CreateGradientStopCollection(rst, 2, &rgsc))) {
+    ID2D1RadialGradientBrush* rgb = nullptr;
+    if (SUCCEEDED(g_ctx->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(
+                D2D1::Point2F(g_w * 0.88f, g_h * 0.08f),
+                D2D1::Point2F(0.0f, 0.0f), g_w * 0.55f, g_h * 0.65f),
+            rgsc, &rgb))) {
+      g_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, g_w, g_h), rgb);
+      rgb->Release();
+    }
+    rgsc->Release();
+  }
 }
 
 // Background is rendered by the 60 FPS D3D11 HLSL PSP XMB silk-wave shader in
@@ -628,11 +944,12 @@ void draw_wifi_icon(float cx, float cy, float size, bool online) {
 }
 
 // Draw crisp QR code centered inside (box_x, box_y, box_size, box_size)
-void draw_qr_in_box(float box_x, float box_y, float box_size) {
-  if (g_qr_size <= 0) return;
-  const float cell = std::floor(box_size / (float)(g_qr_size + 6));
+void draw_qr_modules(const uint8_t* qr, int qr_size, float box_x, float box_y,
+                     float box_size) {
+  if (qr_size <= 0 || !qr) return;
+  const float cell = std::floor(box_size / (float)(qr_size + 6));
   if (cell < 1.0f) return;
-  const float q = cell * (float)g_qr_size;
+  const float q = cell * (float)qr_size;
   const float pad = cell * 3.0f;
   const float total = q + 2.0f * pad;
   const float qx = std::floor(box_x + (box_size - total) * 0.5f) + pad;
@@ -646,9 +963,9 @@ void draw_qr_in_box(float box_x, float box_y, float box_size) {
     D2D1_ROUNDED_RECT bg{{qx - pad, qy - pad, qx + q + pad, qy + q + pad},
                          sc(14.0f), sc(14.0f)};
     g_ctx->FillRoundedRectangle(&bg, wbr);
-    for (int yy = 0; yy < g_qr_size; ++yy) {
-      for (int xx = 0; xx < g_qr_size; ++xx) {
-        if (qrcodegen_getModule(g_qr, xx, yy)) {
+    for (int yy = 0; yy < qr_size; ++yy) {
+      for (int xx = 0; xx < qr_size; ++xx) {
+        if (qrcodegen_getModule(qr, xx, yy)) {
           D2D1_RECT_F c{qx + xx * cell, qy + yy * cell,
                         qx + (xx + 1) * cell, qy + (yy + 1) * cell};
           g_ctx->FillRectangle(&c, bbr);
@@ -660,31 +977,178 @@ void draw_qr_in_box(float box_x, float box_y, float box_size) {
   if (bbr) bbr->Release();
 }
 
+void draw_qr_in_box(float box_x, float box_y, float box_size) {
+  draw_qr_modules(g_qr, g_qr_size, box_x, box_y, box_size);
+}
+
+void draw_qr_for_text(const std::string& qr_text, float box_x, float box_y,
+                      float box_size) {
+  if (qr_text.empty()) return;
+  static std::string s_last_text;
+  static uint8_t s_qr_buf[qrcodegen_BUFFER_LEN_MAX];
+  static int s_qr_sz = 0;
+  if (s_last_text != qr_text) {
+    s_last_text = qr_text;
+    s_qr_sz = 0;
+    uint8_t work[qrcodegen_BUFFER_LEN_MAX];
+    if (qrcodegen_encodeText(qr_text.c_str(), work, s_qr_buf,
+                             qrcodegen_Ecc_MEDIUM, qrcodegen_VERSION_MIN,
+                             qrcodegen_VERSION_MAX, qrcodegen_Mask_AUTO, true)) {
+      s_qr_sz = qrcodegen_getSize(s_qr_buf);
+    }
+  }
+  draw_qr_modules(s_qr_buf, s_qr_sz, box_x, box_y, box_size);
+}
+
+enum class island_ctx_kind { none = 0, steam_download = 1, guest_running = 2 };
+
+struct island_context {
+  island_ctx_kind kind = island_ctx_kind::none;
+  std::wstring label;
+  wchar_t pct_buf[16]{};
+  float progress = 0.0f;
+  bool queued = false;
+};
+
+island_context resolve_island_context() {
+  island_context ctx;
+  const auto dls = get_active_steam_downloads();
+  if (!dls.empty()) {
+    const ui_steam_item* active = &dls.front();
+    for (const auto& item : dls) {
+      if (item.downloading) {
+        active = &item;
+        break;
+      }
+    }
+    ctx.kind = island_ctx_kind::steam_download;
+    ctx.label = active->title.empty() ? L"Downloading" : active->title;
+    ctx.queued = !active->downloading && active->queued;
+    ctx.progress = ctx.queued ? 0.0f : std::clamp(active->download_pct, 0.0f, 1.0f);
+    swprintf(ctx.pct_buf, 16, L"%d%%",
+             ctx.queued ? 0 : (int)std::lround(ctx.progress * 100.0f));
+    return ctx;
+  }
+  if (g_island_guest_running) {
+    ctx.kind = island_ctx_kind::guest_running;
+    ctx.label = g_island_running_game.empty() ? L"Game Running" : g_island_running_game;
+    return ctx;
+  }
+  return ctx;
+}
+
+// Shared Home grid column geometry (one source of truth for top bars & Home grid)
+struct home_columns {
+  float pad_x, gap, full_w, hero_w, right_x, right_w;
+};
+
+home_columns get_home_columns() {
+  const float pad_x = sx(44.0f);
+  const float gap = sx(18.0f);
+  const float full_w = g_w - 2.0f * pad_x;
+  const float hero_w = full_w * 0.742f;
+  const float right_x = pad_x + hero_w + gap;
+  const float right_w = full_w - hero_w - gap;
+  return {pad_x, gap, full_w, hero_w, right_x, right_w};
+}
+
 // Layout geometry constants (1440x810 design grid matching TopNavigation.tsx & App.tsx)
 struct nav_layout {
   float nav_x, nav_y, nav_w, nav_h;
   float tab_w;
-  float wifi_cx, wifi_cy;
+  // Top-right Status Island geometry (shared by draw_top_navigation & ui_hit_test)
+  float island_x, island_y, island_w, island_h;
+  float end_pad, gap;
+  float ctx_x, ctx_w;
+  float div_x;
+  float clock_x, clock_w;
+  float wifi_cx, wifi_cy, wifi_size;
+  float wifi_hit_x, wifi_hit_y, wifi_hit_w, wifi_hit_h;
+  float av_x, av_y, av_sz;
+  wchar_t time_buf[32]{};
+  wchar_t date_buf[32]{};
+  island_context ctx;
 };
 
 nav_layout get_nav_layout() {
   nav_layout n{};
-  const float pad_x = sx(44.0f);
+  const home_columns cols = get_home_columns();
   const float bumper_reserve = g_controller_active ? sx(48.0f) : 0.0f;
-  n.nav_x = pad_x + bumper_reserve;
+  n.nav_x = cols.pad_x + bumper_reserve;
   n.nav_y = sy(26.0f);
-  n.nav_w = sx(940.0f) - bumper_reserve * 2.0f;
+  n.nav_w = cols.hero_w - bumper_reserve * 2.0f;
   n.nav_h = sy(58.0f);
   n.tab_w = n.nav_w / (float)UI_TAB_COUNT;
-  n.wifi_cx = g_w - pad_x - sx(92.0f);
-  n.wifi_cy = n.nav_y + n.nav_h * 0.5f;
+
+  SYSTEMTIME st{};
+  GetLocalTime(&st);
+  int hr12 = st.wHour % 12;
+  if (hr12 == 0) hr12 = 12;
+  const wchar_t* ampm = (st.wHour >= 12) ? L"PM" : L"AM";
+  static const wchar_t* kDays[7] = {L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat"};
+  static const wchar_t* kMons[12] = {L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
+                                     L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"};
+  swprintf(n.time_buf, 32, L"%d:%02d %s", hr12, (int)st.wMinute, ampm);
+  swprintf(n.date_buf, 32, L"%s, %s %d", kDays[st.wDayOfWeek % 7],
+           kMons[(st.wMonth >= 1 && st.wMonth <= 12) ? st.wMonth - 1 : 0],
+           (int)st.wDay);
+
+  float tw = measure_text_width(g_f_h2, n.time_buf);
+  float dw = measure_text_width(g_f_small, n.date_buf);
+  if (tw <= 0.0f) tw = (float)wcslen(n.time_buf) * sc(13.0f);
+  if (dw <= 0.0f) dw = (float)wcslen(n.date_buf) * sc(7.5f);
+  n.clock_w = std::ceil(std::max(tw, dw)) + sc(4.0f);
+
+  // Fixed island matching the Home right column [right_x, right_x + right_w]
+  n.island_x = cols.right_x;
+  n.island_y = n.nav_y;
+  n.island_w = cols.right_w;
+  n.island_h = n.nav_h;
+  n.end_pad = sx(18.0f);
+  n.gap = sx(14.0f);
+
+  // Clock block left-aligned at island's left padding
+  n.clock_x = n.island_x + n.end_pad;
+
+  // Mascot avatar inset sx(5) from island's right edge, vertically centered
+  n.av_sz = sc(48.0f);
+  n.av_x = n.island_x + n.island_w - sx(5.0f) - n.av_sz;
+  n.av_y = n.island_y + (n.island_h - n.av_sz) * 0.5f;
+
+  // Wi-Fi icon immediately left of avatar with sx(14) gap
+  n.wifi_size = sc(26.0f);
+  const float wifi_w = sc(28.0f);
+  n.wifi_cx = n.av_x - n.gap - wifi_w * 0.5f;
+  n.wifi_cy = n.island_y + n.island_h * 0.5f;
+  n.wifi_hit_w = wifi_w + n.gap;
+  n.wifi_hit_h = n.island_h;
+  n.wifi_hit_x = n.wifi_cx - n.wifi_hit_w * 0.5f;
+  n.wifi_hit_y = n.island_y;
+
+  // Context segment occupies the middle space between clock block and Wi-Fi icon
+  n.ctx = resolve_island_context();
+  const float clock_right = n.clock_x + n.clock_w;
+  const float wifi_left = n.wifi_cx - wifi_w * 0.5f;
+  const float div_w = sc(1.0f);
+  const float div_gap = sx(8.0f);
+  const float right_gap = sx(10.0f);
+  n.div_x = clock_right + div_gap + div_w * 0.5f;
+  n.ctx_x = n.div_x + div_w * 0.5f + div_gap;
+  n.ctx_w = std::max(0.0f, (wifi_left - right_gap) - n.ctx_x);
   return n;
 }
 
 void draw_top_navigation() {
   const nav_layout nl = get_nav_layout();
   const int target_tab = (g_screen < UI_TAB_COUNT) ? (int)g_screen : 0;
-  g_nav_pill_pos += ((float)target_tab - g_nav_pill_pos) * 0.25f;
+  if (motion::enabled(motion::elastic) || motion::enabled(motion::fluid_tabs)) {
+    nav_spring.step(float(target_tab), motion::delta, motion::session.current());
+    g_nav_pill_pos = nav_spring.pos;
+  } else {
+    g_nav_pill_pos = motion::reduced() ? float(target_tab)
+                                       : g_nav_pill_pos + (target_tab - g_nav_pill_pos) * .25f;
+    nav_spring = {g_nav_pill_pos, 0};
+  }
   if (fabsf((float)target_tab - g_nav_pill_pos) < 0.005f) {
     g_nav_pill_pos = (float)target_tab;
   }
@@ -696,7 +1160,7 @@ void draw_top_navigation() {
     if (nav_a.visible) {
       // Optional [LB] / [RB] shoulder bumper badges ONLY when controller active
       if (g_controller_active) {
-        draw_bumper_pill(sx(44.0f), nl.nav_y + sy(12.0f), sx(40.0f), sy(34.0f), L"LB");
+        draw_bumper_pill(nl.nav_x - sx(48.0f), nl.nav_y + sy(12.0f), sx(40.0f), sy(34.0f), L"LB");
         draw_bumper_pill(nl.nav_x + nl.nav_w + sx(8.0f), nl.nav_y + sy(12.0f),
                          sx(40.0f), sy(34.0f), L"RB");
       }
@@ -730,7 +1194,11 @@ void draw_top_navigation() {
       const float pill_x =
           nl.nav_x + inset + g_nav_pill_pos * (nl.nav_w - 2.0f * inset) / (float)UI_TAB_COUNT;
       const float pill_w = (nl.nav_w - 2.0f * inset) / (float)UI_TAB_COUNT;
-      draw_champagne_pill(pill_x, nl.nav_y + inset, pill_w, nl.nav_h - 2.0f * inset);
+      const float stretch = motion::enabled(motion::fluid_tabs)
+                                ? std::min(sc(17.f), std::abs(nav_spring.velocity) * sc(3))
+                                : 0;
+      draw_champagne_pill(pill_x - stretch * .5f, nl.nav_y + inset, pill_w + stretch,
+                          nl.nav_h - 2.0f * inset);
 
       // 5 Primary Tabs matching TopNavigation.tsx
       const wchar_t* names[UI_TAB_COUNT] = {
@@ -744,6 +1212,12 @@ void draw_top_navigation() {
                      nl.nav_h - 2.0f * inset, (nl.nav_h - 2.0f * inset) * 0.5f,
                      g_br_pill_bg);
         }
+        float mag = motion::enabled(motion::dock)
+                        ? 1 + .095f * std::max(hov ? 1.f : 0.f,
+                                               1 - std::min(1.f, std::abs(g_nav_pill_pos - i)))
+                        : 1.f;
+        motion_transform magnify(
+            D2D1::Matrix3x2F::Scale(mag, mag, {tx + pill_w * .5f, nl.nav_y + nl.nav_h * .5f}));
         text_out(g_f_nav, tx, nl.nav_y, pill_w, nl.nav_h, names[i],
                  active ? g_br_ink : (hov ? g_br_white : g_br_sub),
                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -764,49 +1238,110 @@ void draw_top_navigation() {
     }
   }
 
-  // Group 2: Right status cluster drops smoothly with slight parallax stagger
+  // Group 2: Right Status Island drops smoothly with slight parallax stagger
   {
+    const float island_cx = nl.island_x + nl.island_w * 0.5f;
+    const float island_cy = nl.island_y + nl.island_h * 0.5f;
     anim_scope stat_a(g_intro_t, 0.08f, 0.46f, sx(16.0f), -sy(30.0f), 0.96f,
-                      nl.wifi_cx, nl.wifi_cy);
+                      island_cx, island_cy);
     if (stat_a.visible) {
-      const float right_sep_x = sx(1065.0f);
-      g_ctx->DrawLine({right_sep_x, nl.nav_y + sy(10.0f)},
-                      {right_sep_x, nl.nav_y + nl.nav_h - sy(10.0f)},
-                      g_br_border_hi, sc(1.2f));
+      // Frosted glass capsule shell tinted by active theme brushes
+      const float rad = nl.island_h * 0.5f;
+      fill_rrect(nl.island_x, nl.island_y, nl.island_w, nl.island_h, rad, g_br_glass);
+      draw_top_specular_rim(nl.island_x, nl.island_y, nl.island_w, rad, 0.28f);
+      stroke_rrect(nl.island_x, nl.island_y, nl.island_w, nl.island_h, rad,
+                   g_br_border_hi, sc(1.0f));
 
-      SYSTEMTIME st{};
-      GetLocalTime(&st);
-      int hr12 = st.wHour % 12;
-      if (hr12 == 0) hr12 = 12;
-      const wchar_t* ampm = (st.wHour >= 12) ? L"PM" : L"AM";
-      static const wchar_t* kDays[7] = {L"Sun", L"Mon", L"Tue", L"Wed", L"Thu", L"Fri", L"Sat"};
-      static const wchar_t* kMons[12] = {L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
-                                         L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"};
-      wchar_t tbuf[32], dbuf[32];
-      swprintf(tbuf, 32, L"%d:%02d %s", hr12, (int)st.wMinute, ampm);
-      swprintf(dbuf, 32, L"%s, %s %d", kDays[st.wDayOfWeek % 7],
-               kMons[(st.wMonth >= 1 && st.wMonth <= 12) ? st.wMonth - 1 : 0],
-               (int)st.wDay);
+      // 1. Clock block (left-aligned stack at island left padding)
+      text_out_line(g_f_h2, nl.clock_x, nl.island_y + sy(2.0f), nl.clock_w, sy(30.0f),
+                    nl.time_buf, g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING);
+      text_out_line(g_f_small, nl.clock_x, nl.island_y + sy(33.0f), nl.clock_w, sy(22.0f),
+                    nl.date_buf, g_br_dim, DWRITE_TEXT_ALIGNMENT_LEADING);
 
-      const float clock_w = sx(160.0f);
-      const float clock_x = nl.wifi_cx - sx(34.0f) - clock_w;
-      text_out(g_f_h2, clock_x, nl.nav_y + sy(2.0f), clock_w, sy(30.0f), tbuf,
-               g_br_white, DWRITE_TEXT_ALIGNMENT_TRAILING);
-      text_out(g_f_small, clock_x, nl.nav_y + sy(33.0f), clock_w, sy(22.0f), dbuf,
-               g_br_dim, DWRITE_TEXT_ALIGNMENT_TRAILING);
+      // 2. Optional middle Context Segment (clipped to space between clock and Wi-Fi)
+      if (nl.ctx.kind != island_ctx_kind::none && nl.ctx_w >= sx(28.0f)) {
+        g_ctx->DrawLine({nl.div_x, nl.island_y + sy(12.0f)},
+                        {nl.div_x, nl.island_y + nl.island_h - sy(12.0f)},
+                        g_br_border, sc(1.0f));
 
-      draw_wifi_icon(nl.wifi_cx, nl.wifi_cy, sc(26.0f), !g_transfer_url.empty());
+        g_ctx->PushAxisAlignedClip(
+            D2D1::RectF(nl.ctx_x, nl.island_y, nl.ctx_x + nl.ctx_w,
+                        nl.island_y + nl.island_h),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-      // Exact Tiramisu Mascot Avatar (avatar_bear.png) in top-right circular ring
-      const float av_sz = sc(48.0f);
-      const float av_x = g_w - sx(44.0f) - av_sz;
-      const float av_y = nl.nav_y + (nl.nav_h - av_sz) * 0.5f;
-      fill_rrect(av_x, av_y, av_sz, av_sz, av_sz * 0.5f, g_br_glass2);
-      if (g_mascot_bmp) {
-        draw_clipped_cover(g_mascot_bmp, av_x + sc(2.0f), av_y + sc(2.0f),
-                           av_sz - sc(4.0f), av_sz - sc(4.0f), av_sz * 0.5f);
+        if (nl.ctx.kind == island_ctx_kind::steam_download) {
+          // Top line: mini download arrow glyph + truncated game title
+          const float top_y = nl.island_y + sy(7.0f);
+          const float arrow_cx = nl.ctx_x + sc(5.5f);
+          const float arrow_cy = top_y + sy(9.5f);
+          const float stem_h = sc(6.5f);
+          g_ctx->DrawLine({arrow_cx, arrow_cy - stem_h * 0.5f},
+                          {arrow_cx, arrow_cy + stem_h * 0.4f}, g_br_accent, sc(1.7f));
+          g_ctx->DrawLine({arrow_cx - sc(3.2f), arrow_cy + sc(0.2f)},
+                          {arrow_cx, arrow_cy + stem_h * 0.5f}, g_br_accent, sc(1.7f));
+          g_ctx->DrawLine({arrow_cx + sc(3.2f), arrow_cy + sc(0.2f)},
+                          {arrow_cx, arrow_cy + stem_h * 0.5f}, g_br_accent, sc(1.7f));
+          g_ctx->DrawLine({arrow_cx - sc(3.8f), arrow_cy + stem_h * 0.72f},
+                          {arrow_cx + sc(3.8f), arrow_cy + stem_h * 0.72f},
+                          g_br_accent, sc(1.5f));
+
+          const float name_x = nl.ctx_x + sc(11.0f) + sx(6.0f);
+          const float name_w = std::max(0.0f, nl.ctx_x + nl.ctx_w - name_x);
+          text_out_line(g_f_small, name_x, top_y, name_w, sy(20.0f),
+                        nl.ctx.label.c_str(), g_br_white,
+                        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+          // Bottom line: mini progress track + percent
+          float pct_needed = measure_text_width(g_f_small, nl.ctx.pct_buf);
+          if (pct_needed <= 0.0f) pct_needed = (float)wcslen(nl.ctx.pct_buf) * sc(8.0f);
+          pct_needed = std::ceil(pct_needed) + sc(2.0f);
+
+          const float bot_y = nl.island_y + sy(31.0f);
+          const float pct_gap = sx(6.0f);
+          const float trk_w =
+              std::clamp(nl.ctx_w - pct_gap - pct_needed, sx(20.0f), sx(74.0f));
+          const float trk_h = sy(5.0f);
+          const float trk_y = bot_y + (sy(18.0f) - trk_h) * 0.5f;
+          fill_rrect(nl.ctx_x, trk_y, trk_w, trk_h, trk_h * 0.5f, g_br_pill_bg);
+          if (!nl.ctx.queued) {
+            const float fill_w =
+                std::max(trk_h, trk_w * std::clamp(nl.ctx.progress, 0.0f, 1.0f));
+            fill_rrect(nl.ctx_x, trk_y, fill_w, trk_h, trk_h * 0.5f, g_br_accent);
+          }
+
+          const float pct_x = nl.ctx_x + trk_w + pct_gap;
+          const float pct_w = std::max(0.0f, nl.ctx_x + nl.ctx_w - pct_x);
+          text_out_line(g_f_small, pct_x, bot_y, pct_w, sy(18.0f),
+                        nl.ctx.pct_buf, g_br_dim,
+                        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        } else if (nl.ctx.kind == island_ctx_kind::guest_running) {
+          // Accent dot + truncated running game name
+          const float dot_r = sc(4.0f);
+          D2D1_ELLIPSE dot{{nl.ctx_x + dot_r, nl.island_y + nl.island_h * 0.5f},
+                           dot_r, dot_r};
+          g_ctx->FillEllipse(&dot, g_br_accent);
+
+          const float name_x = nl.ctx_x + dot_r * 2.0f + sx(8.0f);
+          const float name_w = std::max(0.0f, nl.ctx_x + nl.ctx_w - name_x);
+          text_out_line(g_f_small, name_x, nl.island_y, name_w, nl.island_h,
+                        nl.ctx.label.c_str(), g_br_white,
+                        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        g_ctx->PopAxisAlignedClip();
       }
-      stroke_rrect(av_x, av_y, av_sz, av_sz, av_sz * 0.5f, g_br_border_hi, sc(1.3f));
+
+      // 3. Wi-Fi icon (same size/state logic)
+      draw_wifi_icon(nl.wifi_cx, nl.wifi_cy, nl.wifi_size, !g_transfer_url.empty());
+
+      // 4. Tiramisu Mascot Avatar (glass ring + clipped bitmap) as right end-cap
+      fill_rrect(nl.av_x, nl.av_y, nl.av_sz, nl.av_sz, nl.av_sz * 0.5f, g_br_glass2);
+      if (g_mascot_bmp) {
+        draw_clipped_cover(g_mascot_bmp, nl.av_x + sc(2.0f), nl.av_y + sc(2.0f),
+                           nl.av_sz - sc(4.0f), nl.av_sz - sc(4.0f), nl.av_sz * 0.5f);
+      }
+      stroke_rrect(nl.av_x, nl.av_y, nl.av_sz, nl.av_sz, nl.av_sz * 0.5f,
+                   g_br_border_hi, sc(1.3f));
     }
   }
 }
@@ -834,17 +1369,46 @@ void draw_controller_footer(const std::vector<std::pair<wchar_t, const wchar_t*>
 // ============================================================================
 // SCREEN 1: HOME (Exact App.tsx + IMG_4524 layout with REAL installed games)
 // ============================================================================
+D2D1_RECT_F last_art{}, leaving_art{}, entering_art{};
+bool morphing_art = false;
+std::string moving_art_key;
+void track_hero_art(const std::string& key, float x, float y, float w, float h) {
+  if (motion::session.editing)
+    return;
+  last_art = {x, y, x + w, y + h};
+  if (morphing_art && key == moving_art_key)
+    entering_art = last_art;
+}
+void draw_shared_art() {
+  if (!morphing_art || !motion::enabled(motion::morph) || entering_art.right <= entering_art.left)
+    return;
+  float u = std::clamp(tab_morph.pos, 0.f, 1.f);
+  if (u > .995f) {
+    morphing_art = false;
+    return;
+  }
+  auto mix = [&](float a, float b) { return a + (b - a) * u; };
+  D2D1_RECT_F r{mix(leaving_art.left, entering_art.left), mix(leaving_art.top, entering_art.top),
+                mix(leaving_art.right, entering_art.right),
+                mix(leaving_art.bottom, entering_art.bottom)};
+  auto* bmp = get_hero_bitmap(moving_art_key);
+  if (!bmp)
+    bmp = get_cover_bitmap(moving_art_key);
+  if (bmp)
+    draw_clipped_cover(bmp, r.left, r.top, r.right - r.left, r.bottom - r.top, sc(22), 1 - u * u);
+}
 void draw_home_screen() {
-  const float pad_x = sx(44.0f);
+  const home_columns cols = get_home_columns();
+  const float pad_x = cols.pad_x;
   const float top_y = sy(108.0f);
-  const float gap = sx(18.0f);
-  const float full_w = g_w - 2.0f * pad_x;
+  const float gap = cols.gap;
+  const float full_w = cols.full_w;
 
   // Upper 9/12 Hero Spotlight + 3/12 Right Stat Cards
-  const float hero_w = full_w * 0.742f;
+  const float hero_w = cols.hero_w;
   const float hero_h = sy(368.0f);
-  const float right_x = pad_x + hero_w + gap;
-  const float right_w = full_w - hero_w - gap;
+  const float right_x = cols.right_x;
+  const float right_w = cols.right_w;
 
   const bool has_game =
       !g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size();
@@ -874,6 +1438,7 @@ void draw_home_screen() {
         ID2D1Bitmap* hero_bmp = get_hero_bitmap(cur->key_utf8);
         if (!hero_bmp) hero_bmp = get_cover_bitmap(cur->key_utf8);
         if (hero_bmp) {
+          track_hero_art(cur->key_utf8, pad_x, top_y, hero_w, hero_h);
           // Full-brightness 100% HD widescreen artwork with smooth crossfade
           draw_clipped_cover(hero_bmp, pad_x, top_y, hero_w, hero_h, hero_rad,
                              xf);
@@ -982,19 +1547,27 @@ void draw_home_screen() {
         anim_scope act_a(anim_clk, 0.22f, 0.42f, 0.0f, sy(18.0f), 0.96f,
                          hp_x + play_w * 0.5f, act_y + play_h * 0.5f);
         if (act_a.visible) {
-          draw_champagne_pill(hp_x, act_y, play_w, play_h);
-          if (g_controller_active) {
-            draw_xbox_btn(hp_x + sx(28.0f), act_y + play_h * 0.5f, sc(12.0f), L'A',
-                          g_br_xbox_a, true);
-            text_out(g_f_nav, hp_x + sx(46.0f), act_y, play_w - sx(54.0f), play_h,
-                     has_game ? L"▶  Play" : L"Transfer", g_br_ink,
-                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-          } else {
-            text_out(g_f_nav, hp_x, act_y, play_w, play_h,
-                     has_game ? L"▶  Play" : L"Open Transfer", g_br_ink,
-                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+          {
+            float mx = 0, my = 0;
+            if (motion::enabled(motion::magnetic) &&
+                (g_controller_active || ptr_in(hp_x, act_y, play_w, play_h))) {
+              mx = g_controller_active ? sx(2.f) : .07f * (g_ptr_x - hp_x - play_w * .5f);
+              my = g_controller_active ? -sy(1.5f) : .09f * (g_ptr_y - act_y - play_h * .5f);
+            }
+            motion_transform magnet(D2D1::Matrix3x2F::Translation(mx, my));
+            draw_champagne_pill(hp_x, act_y, play_w, play_h);
+            if (g_controller_active) {
+              draw_xbox_btn(hp_x + sx(28.0f), act_y + play_h * 0.5f, sc(12.0f), L'A', g_br_xbox_a,
+                            true);
+              text_out(g_f_nav, hp_x + sx(46.0f), act_y, play_w - sx(54.0f), play_h,
+                       has_game ? L"▶  Play" : L"Transfer", g_br_ink, DWRITE_TEXT_ALIGNMENT_CENTER,
+                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            } else {
+              text_out(g_f_nav, hp_x, act_y, play_w, play_h,
+                       has_game ? L"▶  Play" : L"Open Transfer", g_br_ink,
+                       DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
           }
-
           const float cbtn_sz = play_h;
           const float c1_x = hp_x + play_w + sx(16.0f);
           fill_rrect(c1_x, act_y, cbtn_sz, cbtn_sz, cbtn_sz * 0.5f, g_br_glass2);
@@ -1049,7 +1622,12 @@ void draw_home_screen() {
                sy(28.0f), L"›", g_br_dim, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
       wchar_t cnt_buf[32];
-      swprintf(cnt_buf, 32, L"%zu", g_games.size());
+      if (motion::enabled(motion::count_up)) {
+        stat_count.step(float(g_games.size()), motion::delta, motion::session.current());
+        swprintf(cnt_buf, 32, L"%d",
+                 std::clamp(int(std::round(stat_count.pos)), 0, int(g_games.size())));
+      } else
+        swprintf(cnt_buf, 32, L"%zu", g_games.size());
       text_out(g_f_stat, right_x + sx(22.0f), top_y + sy(66.0f), sx(120.0f),
                sy(56.0f), cnt_buf, g_br_white);
       text_out(g_f_small, right_x + sx(22.0f), top_y + sy(124.0f), sx(120.0f),
@@ -1130,8 +1708,7 @@ void draw_home_screen() {
   {
     anim_scope hdr_a(anim_clk, 0.25f, 0.40f, -sx(20.0f), sy(8.0f));
     if (hdr_a.visible) {
-      text_out(g_f_h2, pad_x + sx(4.0f), row_hdr_y, sx(320.0f), sy(32.0f),
-               L"🔖  Continue Playing", g_br_white);
+      motion_heading(pad_x + sx(4), row_hdr_y, sx(320), sy(32), L"🔖  Continue Playing");
 
       if (!g_transfer_url.empty()) {
         std::wstring lan_hint = L"LAN Transfer: " + g_transfer_url;
@@ -1186,9 +1763,10 @@ void draw_home_screen() {
       const float rad = sc(20.0f);
 
       // Sequential left-to-right rising cascade for each game icon/card!
-      anim_scope card_a(anim_clk, 0.28f + slot * 0.09f, 0.46f, 0.0f, sy(46.0f),
-                        0.91f, cx + card_w * 0.5f, cy + card_h2 * 0.5f);
+      anim_scope card_a(anim_clk, 0.28f + slot * (motion::enabled(motion::stagger) ? .135f : .09f),
+                        0.46f, 0.0f, sy(46.0f), 0.91f, cx + card_w * 0.5f, cy + card_h2 * 0.5f);
       if (!card_a.visible) continue;
+      motion_transform artTilt(card_tilt(cx, cy, card_w, card_h2, sel || hov));
 
       if (sel) {
         ID2D1SolidColorBrush* glow = nullptr;
@@ -1203,7 +1781,7 @@ void draw_home_screen() {
       draw_glass_card(cx, cy, card_w, card_h2, 20.0f, sel);
       ID2D1Bitmap* cover = get_cover_bitmap(gm.key_utf8);
       if (cover) {
-        draw_clipped_cover(cover, cx, cy, card_w, card_h2, rad, 1.0f, true);
+        draw_clipped_cover(cover, cx, cy, card_w, card_h2, rad, 1.0f, true, sel || hov);
       } else {
         std::wstring mono_ch = gm.name.empty() ? L"T" : gm.name.substr(0, 1);
         text_out_line(g_f_stat, cx, cy + sy(26.0f), card_w, sy(66.0f),
@@ -1214,6 +1792,7 @@ void draw_home_screen() {
                     card_w - sx(32.0f), sy(28.0f), gm.name.c_str(), g_br_white,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+      card_light(cx, cy, card_w, card_h2, sel || hov);
       draw_top_specular_rim(cx, cy, card_w, rad, sel ? 0.45f : 0.22f);
       stroke_rrect(cx, cy, card_w, card_h2, rad,
                    sel ? g_br_white : (hov ? g_br_border_hi : g_br_border),
@@ -1451,6 +2030,7 @@ void draw_library_screen() {
     ID2D1Bitmap* hero_bmp = get_hero_bitmap(gm.key_utf8);
     if (!hero_bmp) hero_bmp = get_cover_bitmap(gm.key_utf8);
     if (hero_bmp) {
+      track_hero_art(gm.key_utf8, right_x, top_y, right_w, insp_h);
       // Bright HD hero banner art across the Library inspector with smooth crossfade
       draw_clipped_cover(hero_bmp, right_x, top_y, right_w, insp_h, sc(24.0f),
                          xf);
@@ -1596,36 +2176,52 @@ void draw_library_screen() {
   const float ch = cw / 1.92f;
   const int vis_rows = std::max(1, (int)((grid_h - 2.0f * gpad + cgap) / (ch + cgap)));
   const int sel_row = g_selected / cols;
-  const int start_row = std::max(0, sel_row - vis_rows + 1);
+  const int target_row = std::max(0, sel_row - vis_rows + 1);
+  if (motion::enabled(motion::scrolling))
+    library_scroll.step(float(target_row), motion::delta, motion::session.current());
+  else
+    library_scroll = {float(target_row), 0};
+  const float scroll =
+      std::clamp(library_scroll.pos, 0.f,
+                 float(std::max(0, (int(g_games.size()) + cols - 1) / cols - vis_rows)));
+  const int start_row = int(scroll);
+  g_ctx->PushAxisAlignedClip(
+      {right_x + gpad, grid_y + gpad - sc(4), right_x + right_w - gpad, grid_y + grid_h},
+      D2D1_ANTIALIAS_MODE_ALIASED);
 
   for (int i = start_row * cols; i < (int)g_games.size(); ++i) {
     const int r = (i / cols) - start_row;
     const int c = i % cols;
-    if (r >= vis_rows) break;
+    if (r > vis_rows)
+      break;
     const float cx = right_x + gpad + c * (cw + cgap);
-    const float cy = grid_y + gpad + r * (ch + cgap);
+    const float cy = grid_y + gpad + ((i / cols) - scroll) * (ch + cgap);
     const bool sel = (i == g_selected);
     const bool hov = !sel && ptr_in(cx, cy, cw, ch);
     const float rad = sc(16.0f);
 
     const int vis_idx = r * cols + c;
-    anim_scope lc_a(g_tab_t, 0.06f + vis_idx * 0.055f, 0.38f, 0.0f, sy(28.0f),
-                    0.93f, cx + cw * 0.5f, cy + ch * 0.5f);
+    anim_scope lc_a(g_tab_t, 0.06f + vis_idx * (motion::enabled(motion::stagger) ? .09f : .055f),
+                    0.38f, 0.0f, sy(28.0f), 0.93f, cx + cw * 0.5f, cy + ch * 0.5f);
     if (!lc_a.visible) continue;
+    motion_transform artTilt(card_tilt(cx, cy, cw, ch, sel || hov));
 
     draw_glass_card(cx, cy, cw, ch, 16.0f, sel);
     ID2D1Bitmap* cover = get_cover_bitmap(g_games[i].key_utf8);
-    if (cover) draw_clipped_cover(cover, cx, cy, cw, ch, rad, 1.0f, true);
+    if (cover)
+      draw_clipped_cover(cover, cx, cy, cw, ch, rad, 1.0f, true, sel || hov);
     text_out_line(g_f_small, cx + sx(12.0f), cy + ch - sy(30.0f), cw - sx(24.0f),
                   sy(24.0f), g_games[i].name.c_str(), g_br_white,
                   DWRITE_TEXT_ALIGNMENT_LEADING,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    card_light(cx, cy, cw, ch, sel || hov);
     draw_top_specular_rim(cx, cy, cw, rad, sel ? 0.40f : 0.20f);
     stroke_rrect(cx, cy, cw, ch, rad,
                  sel ? g_br_white : (hov ? g_br_border_hi : g_br_border),
                  sel ? sc(2.4f) : sc(1.1f));
   }
 
+  g_ctx->PopAxisAlignedClip();
   draw_controller_footer({{L'A', L"Play Selected"},
                           {L'X', L"Switch Exe"},
                           {L'Y', L"Rescan Library"},
@@ -1634,212 +2230,933 @@ void draw_library_screen() {
 }
 
 // ============================================================================
-// SCREEN 3: STEAM (Obsidian Glass Steam Account & Native Depot Downloader)
+// SCREEN 3: STEAM ("Steam's Room" — Navy Sidebar, 2:3 Portrait Grid, Store, Downloads)
 // ============================================================================
-void draw_steam_screen() {
-  const float pad_x = sx(44.0f);
-  const float top_y = sy(108.0f);
-  const float full_w = g_w - 2.0f * pad_x;
-  const float full_h = g_h - top_y - sy(54.0f);
-  const float gap = sx(18.0f);
+struct steam_screen_layout {
+  float bot_y;
+  float sb_x, sb_y, sb_w, sb_h;
+  float sb_pad, sb_inner_w;
+  float acct_y, acct_h;
+  float nav_y0, nav_h, nav_gap;
+  float relink_y, signout_y, util_h;
+  float cnt_x, cnt_y, cnt_w, cnt_h;
+  int lib_cols, lib_vis_rows;
+  float lib_gap, lib_row_gap, lib_card_w, lib_card_h, lib_label_h, lib_row_pitch;
+  float chip_y, chip_w, chip_h, chip_gap;
+  float store_y0, store_row_h, store_row_gap, store_pitch;
+  int store_vis_rows;
+  float dl_y0, dl_row_h, dl_row_gap, dl_pitch, dl_cancel_w, dl_cancel_h;
+  int dl_vis_rows;
+  float det_x, det_y, det_w, det_h, det_pad, det_art_h;
+  float det_act_x, det_act_y, det_act_w, det_act_h;
+  float det_back_x, det_back_y, det_back_w, det_back_h;
+  float qr_panel_x, qr_panel_y, qr_panel_w, qr_panel_h;
+  float qr_box_x, qr_box_y, qr_box_sz;
+  float qr_retry_x, qr_retry_y, qr_retry_w, qr_retry_h;
+};
 
-  const float left_w = full_w * 0.54f;
-  const float right_x = pad_x + left_w + gap;
-  const float right_w = full_w - left_w - gap;
+steam_screen_layout get_steam_layout() {
+  steam_screen_layout l{};
+  l.sb_x = 0.0f;
+  l.sb_y = sy(92.0f);
+  l.sb_w = sx(308.0f);
+  l.sb_h = g_h - l.sb_y;
+  l.sb_pad = sx(22.0f);
+  l.sb_inner_w = l.sb_w - 2.0f * l.sb_pad;
 
-  // Left Card: Owned & Local Steam Titles
-  draw_glass_card(pad_x, top_y, left_w, full_h, 24.0f);
-  text_out(g_f_h2, pad_x + sx(24.0f), top_y + sy(20.0f), left_w - sx(48.0f),
-           sy(32.0f),
-           g_steam_signed_in ? L"Your Steam Library" : L"Steam Library",
-           g_br_white);
+  l.acct_y = l.sb_y + sy(16.0f);
+  l.acct_h = sy(150.0f);
+  l.nav_y0 = l.acct_y + l.acct_h + sy(18.0f);
+  l.nav_h = sy(48.0f);
+  l.nav_gap = sy(8.0f);
 
-  const float filter_x = pad_x + sx(16.0f);
-  const float filter_y = top_y + sy(62.0f);
-  const float filter_w = (left_w - sx(48.0f)) / 3;
-  const size_t counts[] = {g_steam_library.size(), g_steam_installed, g_steam_downloading};
-  for (int i = 0; i < 3; ++i) {
-    const float x = filter_x + i * (filter_w + sx(8.0f));
-    const auto title = std::wstring(k_steam_filters[i]) + L"  " + std::to_wstring(counts[i]);
-    if (i == g_steam_filter) {
-      draw_champagne_pill(x, filter_y, filter_w, sy(36.0f));
-    } else {
-      fill_rrect(x, filter_y, filter_w, sy(36.0f), sy(18.0f), g_br_pill_bg);
-      if (ptr_in(x, filter_y, filter_w, sy(36.0f)))
-        stroke_rrect(x, filter_y, filter_w, sy(36.0f), sy(18.0f), g_br_border_hi, sc(1.4f));
+  l.bot_y = g_h - (g_controller_active ? sy(48.0f) : sy(20.0f));
+  l.util_h = sy(38.0f);
+  l.signout_y = l.bot_y - l.util_h;
+  l.relink_y = l.signout_y - sy(8.0f) - l.util_h;
+
+  l.cnt_x = l.sb_w + sx(38.0f);
+  l.cnt_y = l.sb_y + sy(14.0f);
+  l.cnt_w = g_w - l.cnt_x - sx(38.0f);
+  l.cnt_h = l.bot_y - l.cnt_y;
+
+  l.lib_cols = 5;
+  l.lib_gap = sx(24.0f);
+  l.lib_card_w = (l.cnt_w - 4.0f * l.lib_gap) / (float)l.lib_cols;
+  l.lib_card_h = l.lib_card_w * 1.5f;  // 2:3 Steam portrait capsule
+  l.lib_label_h = sy(26.0f);
+  l.lib_row_gap = sy(10.0f);
+  l.lib_row_pitch = l.lib_card_h + l.lib_label_h + l.lib_row_gap;
+  l.lib_vis_rows = std::max(1, (int)((l.cnt_h + l.lib_row_gap) / l.lib_row_pitch));
+
+  l.chip_y = l.cnt_y;
+  l.chip_w = sx(156.0f);
+  l.chip_h = sy(36.0f);
+  l.chip_gap = sx(12.0f);
+  l.store_y0 = l.chip_y + l.chip_h + sy(16.0f);
+  l.store_row_h = sy(92.0f);
+  l.store_row_gap = sy(10.0f);
+  l.store_pitch = l.store_row_h + l.store_row_gap;
+  l.store_vis_rows = std::max(
+      1, (int)(((l.cnt_y + l.cnt_h) - l.store_y0 + l.store_row_gap) / l.store_pitch));
+
+  l.dl_y0 = l.cnt_y + sy(42.0f);
+  l.dl_row_h = sy(92.0f);
+  l.dl_row_gap = sy(12.0f);
+  l.dl_pitch = l.dl_row_h + l.dl_row_gap;
+  l.dl_cancel_w = sx(128.0f);
+  l.dl_cancel_h = sy(38.0f);
+  l.dl_vis_rows = std::max(
+      1, (int)(((l.cnt_y + l.cnt_h) - l.dl_y0 + l.dl_row_gap) / l.dl_pitch));
+
+  l.det_w = g_w * 0.46f;
+  l.det_x = g_w - l.det_w - sx(24.0f);
+  l.det_y = l.cnt_y;
+  l.det_h = l.bot_y - l.det_y;
+  l.det_pad = sx(28.0f);
+  const float det_inner_w = l.det_w - 2.0f * l.det_pad;
+  l.det_art_h = std::min(det_inner_w * (9.0f / 16.0f), sy(252.0f));
+  l.det_act_h = sy(44.0f);
+  l.det_act_y = l.det_y + l.det_h - sy(64.0f);
+  l.det_back_w = sx(120.0f);
+  l.det_back_y = l.det_act_y;
+  l.det_back_h = l.det_act_h;
+  l.det_back_x = l.det_x + l.det_w - l.det_pad - l.det_back_w;
+  l.det_act_x = l.det_x + l.det_pad;
+  l.det_act_w = std::max(sx(180.0f), l.det_back_x - l.det_act_x - sx(14.0f));
+
+  l.qr_panel_w = sx(440.0f);
+  l.qr_panel_h = sy(468.0f);
+  l.qr_panel_x = l.cnt_x + (l.cnt_w - l.qr_panel_w) * 0.5f;
+  l.qr_panel_y = l.cnt_y + (l.cnt_h - l.qr_panel_h) * 0.5f;
+  l.qr_box_sz = sc(236.0f);
+  l.qr_box_x = l.qr_panel_x + (l.qr_panel_w - l.qr_box_sz) * 0.5f;
+  l.qr_box_y = l.qr_panel_y + sy(92.0f);
+  l.qr_retry_w = sx(204.0f);
+  l.qr_retry_h = sy(40.0f);
+  l.qr_retry_x = l.qr_panel_x + (l.qr_panel_w - l.qr_retry_w) * 0.5f;
+  l.qr_retry_y = l.qr_panel_y + l.qr_panel_h - sy(60.0f);
+  return l;
+}
+
+void draw_steam_scrollbar(float x, float y, float h, int start, int vis, int total) {
+  if (total <= vis || vis <= 0 || h <= 20.0f) return;
+  const float trk_w = sx(5.0f);
+  fill_rrect(x, y, trk_w, h, trk_w * 0.5f, g_br_stm_track);
+  const float thumb_h = std::max(sy(28.0f), h * ((float)vis / (float)total));
+  const float max_start = (float)std::max(1, total - vis);
+  const float thumb_y = y + (h - thumb_h) * ((float)start / max_start);
+  fill_rrect(x, thumb_y, trk_w, thumb_h, trk_w * 0.5f, g_br_stm_blue);
+}
+
+void queue_steam_item_art(uint32_t app_id, const std::string& title_u8,
+                          const std::string& install_dir_u8, bool want_portrait) {
+  static std::unordered_set<std::string> s_art_req;
+  if (app_id > 0 && app_id != 480) {
+    const std::string ckey = "steam_" + std::to_string(app_id);
+    if (s_art_req.insert(ckey).second) {
+      cover_art_request(ckey, install_dir_u8, app_id);
     }
-    text_out_line(g_f_small, x + sx(6.0f), filter_y, filter_w - sx(12.0f),
-                  sy(36.0f), title.c_str(), i == g_steam_filter ? g_br_ink : g_br_sub,
+    if (want_portrait) {
+      const std::string pkey = "steam_portrait_" + std::to_string(app_id);
+      if (s_art_req.insert(pkey).second) {
+        cover_art_request_portrait(pkey, app_id);
+      }
+    }
+  } else if (!title_u8.empty()) {
+    if (s_art_req.insert("nonsteam_" + title_u8).second) {
+      cover_art_request(title_u8, install_dir_u8, 0);
+    }
+  }
+}
+
+#include "steam_panel.inl"
+
+void draw_steam_screen() {
+  const steam_screen_layout l = get_steam_layout();
+  const bool qr_active =
+      (g_qr_size > 0 && g_qr_text.find("s.team") != std::string::npos);
+  static bool s_relink_saw_qr = false;
+  if (!g_steam_relink_modal) {
+    s_relink_saw_qr = false;
+  } else if (qr_active) {
+    s_relink_saw_qr = true;
+  } else if (s_relink_saw_qr) {
+    g_steam_relink_modal = false;
+    s_relink_saw_qr = false;
+  }
+
+  // Queue cover + portrait art requests for library items
+  for (const auto& item : g_steam_library) {
+    queue_steam_item_art(item.app_id, wstring_to_utf8(item.title),
+                         wstring_to_utf8(item.install_dir), true);
+  }
+
+  // 1. LEFT SIDEBAR (full workspace height navy panel, width sx(308))
+  g_ctx->FillRectangle(D2D1::RectF(l.sb_x, l.sb_y, l.sb_x + l.sb_w, l.sb_y + l.sb_h),
+                       g_br_stm_panel);
+  g_ctx->DrawLine({l.sb_x, l.sb_y}, {l.sb_x + l.sb_w, l.sb_y},
+                  g_br_stm_border, sc(1.0f));
+  g_ctx->DrawLine({l.sb_x + l.sb_w, l.sb_y}, {l.sb_x + l.sb_w, l.sb_y + l.sb_h},
+                  g_br_stm_border, sc(1.0f));
+
+  // Account block (~sy(150))
+  const float ax = l.sb_x + l.sb_pad;
+  if (g_steam_signed_in) {
+    const std::wstring persona =
+        g_steam_persona.empty() ? L"Steam User" : g_steam_persona;
+    const float av_sz = sc(54.0f);
+    const float av_y = l.acct_y + sy(16.0f);
+    fill_rrect(ax, av_y, av_sz, av_sz, av_sz * 0.5f, g_br_stm_blue_dim);
+    stroke_rrect(ax, av_y, av_sz, av_sz, av_sz * 0.5f, g_br_stm_blue_hi, sc(1.6f));
+    wchar_t init_ch[2] = {L'S', 0};
+    for (wchar_t c : persona) {
+      if (!iswspace(c)) {
+        init_ch[0] = static_cast<wchar_t>(towupper(c));
+        break;
+      }
+    }
+    text_out(g_f_h2, ax, av_y, av_sz, av_sz, init_ch, g_br_stm_white,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    const float tx = ax + av_sz + sx(14.0f);
+    const float tw = l.sb_inner_w - av_sz - sx(14.0f);
+    text_out_line(g_f_nav, tx, av_y + sy(4.0f), tw, sy(26.0f), persona.c_str(),
+                  g_br_stm_white, DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    D2D1_ELLIPSE odot{{tx + sc(5.0f), av_y + sy(40.0f)}, sc(4.5f), sc(4.5f)};
+    g_ctx->FillEllipse(&odot, g_br_stm_online);
+    text_out_line(g_f_small, tx + sx(15.0f), av_y + sy(29.0f), tw - sx(15.0f),
+                  sy(22.0f), g_social_needs_relink ? L"Re-link required" : L"Linked", g_br_stm_gray,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    const std::wstring games_line =
+        std::to_wstring(g_steam_library.size()) + L" games";
+    text_out_line(g_f_small, ax, l.acct_y + sy(88.0f), l.sb_inner_w, sy(24.0f),
+                  games_line.c_str(), g_br_stm_gray,
+                  DWRITE_TEXT_ALIGNMENT_LEADING,
+                  DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  } else {
+    text_out_line(g_f_h2, ax, l.acct_y + sy(16.0f), l.sb_inner_w, sy(32.0f),
+                  L"Steam", g_br_stm_white);
+    text_out_line(g_f_body, ax, l.acct_y + sy(54.0f), l.sb_inner_w, sy(24.0f),
+                  L"Not signed in", g_br_stm_gray);
+    text_out_line(g_f_small, ax, l.acct_y + sy(86.0f), l.sb_inner_w, sy(22.0f),
+                  L"Scan QR to link your account", g_br_stm_blue_hi);
+  }
+  g_ctx->DrawLine({ax, l.acct_y + l.acct_h - sy(6.0f)},
+                  {ax + l.sb_inner_w, l.acct_y + l.acct_h - sy(6.0f)},
+                  g_br_stm_border, sc(1.0f));
+
+  // Section list: LIBRARY / STORE / DOWNLOADS
+  const wchar_t* sec_labels[3] = {L"LIBRARY", L"STORE", L"DOWNLOADS"};
+  const int sec_counts[3] = {(int)g_steam_library.size(), -1,
+                             (int)g_steam_downloading};
+  for (int i = 0; i < 3; ++i) {
+    const float ry = l.nav_y0 + i * (l.nav_h + l.nav_gap);
+    const bool sel_sec = (static_cast<int>(g_steam_section) == i);
+    const bool foc =
+        (g_steam_focus == steam_focus_zone::sidebar && g_steam_sidebar_idx == i);
+    const bool hov = !sel_sec && ptr_in(ax, ry, l.sb_inner_w, l.nav_h);
+    if (sel_sec) {
+      fill_rrect(ax, ry, l.sb_inner_w, l.nav_h, sc(10.0f), g_br_stm_blue);
+    } else if (hov) {
+      fill_rrect(ax, ry, l.sb_inner_w, l.nav_h, sc(10.0f), g_br_stm_blue_dim);
+    }
+    if (foc) {
+      stroke_rrect(ax, ry, l.sb_inner_w, l.nav_h, sc(10.0f),
+                   sel_sec ? g_br_stm_white : g_br_stm_blue_hi, sc(2.0f));
+    }
+    text_out_line(g_f_nav, ax + sx(16.0f), ry, l.sb_inner_w - sx(76.0f), l.nav_h,
+                  sec_labels[i],
+                  sel_sec ? g_br_stm_white : (hov ? g_br_stm_white : g_br_stm_gray),
+                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    if (sec_counts[i] >= 0) {
+      const std::wstring cstr = std::to_wstring(sec_counts[i]);
+      const float bw = std::max(sx(34.0f), measure_text_width(g_f_btn, cstr.c_str()) + sx(18.0f));
+      const float bh = sy(24.0f);
+      const float bx = ax + l.sb_inner_w - sx(12.0f) - bw;
+      const float by = ry + (l.nav_h - bh) * 0.5f;
+      fill_rrect(bx, by, bw, bh, bh * 0.5f,
+                 sel_sec ? g_br_stm_panel : g_br_stm_blue_dim);
+      text_out_line(g_f_btn, bx, by, bw, bh, cstr.c_str(),
+                    sel_sec ? g_br_stm_white : g_br_stm_blue_hi,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+  }
+
+  const wchar_t* action_labels[] = {L"Search", L"Friends", L"Notifications"};
+  for (int i = steam_search_row; i <= steam_notifications_row; ++i) {
+    const float ry = steam_panel_sidebar_y(l, i);
+    const bool focus = g_steam_focus == steam_focus_zone::sidebar && g_steam_sidebar_idx == i;
+    const bool active = static_cast<int>(g_steam_panel) == i - steam_search_row + 1;
+    const bool hover = ptr_in(ax, ry, l.sb_inner_w, sy(42));
+    fill_rrect(ax, ry, l.sb_inner_w, sy(42), sc(8),
+               active || hover ? g_br_stm_blue_dim : g_br_stm_panel_hi);
+    if (focus) stroke_rrect(ax, ry, l.sb_inner_w, sy(42), sc(8), g_br_stm_blue_hi, sc(2));
+    draw_steam_panel_icon(i, ax+sx(27), ry+sy(21), g_br_stm_blue_hi);
+    text_out_line(g_f_body, ax+sx(51), ry, l.sb_inner_w-sx(60), sy(42),
+                  action_labels[i-steam_search_row], g_br_stm_white,
+                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
+
+  // Bottom sidebar actions (signed in only)
+  if (g_steam_signed_in) {
+    struct util_row { float y; const wchar_t* label; int idx; };
+    const util_row utils[2] = {
+        {l.relink_y, L"Re-Link QR", steam_relink_row},
+        {l.signout_y, L"Sign Out", steam_signout_row},
+    };
+    for (const auto& u : utils) {
+      const bool foc =
+          (g_steam_focus == steam_focus_zone::sidebar && g_steam_sidebar_idx == u.idx);
+      const bool hov = ptr_in(ax, u.y, l.sb_inner_w, l.util_h);
+      fill_rrect(ax, u.y, l.sb_inner_w, l.util_h, sc(8.0f),
+                 hov ? g_br_stm_blue_dim : g_br_stm_panel_hi);
+      stroke_rrect(ax, u.y, l.sb_inner_w, l.util_h, sc(8.0f),
+                   foc ? g_br_stm_blue_hi : g_br_stm_border,
+                   foc ? sc(2.0f) : sc(1.0f));
+      text_out_line(g_f_small, ax + sx(12.0f), u.y, l.sb_inner_w - sx(24.0f),
+                    l.util_h, u.label,
+                    (foc || hov) ? g_br_stm_white : g_br_stm_gray,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+  }
+
+  if (g_steam_panel != steam_panel::none && !g_detail_open) {
+    draw_steam_panel(l);
+    draw_controller_footer({{L'A', L"Select"}, {L'B', L"Close"}});
+    return;
+  }
+
+  // 2. CONTENT AREA (switches by section)
+  if (g_steam_section == steam_section::library) {
+    const int total = static_cast<int>(g_steam_library.size());
+    if (total == 0) {
+      fill_rrect(l.cnt_x, l.cnt_y + sy(24.0f), l.cnt_w, sy(140.0f), sc(14.0f),
+                 g_br_stm_panel);
+      stroke_rrect(l.cnt_x, l.cnt_y + sy(24.0f), l.cnt_w, sy(140.0f), sc(14.0f),
+                   g_br_stm_border, sc(1.1f));
+      text_out_line(g_f_h2, l.cnt_x + sx(28.0f), l.cnt_y + sy(52.0f),
+                    l.cnt_w - sx(56.0f), sy(32.0f), L"No Steam games in library",
+                    g_br_stm_white);
+      text_out_line(g_f_body, l.cnt_x + sx(28.0f), l.cnt_y + sy(92.0f),
+                    l.cnt_w - sx(56.0f), sy(26.0f),
+                    g_steam_signed_in
+                        ? L"Press Refresh to reload your owned Steam titles."
+                        : L"Sign in with Steam QR or browse the Store from the sidebar.",
+                    g_br_stm_gray);
+    } else {
+      const int sel_clamped = std::clamp(g_steam_selected, 0, total - 1);
+      const int total_rows = (total + l.lib_cols - 1) / l.lib_cols;
+      const int sel_row = sel_clamped / l.lib_cols;
+      int start_row = 0;
+      if (total_rows > l.lib_vis_rows) {
+        start_row = std::clamp(sel_row - l.lib_vis_rows + 1, 0,
+                               total_rows - l.lib_vis_rows);
+      }
+      const bool content_foc = (g_steam_focus == steam_focus_zone::content);
+      for (int i = start_row * l.lib_cols; i < total; ++i) {
+        const int r = (i / l.lib_cols) - start_row;
+        const int c = i % l.lib_cols;
+        if (r >= l.lib_vis_rows) break;
+        const auto& it = g_steam_library[i];
+        const float cx = l.cnt_x + c * (l.lib_card_w + l.lib_gap);
+        const float cy = l.cnt_y + r * l.lib_row_pitch;
+        const bool sel = (i == sel_clamped) && content_foc;
+        const bool hov = !sel && !g_detail_open &&
+                         ptr_in(cx, cy, l.lib_card_w, l.lib_card_h);
+        const float scale = sel ? 1.03f : (hov ? 1.015f : 1.0f);
+        const float dw = l.lib_card_w * scale;
+        const float dh = l.lib_card_h * scale;
+        const float dx = cx - (dw - l.lib_card_w) * 0.5f;
+        const float dy = cy - (dh - l.lib_card_h) * 0.5f;
+        const float rad = sc(10.0f);
+
+        fill_rrect(dx, dy, dw, dh, rad, g_br_stm_panel);
+        ID2D1Bitmap* art = nullptr;
+        if (it.app_id > 0 && it.app_id != 480) {
+          art = get_portrait_bitmap("steam_portrait_" + std::to_string(it.app_id));
+          if (!art) art = get_cover_bitmap("steam_" + std::to_string(it.app_id));
+        } else {
+          art = get_cover_bitmap(wstring_to_utf8(it.title));
+        }
+        if (art) {
+          draw_clipped_cover(art, dx, dy, dw, dh, rad, 1.0f, false);
+        } else {
+          text_out(g_f_small, dx + sx(12.0f), dy + sy(12.0f), dw - sx(24.0f),
+                   dh - sy(24.0f), it.title.c_str(), g_br_stm_gray,
+                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        if (it.installed) {
+          const float bx = dx + sx(8.0f);
+          const float by = dy + sy(8.0f);
+          const float bw = sx(74.0f);
+          const float bh = sy(22.0f);
+          fill_rrect(bx, by, bw, bh, sc(6.0f), g_br_stm_blue);
+          text_out_line(g_f_btn, bx, by, bw, bh, L"Installed", g_br_stm_white,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        if (it.downloading || it.queued) {
+          const float px = dx + sx(8.0f);
+          const float pw = dw - sx(16.0f);
+          const float py = dy + dh - sy(12.0f);
+          const float ph = sy(6.0f);
+          fill_rrect(px, py, pw, ph, ph * 0.5f, g_br_stm_track);
+          if (it.downloading) {
+            fill_rrect(px, py, pw * std::clamp(it.download_pct, 0.04f, 1.0f),
+                       ph, ph * 0.5f, g_br_stm_blue);
+          }
+        }
+
+        stroke_rrect(dx, dy, dw, dh, rad,
+                     sel ? g_br_stm_blue_hi
+                         : (hov ? g_br_stm_blue : g_br_stm_border),
+                     sel ? sc(2.6f) : (hov ? sc(1.8f) : sc(1.0f)));
+
+        text_out_line(g_f_small, cx, cy + l.lib_card_h + sy(4.0f), l.lib_card_w,
+                      l.lib_label_h, it.title.c_str(),
+                      (sel || hov) ? g_br_stm_white : g_br_stm_gray,
+                      DWRITE_TEXT_ALIGNMENT_LEADING,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      }
+      draw_steam_scrollbar(l.cnt_x + l.cnt_w + sx(12.0f), l.cnt_y,
+                           l.lib_vis_rows * l.lib_row_pitch - l.lib_row_gap,
+                           start_row, l.lib_vis_rows, total_rows);
+    }
+  } else if (g_steam_section == steam_section::store) {
+    ensure_store_category_loaded(g_store_category, false);
+    const wchar_t* cat_names[3] = {L"Top Sellers", L"Specials", L"New Releases"};
+    const bool in_chips =
+        (g_steam_focus == steam_focus_zone::content && g_store_row < 0);
+    for (int i = 0; i < 3; ++i) {
+      const float fx = l.cnt_x + i * (l.chip_w + l.chip_gap);
+      const bool sel = (i == g_store_category);
+      const bool foc = in_chips && sel;
+      const bool hov = !sel && ptr_in(fx, l.chip_y, l.chip_w, l.chip_h);
+      fill_rrect(fx, l.chip_y, l.chip_w, l.chip_h, l.chip_h * 0.5f,
+                 sel ? g_br_stm_blue
+                     : (hov ? g_br_stm_blue_dim : g_br_stm_panel));
+      stroke_rrect(fx, l.chip_y, l.chip_w, l.chip_h, l.chip_h * 0.5f,
+                   foc ? g_br_stm_white
+                       : (sel ? g_br_stm_blue_hi : g_br_stm_border),
+                   foc ? sc(2.2f) : sc(1.1f));
+      text_out_line(g_f_small, fx + sx(10.0f), l.chip_y, l.chip_w - sx(20.0f),
+                    l.chip_h, cat_names[i],
+                    (sel || hov) ? g_br_stm_white : g_br_stm_gray,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    const float hint_x = l.cnt_x + 3.0f * (l.chip_w + l.chip_gap) + sx(12.0f);
+    if (l.cnt_x + l.cnt_w > hint_x + sx(80.0f)) {
+      text_out_line(g_f_small, hint_x, l.chip_y,
+                    (l.cnt_x + l.cnt_w) - hint_x, l.chip_h,
+                    L"Find a game with Search", g_br_stm_gray,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    bool loading = false;
+    bool loaded = false;
+    std::string err;
+    std::vector<steam_store_item> items;
+    {
+      std::lock_guard<std::mutex> lk(g_store_mu);
+      const auto& c = g_store_cats[g_store_category];
+      loading = c.loading;
+      loaded = c.loaded;
+      err = c.err;
+      items = c.items;
+    }
+    for (auto& si : items) {
+      sync_store_item_with_library(si);
+      queue_steam_item_art(si.app_id, si.title, {}, false);
+    }
+
+    if (loading && items.empty()) {
+      text_out_line(g_f_body, l.cnt_x, l.store_y0 + sy(18.0f), l.cnt_w,
+                    sy(32.0f), L"Loading store...", g_br_stm_blue_hi);
+    } else if (!err.empty() && items.empty()) {
+      fill_rrect(l.cnt_x, l.store_y0, l.cnt_w, sy(92.0f), sc(12.0f), g_br_stm_panel);
+      stroke_rrect(l.cnt_x, l.store_y0, l.cnt_w, sy(92.0f), sc(12.0f),
+                   g_br_stm_danger, sc(1.2f));
+      const std::wstring werr = utf8_to_wstring(err);
+      text_out_line(g_f_body, l.cnt_x + sx(20.0f), l.store_y0 + sy(16.0f),
+                    l.cnt_w - sx(40.0f), sy(28.0f), werr.c_str(), g_br_stm_white);
+      text_out_line(g_f_small, l.cnt_x + sx(20.0f), l.store_y0 + sy(48.0f),
+                    l.cnt_w - sx(40.0f), sy(24.0f),
+                    L"Select a category chip to retry", g_br_stm_gray);
+    } else if (loaded && items.empty()) {
+      text_out_line(g_f_body, l.cnt_x, l.store_y0 + sy(18.0f), l.cnt_w,
+                    sy(32.0f), L"No titles available in this category.",
+                    g_br_stm_gray);
+    } else {
+      const int total = static_cast<int>(items.size());
+      const int sel_clamped = std::clamp(g_store_row, 0, std::max(0, total - 1));
+      int start_row = 0;
+      if (total > l.store_vis_rows) {
+        start_row = std::clamp(sel_clamped - l.store_vis_rows / 2, 0,
+                               total - l.store_vis_rows);
+      }
+      const bool row_foc =
+          (g_steam_focus == steam_focus_zone::content && g_store_row >= 0);
+      for (int i = start_row; i < total && (i - start_row) < l.store_vis_rows; ++i) {
+        const auto& si = items[i];
+        const float ry = l.store_y0 + (i - start_row) * l.store_pitch;
+        const bool sel = row_foc && (i == sel_clamped);
+        const bool hov = !sel && !g_detail_open &&
+                         ptr_in(l.cnt_x, ry, l.cnt_w, l.store_row_h);
+        fill_rrect(l.cnt_x, ry, l.cnt_w, l.store_row_h, sc(10.0f),
+                   (sel || hov) ? g_br_stm_panel_hi : g_br_stm_panel);
+        stroke_rrect(l.cnt_x, ry, l.cnt_w, l.store_row_h, sc(10.0f),
+                     sel ? g_br_stm_blue_hi
+                         : (hov ? g_br_stm_blue : g_br_stm_border),
+                     sel ? sc(2.2f) : sc(1.0f));
+
+        // 16:9 header thumb
+        const float th = l.store_row_h - sy(18.0f);
+        const float tw = th * (16.0f / 9.0f);
+        const float tx = l.cnt_x + sx(10.0f);
+        const float ty = ry + sy(9.0f);
+        fill_rrect(tx, ty, tw, th, sc(6.0f), g_br_stm_track);
+        ID2D1Bitmap* thumb = get_cover_bitmap("steam_" + std::to_string(si.app_id));
+        if (thumb) {
+          draw_clipped_cover(thumb, tx, ty, tw, th, sc(6.0f), 1.0f, false);
+        }
+
+        // Right-side badges & price layout
+        float right_cursor = l.cnt_x + l.cnt_w - sx(18.0f);
+        const std::wstring wprice = utf8_to_wstring(
+            si.price_str.empty() ? "Steam Store" : si.price_str);
+        const float pw = std::max(sx(64.0f),
+                                  measure_text_width(g_f_nav, wprice.c_str()) + sx(8.0f));
+        right_cursor -= pw;
+        text_out_line(g_f_nav, right_cursor, ry, pw, l.store_row_h,
+                      wprice.c_str(),
+                      si.discounted ? g_br_stm_green_txt : g_br_stm_white,
+                      DWRITE_TEXT_ALIGNMENT_TRAILING,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        if (si.discounted && !si.original_price_str.empty()) {
+          const std::wstring wold = utf8_to_wstring(si.original_price_str);
+          const float ow = measure_text_width(g_f_small, wold.c_str());
+          right_cursor -= (ow + sx(12.0f));
+          text_out_line(g_f_small, right_cursor, ry, ow + sx(2.0f), l.store_row_h,
+                        wold.c_str(), g_br_stm_gray,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+          const float strike_y = ry + l.store_row_h * 0.5f;
+          g_ctx->DrawLine({right_cursor, strike_y}, {right_cursor + ow, strike_y},
+                          g_br_stm_gray, sc(1.3f));
+        }
+
+        if (si.discounted && si.discount_percent > 0) {
+          const std::wstring dbadge = L"-" + std::to_wstring(si.discount_percent) + L"%";
+          const float dw = std::max(sx(56.0f),
+                                    measure_text_width(g_f_btn, dbadge.c_str()) + sx(18.0f));
+          const float dh = sy(28.0f);
+          right_cursor -= (dw + sx(12.0f));
+          const float dy = ry + (l.store_row_h - dh) * 0.5f;
+          fill_rrect(right_cursor, dy, dw, dh, sc(6.0f), g_br_stm_green_bg);
+          text_out_line(g_f_btn, right_cursor, dy, dw, dh, dbadge.c_str(),
+                        g_br_stm_green_txt, DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        if (si.owned) {
+          const float ow_pill = sx(94.0f);
+          const float oh_pill = sy(26.0f);
+          right_cursor -= (ow_pill + sx(14.0f));
+          const float oy = ry + (l.store_row_h - oh_pill) * 0.5f;
+          fill_rrect(right_cursor, oy, ow_pill, oh_pill, oh_pill * 0.5f,
+                     g_br_stm_blue_dim);
+          stroke_rrect(right_cursor, oy, ow_pill, oh_pill, oh_pill * 0.5f,
+                       g_br_stm_blue_hi, sc(1.0f));
+          text_out_line(g_f_btn, right_cursor, oy, ow_pill, oh_pill,
+                        L"In Library", g_br_stm_blue_hi,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        const float name_x = tx + tw + sx(16.0f);
+        const float name_w = std::max(sx(120.0f), right_cursor - name_x - sx(16.0f));
+        const std::wstring wtitle = utf8_to_wstring(si.title);
+        text_out_line(g_f_nav, name_x, ry + sy(16.0f), name_w, sy(28.0f),
+                      wtitle.c_str(), g_br_stm_white,
+                      DWRITE_TEXT_ALIGNMENT_LEADING,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        const std::wstring wmeta =
+            si.genres.empty() ? (L"App " + std::to_wstring(si.app_id))
+                              : utf8_to_wstring(si.genres);
+        text_out_line(g_f_small, name_x, ry + sy(48.0f), name_w, sy(24.0f),
+                      wmeta.c_str(), g_br_stm_gray,
+                      DWRITE_TEXT_ALIGNMENT_LEADING,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      }
+      draw_steam_scrollbar(l.cnt_x + l.cnt_w + sx(12.0f), l.store_y0,
+                           l.store_vis_rows * l.store_pitch - l.store_row_gap,
+                           start_row, l.store_vis_rows, total);
+    }
+  } else {
+    // DOWNLOADS section
+    text_out_line(g_f_h2, l.cnt_x, l.cnt_y, l.cnt_w, sy(32.0f),
+                  L"Active Downloads", g_br_stm_white);
+    const auto dls = get_active_steam_downloads();
+    if (dls.empty()) {
+      fill_rrect(l.cnt_x, l.dl_y0, l.cnt_w, sy(110.0f), sc(12.0f), g_br_stm_panel);
+      stroke_rrect(l.cnt_x, l.dl_y0, l.cnt_w, sy(110.0f), sc(12.0f),
+                   g_br_stm_border, sc(1.0f));
+      text_out_line(g_f_body, l.cnt_x, l.dl_y0, l.cnt_w, sy(110.0f),
+                    L"No active downloads", g_br_stm_gray,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+      const int total = static_cast<int>(dls.size());
+      const int sel_clamped = std::clamp(g_dl_selected, 0, total - 1);
+      int start_row = 0;
+      if (total > l.dl_vis_rows) {
+        start_row = std::clamp(sel_clamped - l.dl_vis_rows / 2, 0,
+                               total - l.dl_vis_rows);
+      }
+      const bool content_foc = (g_steam_focus == steam_focus_zone::content);
+      for (int i = start_row; i < total && (i - start_row) < l.dl_vis_rows; ++i) {
+        const auto& dj = dls[i];
+        const float ry = l.dl_y0 + (i - start_row) * l.dl_pitch;
+        const bool sel = content_foc && (i == sel_clamped);
+        const bool hov = !sel && !g_detail_open &&
+                         ptr_in(l.cnt_x, ry, l.cnt_w, l.dl_row_h);
+        fill_rrect(l.cnt_x, ry, l.cnt_w, l.dl_row_h, sc(10.0f),
+                   (sel || hov) ? g_br_stm_panel_hi : g_br_stm_panel);
+        stroke_rrect(l.cnt_x, ry, l.cnt_w, l.dl_row_h, sc(10.0f),
+                     sel ? g_br_stm_blue_hi : g_br_stm_border,
+                     sel ? sc(2.2f) : sc(1.0f));
+
+        const float btn_x = l.cnt_x + l.cnt_w - sx(18.0f) - l.dl_cancel_w;
+        const float btn_y = ry + (l.dl_row_h - l.dl_cancel_h) * 0.5f;
+        const bool btn_hov = ptr_in(btn_x, btn_y, l.dl_cancel_w, l.dl_cancel_h);
+        fill_rrect(btn_x, btn_y, l.dl_cancel_w, l.dl_cancel_h, sc(8.0f),
+                   btn_hov ? g_br_stm_danger : g_br_stm_track);
+        stroke_rrect(btn_x, btn_y, l.dl_cancel_w, l.dl_cancel_h, sc(8.0f),
+                     (sel || btn_hov) ? g_br_stm_white : g_br_stm_border,
+                     sc(1.2f));
+        text_out_line(g_f_small, btn_x, btn_y, l.dl_cancel_w, l.dl_cancel_h,
+                      L"Cancel", g_br_stm_white, DWRITE_TEXT_ALIGNMENT_CENTER,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        const float info_x = l.cnt_x + sx(20.0f);
+        const float info_w = std::max(sx(140.0f), btn_x - info_x - sx(20.0f));
+        text_out_line(g_f_nav, info_x, ry + sy(12.0f), info_w, sy(26.0f),
+                      dj.title.c_str(), g_br_stm_white);
+
+        const int pct_int = (int)std::lround(dj.download_pct * 100.0f);
+        const std::wstring pct_state =
+            dj.queued
+                ? L"Queued"
+                : (std::to_wstring(pct_int) + L"%  ·  " +
+                   (dj.status_str.empty() ? L"Downloading" : dj.status_str));
+        text_out_line(g_f_small, info_x, ry + sy(40.0f), info_w, sy(20.0f),
+                      pct_state.c_str(), g_br_stm_blue_hi);
+
+        const float bar_y = ry + sy(68.0f);
+        const float bar_h = sy(10.0f);
+        fill_rrect(info_x, bar_y, info_w, bar_h, bar_h * 0.5f, g_br_stm_track);
+        if (dj.downloading) {
+          fill_rrect(info_x, bar_y,
+                     info_w * std::clamp(dj.download_pct, 0.02f, 1.0f), bar_h,
+                     bar_h * 0.5f, g_br_stm_blue);
+        }
+      }
+      draw_steam_scrollbar(l.cnt_x + l.cnt_w + sx(12.0f), l.dl_y0,
+                           l.dl_vis_rows * l.dl_pitch - l.dl_row_gap,
+                           start_row, l.dl_vis_rows, total);
+    }
+  }
+
+  // 3. SIGNED-OUT (OR RE-LINK) CENTERED NAVY QR PANEL OVER DIMMED LIBRARY GRID
+  const bool show_signin_panel =
+      (!g_steam_signed_in && g_steam_section == steam_section::library && !g_detail_open) ||
+      (g_steam_relink_modal && qr_active && !g_detail_open);
+  if (show_signin_panel) {
+    g_ctx->FillRectangle(D2D1::RectF(l.sb_x + l.sb_w, l.sb_y, g_w, g_h),
+                         g_br_stm_scrim);
+    fill_rrect(l.qr_panel_x, l.qr_panel_y, l.qr_panel_w, l.qr_panel_h,
+               sc(16.0f), g_br_stm_panel);
+    stroke_rrect(l.qr_panel_x, l.qr_panel_y, l.qr_panel_w, l.qr_panel_h,
+                 sc(16.0f), g_br_stm_border, sc(1.4f));
+
+    const float px = l.qr_panel_x + sx(28.0f);
+    const float pw = l.qr_panel_w - sx(56.0f);
+    text_out_line(g_f_h2, px, l.qr_panel_y + sy(22.0f), pw, sy(34.0f),
+                  L"Sign in with Steam", g_br_stm_white,
+                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    text_out_line(g_f_small, px, l.qr_panel_y + sy(58.0f), pw, sy(24.0f),
+                  g_steam_status_line.c_str(), g_br_stm_blue_hi,
+                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    if (qr_active) {
+      draw_qr_in_box(l.qr_box_x, l.qr_box_y, l.qr_box_sz);
+      text_out(g_f_small, px, l.qr_box_y + l.qr_box_sz + sy(16.0f), pw, sy(52.0f),
+               L"Scan with the Steam Mobile app to link your account.",
+               g_br_stm_gray, DWRITE_TEXT_ALIGNMENT_CENTER,
+               DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    } else {
+      fill_rrect(l.qr_box_x, l.qr_box_y, l.qr_box_sz, l.qr_box_sz, sc(12.0f),
+                 g_br_stm_track);
+      stroke_rrect(l.qr_box_x, l.qr_box_y, l.qr_box_sz, l.qr_box_sz, sc(12.0f),
+                   g_br_stm_border, sc(1.0f));
+      text_out(g_f_body, l.qr_box_x + sx(16.0f), l.qr_box_y,
+               l.qr_box_sz - sx(32.0f), l.qr_box_sz,
+               L"Generating Steam QR code...", g_br_stm_gray,
+               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      const bool rhov = ptr_in(l.qr_retry_x, l.qr_retry_y, l.qr_retry_w, l.qr_retry_h);
+      fill_rrect(l.qr_retry_x, l.qr_retry_y, l.qr_retry_w, l.qr_retry_h,
+                 sc(8.0f), rhov ? g_br_stm_blue_hi : g_br_stm_blue);
+      text_out_line(g_f_small, l.qr_retry_x, l.qr_retry_y, l.qr_retry_w,
+                    l.qr_retry_h, L"Retry QR Code", g_br_stm_white,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+  }
+
+  // 4. DETAIL OVERLAY (~46% right-side drawer over scrim)
+  if (g_detail_open) {
+    g_ctx->FillRectangle(D2D1::RectF(0.0f, l.sb_y, g_w, g_h), g_br_stm_scrim);
+    fill_rrect(l.det_x, l.det_y, l.det_w, l.det_h, sc(16.0f), g_br_stm_panel);
+    stroke_rrect(l.det_x, l.det_y, l.det_w, l.det_h, sc(16.0f),
+                 g_br_stm_border, sc(1.4f));
+
+    // Resolve live state for g_detail_app_id
+    bool is_owned = false, is_installed = false, is_downloading = false, is_queued = false;
+    float dl_pct = 0.0f;
+    std::wstring title = utf8_to_wstring(g_detail_store_snapshot.title);
+    std::wstring size_w, dl_status_w;
+    for (const auto& lib : g_steam_library) {
+      if (lib.app_id == g_detail_app_id && g_detail_app_id != 0) {
+        is_owned = true;
+        is_installed = lib.installed;
+        is_downloading = lib.downloading;
+        is_queued = lib.queued;
+        dl_pct = lib.download_pct;
+        size_w = lib.size_str;
+        dl_status_w = lib.status_str;
+        if (!lib.title.empty()) title = lib.title;
+        break;
+      }
+    }
+    if (!is_owned && !g_detail_from_store) {
+      is_owned = true;
+      is_installed = g_detail_lib_snapshot.installed;
+      is_downloading = g_detail_lib_snapshot.downloading;
+      is_queued = g_detail_lib_snapshot.queued;
+      dl_pct = g_detail_lib_snapshot.download_pct;
+      size_w = g_detail_lib_snapshot.size_str;
+      dl_status_w = g_detail_lib_snapshot.status_str;
+      if (title.empty()) title = g_detail_lib_snapshot.title;
+    }
+
+    steam_store_item detail_data = g_detail_store_snapshot;
+    if (g_detail_app_id > 0) {
+      std::lock_guard<std::mutex> lk(g_store_mu);
+      auto dit = g_store_details.find(g_detail_app_id);
+      if (dit != g_store_details.end() && dit->second.loaded &&
+          dit->second.detail.app_id == g_detail_app_id) {
+        if (detail_data.short_description.empty())
+          detail_data.short_description = dit->second.detail.short_description;
+        if (detail_data.genres.empty())
+          detail_data.genres = dit->second.detail.genres;
+        if (detail_data.price_str.empty())
+          detail_data.price_str = dit->second.detail.price_str;
+        if (detail_data.original_price_str.empty())
+          detail_data.original_price_str = dit->second.detail.original_price_str;
+        if (!detail_data.discounted && dit->second.detail.discounted) {
+          detail_data.discounted = dit->second.detail.discounted;
+          detail_data.discount_percent = dit->second.detail.discount_percent;
+        }
+      }
+    }
+
+    const float ix = l.det_x + l.det_pad;
+    const float iw = l.det_w - 2.0f * l.det_pad;
+
+    if (g_detail_buy_qr) {
+      // BUY HANDOFF body
+      text_out_line(g_f_h2, ix, l.det_y + sy(26.0f), iw, sy(36.0f),
+                    L"Buy on Steam", g_br_stm_white);
+      text_out_line(g_f_nav, ix, l.det_y + sy(66.0f), iw, sy(28.0f),
+                    title.c_str(), g_br_stm_blue_hi);
+      const std::string store_url =
+          "https://store.steampowered.com/app/" +
+          std::to_string(g_detail_app_id) + "/";
+      const float qsz = sc(240.0f);
+      const float qx = l.det_x + (l.det_w - qsz) * 0.5f;
+      const float qy = l.det_y + sy(118.0f);
+      draw_qr_for_text(store_url, qx, qy, qsz);
+
+      text_out(g_f_body, ix, qy + qsz + sy(20.0f), iw, sy(88.0f),
+               L"Scan to buy in the Steam app. Then press Refresh - your game appears in the library, ready to download.",
+               g_br_stm_gray, DWRITE_TEXT_ALIGNMENT_CENTER,
+               DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+
+      const bool act_hov = ptr_in(l.det_act_x, l.det_act_y, l.det_act_w, l.det_act_h);
+      const bool act_foc = (g_detail_btn == 0);
+      fill_rrect(l.det_act_x, l.det_act_y, l.det_act_w, l.det_act_h, sc(10.0f),
+                 act_hov ? g_br_stm_blue_hi : g_br_stm_blue);
+      if (act_foc) {
+        stroke_rrect(l.det_act_x, l.det_act_y, l.det_act_w, l.det_act_h,
+                     sc(10.0f), g_br_stm_white, sc(2.0f));
+      }
+      text_out_line(g_f_nav, l.det_act_x, l.det_act_y, l.det_act_w, l.det_act_h,
+                    L"Refresh Library", g_br_stm_white,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+      // DETAIL body
+      const float art_y = l.det_y + l.det_pad;
+      fill_rrect(ix, art_y, iw, l.det_art_h, sc(12.0f), g_br_stm_track);
+      ID2D1Bitmap* hdr = nullptr;
+      if (g_detail_app_id > 0 && g_detail_app_id != 480) {
+        const std::string ckey = "steam_" + std::to_string(g_detail_app_id);
+        queue_steam_item_art(g_detail_app_id, wstring_to_utf8(title), {}, false);
+        hdr = get_cover_bitmap(ckey);
+        if (!hdr) hdr = get_portrait_bitmap("steam_portrait_" + std::to_string(g_detail_app_id));
+      } else {
+        hdr = get_cover_bitmap(wstring_to_utf8(title));
+      }
+      if (hdr) {
+        draw_clipped_cover(hdr, ix, art_y, iw, l.det_art_h, sc(12.0f), 1.0f, false);
+      }
+      stroke_rrect(ix, art_y, iw, l.det_art_h, sc(12.0f), g_br_stm_border, sc(1.0f));
+
+      float y = art_y + l.det_art_h + sy(18.0f);
+      const float tw_t = measure_text_width(g_f_h2, title.c_str());
+      IDWriteTextFormat* tfmt = (tw_t > iw && g_f_nav) ? g_f_nav : g_f_h2;
+      text_out_line(tfmt, ix, y, iw, sy(36.0f), title.c_str(), g_br_stm_white);
+      y += sy(40.0f);
+
+      const std::wstring status_tag =
+          is_installed
+              ? L"Installed"
+              : (is_owned ? L"In library" : L"Store");
+      std::wstring meta = L"App " + std::to_wstring(g_detail_app_id) +
+                          L"  ·  " + status_tag;
+      if (!size_w.empty()) meta += L"  ·  " + size_w;
+      text_out_line(g_f_small, ix, y, iw, sy(24.0f), meta.c_str(), g_br_stm_blue_hi);
+      y += sy(26.0f);
+
+      if (!detail_data.genres.empty()) {
+        const std::wstring wgenres = utf8_to_wstring(detail_data.genres);
+        text_out_line(g_f_small, ix, y, iw, sy(22.0f), wgenres.c_str(),
+                      g_br_stm_gray);
+        y += sy(26.0f);
+      }
+
+      if (!detail_data.short_description.empty()) {
+        const std::wstring wdesc = utf8_to_wstring(detail_data.short_description);
+        const float desc_limit = l.det_act_y - sy(54.0f) - y;
+        if (desc_limit > sy(36.0f)) {
+          text_out(g_f_body, ix, y + sy(6.0f), iw, desc_limit, wdesc.c_str(),
+                   g_br_stm_gray);
+        }
+      }
+
+      if (is_downloading || is_queued) {
+        const float bar_y = l.det_act_y - sy(38.0f);
+        const float bar_h = sy(10.0f);
+        const int pct_int = (int)std::lround(dl_pct * 100.0f);
+        const std::wstring ptxt =
+            is_queued ? L"Queued"
+                      : (L"Downloading " + std::to_wstring(pct_int) + L"%");
+        text_out_line(g_f_small, ix, bar_y - sy(24.0f), iw, sy(20.0f),
+                      ptxt.c_str(), g_br_stm_blue_hi);
+        fill_rrect(ix, bar_y, iw, bar_h, bar_h * 0.5f, g_br_stm_track);
+        if (is_downloading) {
+          fill_rrect(ix, bar_y, iw * std::clamp(dl_pct, 0.02f, 1.0f), bar_h,
+                     bar_h * 0.5f, g_br_stm_blue);
+        }
+      } else if (!is_owned) {
+        // Unowned store price line above "Buy on Steam"
+        float px_cur = ix;
+        const float py_price = l.det_act_y - sy(40.0f);
+        if (detail_data.discounted && detail_data.discount_percent > 0) {
+          const std::wstring db = L"-" + std::to_wstring(detail_data.discount_percent) + L"%";
+          const float dbw = std::max(sx(56.0f), measure_text_width(g_f_btn, db.c_str()) + sx(16.0f));
+          fill_rrect(px_cur, py_price, dbw, sy(26.0f), sc(6.0f), g_br_stm_green_bg);
+          text_out_line(g_f_btn, px_cur, py_price, dbw, sy(26.0f), db.c_str(),
+                        g_br_stm_green_txt, DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+          px_cur += dbw + sx(10.0f);
+        }
+        if (detail_data.discounted && !detail_data.original_price_str.empty()) {
+          const std::wstring wold = utf8_to_wstring(detail_data.original_price_str);
+          const float ow = measure_text_width(g_f_small, wold.c_str());
+          text_out_line(g_f_small, px_cur, py_price, ow + sx(2.0f), sy(26.0f),
+                        wold.c_str(), g_br_stm_gray,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+          g_ctx->DrawLine({px_cur, py_price + sy(13.0f)},
+                          {px_cur + ow, py_price + sy(13.0f)},
+                          g_br_stm_gray, sc(1.3f));
+          px_cur += ow + sx(10.0f);
+        }
+        const std::wstring wprice = utf8_to_wstring(
+            detail_data.price_str.empty() ? "Steam Store" : detail_data.price_str);
+        text_out_line(g_f_nav, px_cur, py_price, ix + iw - px_cur, sy(26.0f),
+                      wprice.c_str(),
+                      detail_data.discounted ? g_br_stm_green_txt : g_br_stm_white,
+                      DWRITE_TEXT_ALIGNMENT_LEADING,
+                      DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      }
+
+      // Contextual primary action button
+      const wchar_t* act_label = L"Buy on Steam";
+      ID2D1SolidColorBrush* act_bg = g_br_stm_green_bg;
+      if (is_downloading || is_queued) {
+        act_label = L"Cancel";
+        act_bg = g_br_stm_danger;
+      } else if (is_installed) {
+        act_label = L"Launch on Xbox";
+        act_bg = g_br_stm_blue;
+      } else if (is_owned) {
+        act_label = L"Download";
+        act_bg = g_br_stm_blue;
+      }
+      const bool act_hov = ptr_in(l.det_act_x, l.det_act_y, l.det_act_w, l.det_act_h);
+      const bool act_foc = (g_detail_btn == 0);
+      fill_rrect(l.det_act_x, l.det_act_y, l.det_act_w, l.det_act_h, sc(10.0f),
+                 act_bg);
+      stroke_rrect(l.det_act_x, l.det_act_y, l.det_act_w, l.det_act_h, sc(10.0f),
+                   (act_foc || act_hov) ? g_br_stm_white : g_br_stm_border,
+                   act_foc ? sc(2.2f) : sc(1.2f));
+      text_out_line(g_f_nav, l.det_act_x, l.det_act_y, l.det_act_w, l.det_act_h,
+                    act_label, g_br_stm_white, DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    // Back button
+    const bool back_hov = ptr_in(l.det_back_x, l.det_back_y, l.det_back_w, l.det_back_h);
+    const bool back_foc = (g_detail_btn == 1);
+    fill_rrect(l.det_back_x, l.det_back_y, l.det_back_w, l.det_back_h, sc(10.0f),
+               back_hov ? g_br_stm_panel_hi : g_br_stm_track);
+    stroke_rrect(l.det_back_x, l.det_back_y, l.det_back_w, l.det_back_h, sc(10.0f),
+                 (back_foc || back_hov) ? g_br_stm_white : g_br_stm_border,
+                 back_foc ? sc(2.2f) : sc(1.0f));
+    text_out_line(g_f_small, l.det_back_x, l.det_back_y, l.det_back_w,
+                  l.det_back_h, L"Back", g_br_stm_white,
                   DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   }
-  const float list_y0 = top_y + sy(112.0f);
-  const float row_h = sy(68.0f);
-  const int max_vis = std::max(1, (int)((full_h - sy(128.0f)) / row_h));
-  if (g_steam_items.empty()) {
-    text_out(g_f_body, pad_x + sx(26.0f), list_y0 + sy(24.0f),
-             left_w - sx(52.0f), sy(120.0f),
-             g_steam_filter == 2 ? L"No downloads or queued installs."
-             : g_steam_filter == 1 ? L"No installed Steam games."
-             : g_steam_signed_in ? L"No titles found. Refresh to reload your Steam library."
-             : L"Sign in with Steam QR to view your library and install games on Xbox.",
-             g_br_dim);
+
+  // 5. CONTROLLER FOOTER (only drawn when controller active)
+  if (g_detail_open && g_detail_buy_qr) {
+    draw_controller_footer({{L'A', L"Refresh Library"}, {L'B', L"Back"}});
+  } else if (g_detail_open) {
+    draw_controller_footer({{L'A', L"Confirm"}, {L'B', L"Close"}});
+  } else if (g_steam_section == steam_section::downloads) {
+    draw_controller_footer({{L'A', L"Cancel Download"}, {L'X', L"Refresh"}});
   } else {
-    int start = 0;
-    if ((int)g_steam_items.size() > max_vis) {
-      start = std::clamp(g_steam_selected - max_vis / 2, 0,
-                         (int)g_steam_items.size() - max_vis);
-    }
-    for (int i = start; i < (int)g_steam_items.size() && (i - start) < max_vis; ++i) {
-      const auto& it = g_steam_items[i];
-      const bool sel = (i == g_steam_selected);
-      const float ry = list_y0 + (i - start) * row_h;
-      const float rx = pad_x + sx(16.0f);
-      const float rw = left_w - sx(32.0f);
-      if (sel) {
-        fill_rrect(rx, ry, rw, row_h - sy(8.0f), sc(16.0f), g_br_glass2);
-        stroke_rrect(rx, ry, rw, row_h - sy(8.0f), sc(16.0f), g_br_white, sc(2.0f));
-      } else {
-        fill_rrect(rx, ry, rw, row_h - sy(8.0f), sc(16.0f), g_br_pill_bg);
-      }
-
-      text_out_line(g_f_nav, rx + sx(18.0f), ry + sy(8.0f), rw * 0.65f, sy(26.0f),
-                    it.title.c_str(), sel ? g_br_white : g_br_sub);
-
-      std::wstring st;
-      if (it.queued) {
-        st = L"Queued";
-      } else if (it.downloading) {
-        wchar_t b[128];
-        swprintf(b, 128, L"%d%% · %s", (int)(it.download_pct * 100.0f),
-                 it.status_str.empty() ? L"Downloading..." : it.status_str.c_str());
-        st = b;
-      } else if (it.installed) {
-        st = L"Ready to Play  ·  " + it.size_str;
-      } else {
-        st = (it.status_str.empty() ? L"In Steam Account" : it.status_str) +
-             L"  ·  " + it.size_str;
-      }
-      text_out_line(g_f_small, rx + sx(18.0f), ry + sy(34.0f), rw - sx(36.0f),
-                    sy(22.0f), st.c_str(), it.downloading ? g_br_accent : g_br_dim);
-
-      if (it.downloading) {
-        const float pw = rw * 0.28f;
-        const float px = rx + rw - pw - sx(18.0f);
-        const float py = ry + sy(16.0f);
-        fill_rrect(px, py, pw, sy(8.0f), sy(4.0f), g_br_pill_bg);
-        fill_rrect(px, py, pw * std::clamp(it.download_pct, 0.02f, 1.0f),
-                   sy(8.0f), sy(4.0f), g_br_accent);
-      }
-    }
-  }
-
-  const int total = static_cast<int>(g_steam_items.size());
-  const int first_visible = total > max_vis
-      ? std::clamp(g_steam_selected - max_vis / 2, 0, total - max_vis) : 0;
-  draw_scrollbar(pad_x + left_w - sx(9.0f), list_y0,
-                 full_h - sy(128.0f), first_visible, max_vis, total);
-
-  // Right Card: Account Status + Action Button + Centered Steam QR Code
-  draw_glass_card(right_x, top_y, right_w, full_h, 24.0f);
-  wchar_t hdr[160];
-  if (g_steam_signed_in) {
-    swprintf(hdr, 160, L"%s  ·  SteamID %llu",
-             g_steam_persona.empty() ? L"Steam User" : g_steam_persona.c_str(),
-             (unsigned long long)g_steam_id64);
-  } else {
-    swprintf(hdr, 160, L"Steam Account (Not Signed In)");
-  }
-  text_out(g_f_small, right_x + sx(24.0f), top_y + sy(22.0f), right_w - sx(48.0f),
-           sy(24.0f), hdr, g_br_accent);
-
-  if (g_steam_selected >= 0 && g_steam_selected < (int)g_steam_items.size()) {
-    const auto& sel = g_steam_items[g_steam_selected];
-    text_out(g_f_h2, right_x + sx(24.0f), top_y + sy(52.0f), right_w - sx(48.0f),
-             sy(38.0f), sel.title.c_str(), g_br_white);
-
-    const float by = top_y + sy(104.0f);
-    const bool action_enabled = sel.installed || sel.downloading || sel.queued || g_steam_signed_in;
-    if (action_enabled)
-      draw_champagne_pill(right_x + sx(24.0f), by, right_w - sx(48.0f), sy(48.0f));
-    else
-      fill_rrect(right_x + sx(24.0f), by, right_w - sx(48.0f), sy(48.0f), sy(24.0f), g_br_pill_bg);
-    if (g_controller_active) {
-      draw_xbox_btn(right_x + sx(52.0f), by + sy(24.0f), sc(11.0f), L'A',
-                    g_br_xbox_a, true);
-    }
-    std::wstring bt = sel.downloading || sel.queued
-                          ? L"Cancel download"
-                          : (sel.installed ? L"▶  Launch on Xbox"
-                                           : g_steam_signed_in ? L"Install on Xbox"
-                                                                  : L"Sign in to install");
-    text_out(g_f_nav, right_x + sx(24.0f), by, right_w - sx(48.0f), sy(48.0f),
-             bt.c_str(), action_enabled ? g_br_ink : g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER,
-             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  }
-
-  // QR Box & Status
-  const float qy = top_y + sy(174.0f);
-  text_out(g_f_small, right_x + sx(24.0f), qy, right_w - sx(48.0f), sy(48.0f),
-           g_steam_status_line.c_str(), g_br_sub);
-
-  if (g_qr_size > 0 && g_qr_text.find("s.team") != std::string::npos) {
-    const float qsz = std::min(right_w - sx(80.0f), full_h - sy(260.0f));
-    draw_qr_in_box(right_x + (right_w - qsz) * 0.5f, qy + sy(56.0f), qsz);
-  } else {
-    const float qbtn_y = top_y + full_h - sy(74.0f);
-    const float content_x = right_x + sx(24.0f);
-    const float content_w = right_w - sx(48.0f);
-    float y = qy + sy(58.0f);
-    if (g_steam_signed_in && y + sy(84.0f) < qbtn_y) {
-      text_out_line(g_f_nav, content_x, y, content_w, sy(28.0f), L"Friends", g_br_white);
-      y += sy(32.0f);
-      int shown = 0;
-      for (const auto& friend_info : g_steam_friends) {
-        if (friend_info.state == 0 || y + sy(62.0f) >= qbtn_y || shown == 4) continue;
-        const auto line = friend_info.game_name.empty() ? friend_info.persona
-            : friend_info.persona + L"  ·  " + friend_info.game_name;
-        text_out_line(g_f_small, content_x, y, content_w, sy(23.0f), line.c_str(), g_br_sub);
-        y += sy(24.0f);
-        ++shown;
-      }
-      if (!shown) {
-        text_out_line(g_f_small, content_x, y, content_w, sy(24.0f),
-                      L"No online friends reported", g_br_dim);
-        y += sy(24.0f);
-      }
-      if (!g_steam_achs.empty() && y + sy(50.0f) < qbtn_y) {
-        const auto unlocked = std::count_if(g_steam_achs.begin(), g_steam_achs.end(),
-            [](const auto& achievement) { return achievement.achieved; });
-        const auto label = L"Achievement activity  ·  " + std::to_wstring(unlocked) +
-                           L" of " + std::to_wstring(g_steam_achs.size()) + L" unlocked";
-        text_out_line(g_f_small, content_x, y + sy(10.0f), content_w, sy(24.0f),
-                      label.c_str(), g_br_accent);
-      }
-    }
-    fill_rrect(right_x + sx(24.0f), qbtn_y, right_w - sx(48.0f), sy(46.0f),
-               sy(23.0f), g_br_glass2);
-    stroke_rrect(right_x + sx(24.0f), qbtn_y, right_w - sx(48.0f), sy(46.0f),
-                 sy(23.0f), g_br_border_hi, sc(1.1f));
-    if (g_controller_active) {
-      draw_xbox_btn(right_x + sx(52.0f), qbtn_y + sy(23.0f), sc(11.0f), L'Y',
-                    g_br_xbox_y, true);
-    }
-    text_out(g_f_nav, right_x + sx(24.0f), qbtn_y, right_w - sx(48.0f),
-             sy(46.0f),
-             g_steam_signed_in ? L"Re-Link Steam QR Code"
-                               : L"Sign in with Steam Mobile QR",
-             g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
-             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  }
-
-  draw_controller_footer({{L'A', L"Download / Play"},
-                          {L'Y', L"Steam QR Login"},
-                          {L'X', L"Refresh"},
-                          {L'B', L"Back"}});
-  if (!g_controller_active) {
-    text_out_line(g_f_small, pad_x + sx(18.0f), top_y + full_h - sy(24.0f),
-                  left_w - sx(36.0f), sy(20.0f),
-                  L"Left / Right switches library views", g_br_dim);
+    draw_controller_footer(
+        {{L'A', L"Select"}, {L'X', L"Refresh"}, {L'Y', L"QR Login"}});
   }
 }
 
@@ -1920,7 +3237,9 @@ void draw_tools_screen() {
   const float sys_h = sy(322.0f);
   draw_glass_card(right_x, top_y, right_w, sys_h, 24.0f);
   text_out(g_f_nav, right_x + sx(24.0f), top_y + sy(16.0f), right_w * 0.45f,
-           sy(28.0f), L"Console Tools", g_br_white);
+           sy(28.0f),
+           g_tools_title.empty() ? L"Console Tools" : g_tools_title.c_str(),
+           g_br_white);
   if (!g_tool_result.empty()) {
     text_out(g_f_small, right_x + right_w * 0.44f, top_y + sy(18.0f),
              right_w * 0.56f - sx(24.0f), sy(26.0f), g_tool_result.c_str(),
@@ -1990,16 +3309,23 @@ void draw_tools_screen() {
              g_br_sub);
   }
 
-  draw_controller_footer({{L'A', L"Run Selected Tool"},
+  const bool in_sub = !g_tools_title.empty() && g_tools_title != L"Console Tools";
+  draw_controller_footer({{L'A', in_sub ? L"Select / Toggle" : L"Run Selected Tool"},
                           {L'X', L"Scroll Log Up"},
                           {L'Y', L"Scroll Log Down"},
-                          {L'B', L"Back to Home"}});
+                          {L'B', in_sub ? L"Back" : L"Back to Home"}});
 }
 
 // ============================================================================
 // SCREEN 5: SETTINGS (2-Column Xbox Console Settings Menu)
 // ============================================================================
+#include "dashboard_motion_panel.inl"
+
 void draw_settings_screen() {
+  if (motion::session.editing) {
+    draw_motion_panel();
+    return;
+  }
   const float pad_x = sx(44.0f);
   const float top_y = sy(108.0f);
   const float full_w = g_w - 2.0f * pad_x;
@@ -2181,13 +3507,13 @@ void draw_quick_menu() {
   for (const auto& a : g_steam_achs)
     if (a.achieved) ++ach_unlocked;
 
-  wchar_t flab[64], alab[64];
+  wchar_t flab[64], alab[64], nlab[64];
   swprintf(flab, 64, L"Friends (%d Online)", online_friends);
   swprintf(alab, 64, L"Achievements (%d/%zu)", ach_unlocked, g_steam_achs.size());
+  swprintf(nlab, 64, L"Steam Notifications (%zu)", g_social_notifications.size());
   const wchar_t* nav_items[6] = {
-      L"▶  Resume Game",       flab,
-      alab,                    L"Toggle Pad-as-Mouse",
-      L"Refresh Steam Profile", L"⏏  Exit to Dashboard"};
+      L"▶  Resume Game", flab, alab, L"Toggle Pad-as-Mouse",
+      nlab, L"⏏  Exit to Dashboard"};
 
   const float row_h = sy(56.0f);
   for (int i = 0; i < 6; ++i) {
@@ -2210,9 +3536,20 @@ void draw_quick_menu() {
   // Right Column: Live Friends & Achievements
   draw_glass_card(right_x, col_y, right_w, col_h, 20.0f);
   text_out(g_f_small, right_x + sx(20.0f), col_y + sy(16.0f), right_w - sx(40.0f),
-           sy(24.0f), L"STEAM FRIENDS", g_br_accent);
+           sy(24.0f), g_qm_selected == 4 ? L"STEAM NOTIFICATIONS" : L"STEAM FRIENDS",
+           g_br_accent);
   float fy = col_y + sy(48.0f);
-  if (g_steam_friends.empty()) {
+  if (g_qm_selected == 4) {
+    if (g_social_notifications.empty()) {
+      const auto* label = g_steam_signed_in ? L"No new Steam notifications."
+                                            : L"Link your Steam account on the Steam tab.";
+      text_out(g_f_small, right_x+sx(20), fy, right_w-sx(40), sy(44), label, g_br_dim);
+    }
+    for (size_t i=0; i<g_social_notifications.size() && i<5; ++i)
+      text_out_line(g_f_small, right_x+sx(20), fy+sy(32)*i, right_w-sx(40), sy(28),
+                    g_social_notifications[i].c_str(),g_br_white,DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,true);
+  } else if (g_steam_friends.empty()) {
     text_out(g_f_small, right_x + sx(20.0f), fy, right_w - sx(40.0f), sy(48.0f),
              g_steam_signed_in ? L"No Steam friends currently online."
                                : L"Sign in on the Steam tab to view your friends here.",
@@ -2262,6 +3599,169 @@ void draw_quick_menu() {
                ? L"D-Pad: Navigate   ·   (A) Select   ·   (B) Resume   ·   Back+Start: Exit Game"
                : L"Up/Down: Navigate   ·   Enter: Select   ·   Esc: Resume Game",
            g_br_dim);
+}
+
+struct telemetry_modal_layout {
+  float px, py, pw, ph;
+  float btn_y, btn_w, btn_h;
+  float opt_in_x, opt_out_x;
+};
+
+telemetry_modal_layout get_telemetry_modal_layout() {
+  telemetry_modal_layout l{};
+  l.pw = sx(1000.0f);
+  l.ph = sy(680.0f);
+  l.px = (g_w - l.pw) * 0.5f;
+  l.py = (g_h - l.ph) * 0.5f;
+  l.btn_w = sx(220.0f);
+  l.btn_h = sy(48.0f);
+  const float gap = sx(28.0f);
+  const float total_w = 2.0f * l.btn_w + gap;
+  l.opt_in_x = l.px + (l.pw - total_w) * 0.5f;
+  l.opt_out_x = l.opt_in_x + l.btn_w + gap;
+  l.btn_y = l.py + l.ph - l.btn_h - sy(44.0f);
+  return l;
+}
+
+void draw_telemetry_modal() {
+  ID2D1SolidColorBrush* dim = nullptr;
+  g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.02f, 0.025f, 0.04f, 0.80f), &dim);
+  if (dim) {
+    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), dim);
+    dim->Release();
+  }
+
+  const telemetry_modal_layout l = get_telemetry_modal_layout();
+  draw_glass_card(l.px, l.py, l.pw, l.ph, 26.0f, false);
+  stroke_rrect(l.px, l.py, l.pw, l.ph, sc(26.0f), g_br_accent, sc(1.6f));
+
+  const float pad_x = sx(36.0f);
+  const float text_x = l.px + pad_x;
+  const float text_w = l.pw - 2.0f * pad_x;
+
+  text_out(g_f_h2, text_x, l.py + sy(24.0f), text_w, sy(34.0f),
+           L"Welcome to Tiramisu", g_br_white);
+  g_ctx->DrawLine({text_x, l.py + sy(66.0f)},
+                  {l.px + l.pw - pad_x, l.py + sy(66.0f)},
+                  g_br_border, sc(1.0f));
+
+  struct modal_section {
+    const wchar_t* header;
+    const wchar_t* body;
+    bool is_bullets;
+  };
+  static constexpr const wchar_t* k_intro =
+      L"Tiramisu is pre-alpha. It runs real PC games on your Xbox by translating "
+      L"Windows as they run \u2014 and it can only learn to run more games by "
+      L"seeing exactly where they break.";
+  static constexpr modal_section k_sections[] = {
+      {L"WHY THIS IS NEEDED",
+       L"Every game uses Windows differently, and we can't test them all. When a "
+       L"game crashes or won't start on your console, that failure points straight "
+       L"at the piece Tiramisu is missing. Your reports are how those pieces get "
+       L"found \u2014 and fixed for everyone.",
+       false},
+      {L"WHAT'S SENT \u2014 ONLY IF YOU OPT IN",
+       L"  \u2022  The game name, and how far its launch got\n"
+       L"  \u2022  The crash code, where it crashed, and a short backtrace\n"
+       L"  \u2022  Windows, graphics, and audio functions the game needed that Tiramisu doesn't have yet\n"
+       L"  \u2022  Imports and libraries that failed to load, and graphics errors\n"
+       L"  \u2022  Your console model (Series X / S, One X / S, One), OS build, and the Tiramisu settings in use\n"
+       L"  \u2022  How long the game ran, and memory use at the time",
+       true},
+      {L"WHAT'S NEVER SENT",
+       L"  \u2022  No gamertag, account, or console serial \u2014 nothing that identifies you\n"
+       L"  \u2022  No game files, saves, screenshots, or full logs\n"
+       L"  \u2022  Every report carries a random ID the app made up \u2014 it is not tied to you or your console",
+       true},
+      {L"YOU'RE IN CONTROL",
+       L"Choose now and this screen never appears again. You can turn reporting on "
+       L"or off at any time in Settings \u2014 on this console or in the web dashboard. "
+       L"Turning it off also deletes any reports still waiting to be sent.",
+       false},
+  };
+
+  const float body_top = l.py + sy(80.0f);
+  const float body_max_y = l.btn_y - sy(14.0f);
+  const float avail_h = std::max(0.0f, body_max_y - body_top);
+
+  auto measure_total_h = [&](IDWriteTextFormat* prose_fmt,
+                             IDWriteTextFormat* bullet_fmt, float sec_gap,
+                             float hdr_gap) -> float {
+    float total = measure_text_height(prose_fmt, k_intro, text_w);
+    for (const auto& s : k_sections) {
+      total += sec_gap;
+      total += measure_text_height(g_f_small, s.header, text_w);
+      total += hdr_gap;
+      total += measure_text_height(s.is_bullets ? bullet_fmt : prose_fmt,
+                                   s.body, text_w);
+    }
+    return total;
+  };
+
+  IDWriteTextFormat* prose_fmt = g_f_body;
+  IDWriteTextFormat* bullet_fmt = g_f_body;
+  float sec_gap = sy(12.0f);
+  float hdr_gap = sy(3.0f);
+  if (measure_total_h(prose_fmt, bullet_fmt, sec_gap, hdr_gap) > avail_h) {
+    bullet_fmt = g_f_small;
+  }
+  if (measure_total_h(prose_fmt, bullet_fmt, sec_gap, hdr_gap) > avail_h) {
+    sec_gap = sy(8.0f);
+    hdr_gap = sy(2.0f);
+  }
+  if (measure_total_h(prose_fmt, bullet_fmt, sec_gap, hdr_gap) > avail_h) {
+    prose_fmt = g_f_small;
+  }
+
+  float y = body_top;
+  const float intro_h = measure_text_height(prose_fmt, k_intro, text_w);
+  text_out(prose_fmt, text_x, y, text_w,
+           std::min(intro_h + sc(2.0f), std::max(0.0f, body_max_y - y)),
+           k_intro, g_br_sub);
+  y += intro_h + sec_gap;
+
+  for (const auto& s : k_sections) {
+    const float hdr_h = measure_text_height(g_f_small, s.header, text_w);
+    text_out(g_f_small, text_x, y, text_w,
+             std::min(hdr_h + sc(2.0f), std::max(0.0f, body_max_y - y)),
+             s.header, g_br_accent);
+    y += hdr_h + hdr_gap;
+
+    IDWriteTextFormat* blk_fmt = s.is_bullets ? bullet_fmt : prose_fmt;
+    const float blk_h = measure_text_height(blk_fmt, s.body, text_w);
+    text_out(blk_fmt, text_x, y, text_w,
+             std::min(blk_h + sc(2.0f), std::max(0.0f, body_max_y - y)),
+             s.body, g_br_sub);
+    y += blk_h + sec_gap;
+  }
+
+  auto draw_btn = [&](float bx, const wchar_t* label, int idx) {
+    const bool hov = ptr_in(bx, l.btn_y, l.btn_w, l.btn_h);
+    const bool sel = (g_telemetry_modal_sel == idx) || hov;
+    if (sel) {
+      draw_champagne_pill(bx, l.btn_y, l.btn_w, l.btn_h);
+      text_out_line(g_f_body, bx + sx(10.0f), l.btn_y, l.btn_w - sx(20.0f), l.btn_h,
+                    label, g_br_ink, DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+      fill_rrect(bx, l.btn_y, l.btn_w, l.btn_h, l.btn_h * 0.5f, g_br_glass2);
+      stroke_rrect(bx, l.btn_y, l.btn_w, l.btn_h, l.btn_h * 0.5f,
+                   g_br_border_hi, sc(1.2f));
+      text_out_line(g_f_body, bx + sx(10.0f), l.btn_y, l.btn_w - sx(20.0f), l.btn_h,
+                    label, g_br_white, DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+  };
+  draw_btn(l.opt_in_x, L"Opt in", 0);
+  draw_btn(l.opt_out_x, L"No thanks", 1);
+
+  text_out(g_f_small, text_x, l.py + l.ph - sy(34.0f), text_w, sy(24.0f),
+           g_controller_active
+               ? L"D-Pad Left/Right: Choose   \u00b7   (A) Confirm"
+               : L"Left/Right: Choose   \u00b7   Enter: Confirm",
+           g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER,
+           DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
 void draw_fps_overlay() {
@@ -2359,28 +3859,338 @@ void draw_vector_cursor() {
 // ============================================================================
 // PUBLIC API
 // ============================================================================
+static bool is_steam_qr_modal_active() {
+  const bool qr_active =
+      (g_qr_size > 0 && g_qr_text.find("s.team") != std::string::npos);
+  return (!g_steam_signed_in && g_steam_section == steam_section::library &&
+          !g_detail_open) ||
+         (g_steam_relink_modal && qr_active && !g_detail_open);
+}
+
 void ui_steam_nav_up() {
-  if (g_steam_selected > 0) {
-    --g_steam_selected;
-    ui_sfx_move();
+  if (g_steam_panel != steam_panel::none && !g_detail_open) {
+    steam_panel_move(0, -1);
+    return;
+  }
+  if (g_detail_open) {
+    if (g_detail_btn > 0) {
+      --g_detail_btn;
+      ui_sfx_move();
+    }
+    return;
+  }
+  if (is_steam_qr_modal_active() && g_steam_focus != steam_focus_zone::sidebar) return;
+  if (g_steam_focus == steam_focus_zone::sidebar) {
+    if (g_steam_sidebar_idx > 0) {
+      --g_steam_sidebar_idx;
+      if (g_steam_sidebar_idx <= 2) select_steam_section(g_steam_sidebar_idx);
+      ui_sfx_move();
+    }
+    return;
+  }
+  if (g_steam_section == steam_section::library) {
+    if (g_steam_selected >= 5) {
+      g_steam_selected -= 5;
+      ui_sfx_move();
+    }
+  } else if (g_steam_section == steam_section::store) {
+    if (g_store_row > 0) {
+      --g_store_row;
+      ui_sfx_move();
+    } else if (g_store_row == 0) {
+      g_store_row = -1;
+      ui_sfx_move();
+    }
+  } else if (g_steam_section == steam_section::downloads) {
+    if (g_dl_selected > 0) {
+      --g_dl_selected;
+      ui_sfx_move();
+    }
   }
 }
+
 void ui_steam_nav_down() {
-  if (g_steam_selected + 1 < (int)g_steam_items.size()) {
-    ++g_steam_selected;
+  if (g_steam_panel != steam_panel::none && !g_detail_open) {
+    steam_panel_move(0, 1);
+    return;
+  }
+  if (g_detail_open) {
+    if (g_detail_btn < 1) {
+      ++g_detail_btn;
+      ui_sfx_move();
+    }
+    return;
+  }
+  if (is_steam_qr_modal_active() && g_steam_focus != steam_focus_zone::sidebar) return;
+  if (g_steam_focus == steam_focus_zone::sidebar) {
+    const int max_idx = g_steam_signed_in ? steam_signout_row : steam_notifications_row;
+    if (g_steam_sidebar_idx < max_idx) {
+      ++g_steam_sidebar_idx;
+      if (g_steam_sidebar_idx <= 2) select_steam_section(g_steam_sidebar_idx);
+      ui_sfx_move();
+    }
+    return;
+  }
+  if (g_steam_section == steam_section::library) {
+    const int total = static_cast<int>(g_steam_library.size());
+    if (total > 0 && (g_steam_selected / 5) < ((total - 1) / 5)) {
+      g_steam_selected = std::min(total - 1, g_steam_selected + 5);
+      ui_sfx_move();
+    }
+  } else if (g_steam_section == steam_section::store) {
+    const int total = current_store_count();
+    if (g_store_row < 0 && total > 0) {
+      g_store_row = 0;
+      ui_sfx_move();
+    } else if (g_store_row >= 0 && g_store_row + 1 < total) {
+      ++g_store_row;
+      ui_sfx_move();
+    }
+  } else if (g_steam_section == steam_section::downloads) {
+    const int total = static_cast<int>(get_active_steam_downloads().size());
+    if (g_dl_selected + 1 < total) {
+      ++g_dl_selected;
+      ui_sfx_move();
+    }
+  }
+}
+
+void ui_steam_nav_left() {
+  if (g_steam_panel != steam_panel::none && !g_detail_open) {
+    steam_panel_move(-1, 0);
+    return;
+  }
+  if (g_detail_open) {
+    if (g_detail_btn > 0) {
+      --g_detail_btn;
+      ui_sfx_move();
+    }
+    return;
+  }
+  if (g_steam_focus == steam_focus_zone::sidebar) return;
+  if (g_steam_section == steam_section::library) {
+    if (g_steam_library.empty() || (g_steam_selected % 5) == 0) {
+      g_steam_focus = steam_focus_zone::sidebar;
+      g_steam_sidebar_idx = 0;
+      ui_sfx_move();
+    } else {
+      --g_steam_selected;
+      ui_sfx_move();
+    }
+  } else if (g_steam_section == steam_section::store) {
+    if (g_store_row < 0 && g_store_category > 0) {
+      --g_store_category;
+      ensure_store_category_loaded(g_store_category, false);
+      ui_sfx_move();
+    } else {
+      g_steam_focus = steam_focus_zone::sidebar;
+      g_steam_sidebar_idx = 1;
+      ui_sfx_move();
+    }
+  } else if (g_steam_section == steam_section::downloads) {
+    g_steam_focus = steam_focus_zone::sidebar;
+    g_steam_sidebar_idx = 2;
     ui_sfx_move();
   }
 }
+
+void ui_steam_nav_right() {
+  if (g_steam_panel != steam_panel::none && !g_detail_open) {
+    steam_panel_move(1, 0);
+    return;
+  }
+  if (g_detail_open) {
+    if (g_detail_btn < 1) {
+      ++g_detail_btn;
+      ui_sfx_move();
+    }
+    return;
+  }
+  if (is_steam_qr_modal_active() && g_steam_focus != steam_focus_zone::sidebar) return;
+  if (g_steam_focus == steam_focus_zone::sidebar) {
+    if (g_steam_sidebar_idx <= 2) {
+      select_steam_section(g_steam_sidebar_idx);
+      g_steam_focus = steam_focus_zone::content;
+      if (g_steam_section == steam_section::store &&
+          current_store_count() == 0) {
+        g_store_row = -1;
+      }
+      ui_sfx_move();
+    }
+    return;
+  }
+  if (g_steam_section == steam_section::library) {
+    if (g_steam_selected + 1 < static_cast<int>(g_steam_library.size())) {
+      ++g_steam_selected;
+      ui_sfx_move();
+    }
+  } else if (g_steam_section == steam_section::store) {
+    if (g_store_row < 0 && g_store_category < 2) {
+      ++g_store_category;
+      ensure_store_category_loaded(g_store_category, false);
+      ui_sfx_move();
+    }
+  }
+}
+
+bool ui_steam_back() {
+  if (g_detail_open) {
+    if (g_detail_buy_qr) {
+      g_detail_buy_qr = false;
+      g_detail_btn = 0;
+      ui_sfx_back();
+      return true;
+    }
+    g_detail_open = false;
+    g_steam_focus = steam_focus_zone::content;
+    ui_sfx_back();
+    return true;
+  }
+  if (g_steam_panel != steam_panel::none) {
+    g_steam_panel = steam_panel::none;
+    g_search_editing = false;
+    g_steam_focus = steam_focus_zone::sidebar;
+    ui_sfx_back();
+    return true;
+  }
+  if (g_steam_relink_modal) {
+    g_steam_relink_modal = false;
+    ui_sfx_back();
+    return true;
+  }
+  return false;
+}
+
+ui_click ui_steam_activate() {
+  if (g_detail_open) {
+    if (g_detail_btn == 1) {
+      ui_steam_back();
+      return {ui_click_type::none, 0};
+    }
+    if (g_detail_buy_qr) {
+      return {ui_click_type::steam_refresh, 0};
+    }
+    const bool owned_in_lib = std::any_of(
+        g_steam_library.begin(), g_steam_library.end(),
+        [](const ui_steam_item& it) {
+          return it.app_id == g_detail_app_id && g_detail_app_id != 0;
+        });
+    if (owned_in_lib || !g_detail_from_store) {
+      return {ui_click_type::steam_action, static_cast<int>(g_detail_app_id)};
+    }
+    g_detail_buy_qr = true;
+    g_detail_btn = 0;
+    ui_sfx_confirm();
+    return {ui_click_type::none, 0};
+  }
+  if (g_steam_panel != steam_panel::none) {
+    if (steam_social_can_link()) return steam_social_open_link();
+    activate_steam_panel();
+    return {ui_click_type::none, 0};
+  }
+  if (is_steam_qr_modal_active() && g_steam_focus != steam_focus_zone::sidebar) {
+    return {ui_click_type::steam_qr, 0};
+  }
+  if (g_steam_focus == steam_focus_zone::sidebar) {
+    if (g_steam_sidebar_idx == steam_relink_row && g_steam_signed_in) {
+      g_steam_relink_modal = true;
+      return {ui_click_type::steam_qr, 0};
+    }
+    if (g_steam_sidebar_idx == steam_signout_row && g_steam_signed_in) {
+      return {ui_click_type::steam_sign_out, 0};
+    }
+    if (g_steam_sidebar_idx >= steam_search_row && g_steam_sidebar_idx <= steam_notifications_row) {
+      open_steam_panel(g_steam_sidebar_idx);
+      return {ui_click_type::none, 0};
+    }
+    select_steam_section(g_steam_sidebar_idx);
+    g_steam_focus = steam_focus_zone::content;
+    if (g_steam_section == steam_section::store &&
+        current_store_count() == 0) {
+      g_store_row = -1;
+    }
+    ui_sfx_confirm();
+    return {ui_click_type::none, 0};
+  }
+  if (g_steam_section == steam_section::library) {
+    if (!g_steam_library.empty() && g_steam_selected >= 0 &&
+        g_steam_selected < static_cast<int>(g_steam_library.size())) {
+      open_steam_detail_from_library(g_steam_library[g_steam_selected]);
+    }
+    return {ui_click_type::none, 0};
+  }
+  if (g_steam_section == steam_section::store) {
+    if (g_store_row < 0) {
+      bool retry = false;
+      int cnt = 0;
+      {
+        std::lock_guard<std::mutex> lk(g_store_mu);
+        const auto& c = g_store_cats[g_store_category];
+        retry = !c.loading && !c.loaded;
+        cnt = static_cast<int>(c.items.size());
+      }
+      if (retry) {
+        ensure_store_category_loaded(g_store_category, true);
+      } else if (cnt > 0) {
+        g_store_row = 0;
+        ui_sfx_move();
+      }
+      return {ui_click_type::none, 0};
+    }
+    steam_store_item picked;
+    bool have = false;
+    {
+      std::lock_guard<std::mutex> lk(g_store_mu);
+      const auto& items = g_store_cats[g_store_category].items;
+      if (g_store_row >= 0 && g_store_row < static_cast<int>(items.size())) {
+        picked = items[g_store_row];
+        have = true;
+      }
+    }
+    if (have) {
+      sync_store_item_with_library(picked);
+      open_steam_detail_from_store(picked);
+    }
+    return {ui_click_type::none, 0};
+  }
+  if (g_steam_section == steam_section::downloads) {
+    const auto dls = get_active_steam_downloads();
+    if (!dls.empty() && g_dl_selected >= 0 &&
+        g_dl_selected < static_cast<int>(dls.size())) {
+      return {ui_click_type::steam_action,
+              static_cast<int>(dls[g_dl_selected].app_id)};
+    }
+  }
+  return {ui_click_type::none, 0};
+}
+
 unsigned ui_steam_selected_app() {
-  return g_steam_selected >= 0 && g_steam_selected < static_cast<int>(g_steam_items.size())
-             ? g_steam_items[g_steam_selected].app_id : 0;
+  if (g_detail_open) return g_detail_app_id;
+  if (g_steam_section == steam_section::downloads) {
+    const auto dls = get_active_steam_downloads();
+    if (g_dl_selected >= 0 && g_dl_selected < static_cast<int>(dls.size())) {
+      return dls[g_dl_selected].app_id;
+    }
+    return 0;
+  }
+  if (g_steam_section == steam_section::store) {
+    std::lock_guard<std::mutex> lk(g_store_mu);
+    const auto& items = g_store_cats[g_store_category].items;
+    if (g_store_row >= 0 && g_store_row < static_cast<int>(items.size())) {
+      return items[g_store_row].app_id;
+    }
+    return 0;
+  }
+  return g_steam_selected >= 0 &&
+                 g_steam_selected < static_cast<int>(g_steam_library.size())
+             ? g_steam_library[g_steam_selected].app_id
+             : 0;
 }
 
 void ui_steam_cycle_filter(int direction) {
-  const unsigned selected_app = ui_steam_selected_app();
-  g_steam_filter = (g_steam_filter + direction + 3) % 3;
-  g_steam_selected = 0;
-  filter_steam_items(selected_app);
+  const int next = (static_cast<int>(g_steam_section) + direction + 3) % 3;
+  g_steam_sidebar_idx = next;
+  select_steam_section(next);
   ui_sfx_move();
 }
 
@@ -2390,21 +4200,66 @@ void ui_set_steam_account(bool signed_in, uint64_t steamid64,
   g_steam_id64 = steamid64;
   g_steam_persona = std::move(persona);
   g_steam_status_line = std::move(status_line);
+  if (!signed_in && g_steam_sidebar_idx >= steam_relink_row) g_steam_sidebar_idx = 0;
 }
 
 void ui_set_steam_items(const std::vector<ui_steam_item>& items) {
-  const unsigned selected_app = ui_steam_selected_app();
+  const unsigned selected_app =
+      (g_steam_selected >= 0 &&
+       g_steam_selected < static_cast<int>(g_steam_library.size()))
+          ? g_steam_library[g_steam_selected].app_id
+          : 0;
   g_steam_library = items;
   g_steam_installed = std::count_if(items.begin(), items.end(),
       [](const auto& item) { return item.installed; });
   g_steam_downloading = std::count_if(items.begin(), items.end(),
       [](const auto& item) { return item.downloading || item.queued; });
-  filter_steam_items(selected_app);
+  const auto selected = std::find_if(g_steam_library.begin(), g_steam_library.end(),
+      [selected_app](const auto& item) { return item.app_id == selected_app; });
+  if (selected != g_steam_library.end()) {
+    g_steam_selected = static_cast<int>(selected - g_steam_library.begin());
+  } else {
+    g_steam_selected = std::clamp(
+        g_steam_selected, 0,
+        std::max(0, static_cast<int>(g_steam_library.size()) - 1));
+  }
+  const int dl_cnt = static_cast<int>(g_steam_downloading);
+  g_dl_selected = std::clamp(g_dl_selected, 0, std::max(0, dl_cnt - 1));
 }
 
 void ui_set_steam_friends(const std::vector<ui_steam_friend>& friends) {
   g_steam_friends = friends;
 }
+
+void ui_set_steam_social(std::wstring status, bool friends_loaded, bool needs_relink,
+                         std::vector<std::wstring> notifications) {
+  g_social_status = std::move(status);
+  g_social_friends_loaded = friends_loaded;
+  g_social_needs_relink = needs_relink;
+  g_social_notifications = std::move(notifications);
+}
+
+bool ui_steam_search_typing() {
+  return g_screen == UI_STEAM && g_steam_panel == steam_panel::search &&
+         g_search_editing && !g_detail_open;
+}
+void ui_steam_search_append(uint32_t cp) {
+  if (cp < 32 || cp == 0x7f || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff ||
+      g_search_text.size() >= 70) return;
+  if (cp > 0xffff) {
+    cp -= 0x10000;
+    g_search_text.push_back(wchar_t(0xd800 + (cp >> 10)));
+    cp = 0xdc00 + (cp & 0x3ff);
+  }
+  g_search_text.push_back(wchar_t(cp));
+}
+void ui_steam_search_erase() {
+  if (g_search_text.empty()) return;
+  const wchar_t last = g_search_text.back();
+  g_search_text.pop_back();
+  if (last >= 0xdc00 && last <= 0xdfff && !g_search_text.empty()) g_search_text.pop_back();
+}
+void ui_steam_search_submit() { submit_steam_search(); }
 
 void ui_set_steam_achievements(const std::vector<ui_steam_ach>& achs) {
   g_steam_achs = achs;
@@ -2511,6 +4366,10 @@ void ui_set_tools(const std::vector<ui_tool_item>& tools, int selected,
   g_tool_result = std::move(last_result);
 }
 
+void ui_set_tools_title(std::wstring title) {
+  g_tools_title = title.empty() ? L"Console Tools" : std::move(title);
+}
+
 void ui_tools_nav_up() {
   if (g_tool_selected > 0) {
     --g_tool_selected;
@@ -2532,6 +4391,20 @@ void ui_log_scroll(int delta) {
 }
 
 void ui_set_delete_confirm(int game_index) { g_delete_confirm_idx = game_index; }
+
+void ui_set_telemetry_modal(bool visible) {
+  g_telemetry_modal = visible;
+  if (visible) g_telemetry_modal_sel = 0;
+}
+bool ui_telemetry_modal_visible() { return g_telemetry_modal; }
+void ui_telemetry_modal_select(int index) {
+  const int clamped = std::clamp(index, 0, 1);
+  if (g_telemetry_modal_sel != clamped) {
+    g_telemetry_modal_sel = clamped;
+    ui_sfx_move();
+  }
+}
+int ui_telemetry_modal_selected() { return g_telemetry_modal_sel; }
 
 int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
              void* dwrite_factory_v, void* d2d_device_v, void* swapchain_v) {
@@ -2569,10 +4442,28 @@ int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
   create_brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.38f), &g_br_border_hi);
   create_brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f), &g_br_pill_bg);
   create_brush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.62f), &g_br_shadow);
+  create_brush(D2D1::ColorF(0.03f, 0.035f, 0.05f, 0.58f), &g_br_scrim);
+  create_brush(D2D1::ColorF(0.03f, 0.035f, 0.05f, 0.82f), &g_br_scrim_deep);
   create_brush(D2D1::ColorF(0.208f, 0.780f, 0.349f, 1.0f), &g_br_xbox_a);
   create_brush(D2D1::ColorF(0.898f, 0.282f, 0.302f, 1.0f), &g_br_xbox_b);
   create_brush(D2D1::ColorF(0.169f, 0.541f, 1.000f, 1.0f), &g_br_xbox_x);
   create_brush(D2D1::ColorF(0.961f, 0.718f, 0.000f, 1.0f), &g_br_xbox_y);
+
+  // Steam's Room hardcoded palette (never overridden by theme presets)
+  create_brush(D2D1::ColorF(23.0f / 255.0f, 32.0f / 255.0f, 46.0f / 255.0f, 0.92f), &g_br_stm_panel);
+  create_brush(D2D1::ColorF(32.0f / 255.0f, 45.0f / 255.0f, 64.0f / 255.0f, 0.96f), &g_br_stm_panel_hi);
+  create_brush(D2D1::ColorF(102.0f / 255.0f, 192.0f / 255.0f, 244.0f / 255.0f, 0.25f), &g_br_stm_border);
+  create_brush(D2D1::ColorF(26.0f / 255.0f, 159.0f / 255.0f, 1.0f, 1.0f), &g_br_stm_blue);
+  create_brush(D2D1::ColorF(102.0f / 255.0f, 192.0f / 255.0f, 244.0f / 255.0f, 1.0f), &g_br_stm_blue_hi);
+  create_brush(D2D1::ColorF(26.0f / 255.0f, 159.0f / 255.0f, 1.0f, 0.18f), &g_br_stm_blue_dim);
+  create_brush(D2D1::ColorF(76.0f / 255.0f, 107.0f / 255.0f, 34.0f / 255.0f, 1.0f), &g_br_stm_green_bg);
+  create_brush(D2D1::ColorF(164.0f / 255.0f, 208.0f / 255.0f, 7.0f / 255.0f, 1.0f), &g_br_stm_green_txt);
+  create_brush(D2D1::ColorF(0.298f, 0.851f, 0.392f, 1.0f), &g_br_stm_online);
+  create_brush(D2D1::ColorF(143.0f / 255.0f, 152.0f / 255.0f, 160.0f / 255.0f, 1.0f), &g_br_stm_gray);
+  create_brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &g_br_stm_white);
+  create_brush(D2D1::ColorF(10.0f / 255.0f, 16.0f / 255.0f, 23.0f / 255.0f, 0.76f), &g_br_stm_scrim);
+  create_brush(D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 34.0f / 255.0f, 0.85f), &g_br_stm_track);
+  create_brush(D2D1::ColorF(0.780f, 0.240f, 0.255f, 1.0f), &g_br_stm_danger);
 
   auto create_font = [&](DWRITE_FONT_WEIGHT weight, float size, IDWriteTextFormat** format) {
     if (SUCCEEDED(hr))
@@ -2596,6 +4487,7 @@ int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
     ui_shutdown();
     return hr;
   }
+  ui_apply_theme_if_dirty();
 
   // Upload embedded Tiramisu mascot badge bitmap (avatar_bear.png)
   D2D1_BITMAP_PROPERTIES mp = D2D1::BitmapProperties(
@@ -2607,6 +4499,9 @@ int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
 }
 
 void ui_shutdown() {
+  g_applied_theme = -1;
+  g_applied_bg_style = -1;
+  g_applied_bg_brightness = -1;
   for (auto& kv : g_cover_bmps) {
     if (kv.second.bmp) kv.second.bmp->Release();
   }
@@ -2615,6 +4510,10 @@ void ui_shutdown() {
     if (kv.second.bmp) kv.second.bmp->Release();
   }
   g_hero_bmps.clear();
+  for (auto& kv : g_portrait_bmps) {
+    if (kv.second.bmp) kv.second.bmp->Release();
+  }
+  g_portrait_bmps.clear();
   auto rel = [](auto*& p) {
     if (p) { p->Release(); p = nullptr; }
   };
@@ -2623,7 +4522,13 @@ void ui_shutdown() {
   rel(g_br_white); rel(g_br_accent); rel(g_br_accent2); rel(g_br_ink);
   rel(g_br_sub); rel(g_br_dim); rel(g_br_glass); rel(g_br_glass2);
   rel(g_br_border); rel(g_br_border_hi); rel(g_br_pill_bg); rel(g_br_shadow);
+  rel(g_br_scrim); rel(g_br_scrim_deep);
   rel(g_br_xbox_a); rel(g_br_xbox_b); rel(g_br_xbox_x); rel(g_br_xbox_y);
+  rel(g_br_stm_panel); rel(g_br_stm_panel_hi); rel(g_br_stm_border);
+  rel(g_br_stm_blue); rel(g_br_stm_blue_hi); rel(g_br_stm_blue_dim);
+  rel(g_br_stm_green_bg); rel(g_br_stm_green_txt); rel(g_br_stm_online);
+  rel(g_br_stm_gray); rel(g_br_stm_white); rel(g_br_stm_scrim);
+  rel(g_br_stm_track); rel(g_br_stm_danger);
   rel(g_f_hero); rel(g_f_hero_md); rel(g_f_stat); rel(g_f_h2); rel(g_f_nav);
   rel(g_f_body); rel(g_f_small); rel(g_f_mono); rel(g_f_btn);
   rel(g_cursor_shape);
@@ -2663,7 +4568,62 @@ void ui_set_transfer(std::wstring url, std::wstring status) {
   g_transfer_url.swap(url);
   g_transfer_status.swap(status);
 }
+void ui_motion_confirm(int x, int y) {
+  ripple_time = 0;
+  ripple_x = x < 0 ? motion::pointer_x : std::clamp(x / g_w, 0.f, 1.f);
+  ripple_y = y < 0 ? motion::pointer_y : std::clamp(y / g_h, 0.f, 1.f);
+}
+void ui_motion_click(int x, int y) {
+  auto& ed = motion::editor;
+  float u = x / sx(1), v = y / sy(1);
+  if (ed.tab == 0 && v >= 626 && v <= 756 && u >= 40 && u < 40 + 5 * 157) {
+    int i = int((u - 40) / 157);
+    if (u - 40 - i * 157 <= 145) {
+      ed.cursor = motion::gallery_start(motion::session.draft.effect) + i;
+      ed.activate(1, true);
+    }
+    return;
+  }
+  if (v >= tab_y && v < tab_y + 38 && u >= panel_x + 15 && u < panel_x + 535) {
+    ed.select_tab(int((u - panel_x - 15) / 104));
+    return;
+  }
+  if (v >= 636 && v <= 678) {
+    if (u >= panel_x + 22 && u < panel_x + 260) {
+      ed.cursor = int(ed.rows().size()) - 2;
+      ed.activate(1, true);
+    }
+    if (u >= panel_x + 272 && u <= panel_x + 510)
+      motion::session.cancel();
+    return;
+  }
+  if (u < panel_x + 18 || u > panel_x + panel_w - 18 || v < row_y || v >= row_y + 7 * row_h)
+    return;
+  int i = ed.first() + int((v - row_y) / row_h);
+  if (i < int(ed.rows().size())) {
+    ed.cursor = i;
+    ed.activate(u < panel_x + panel_w * .5f ? -1 : 1, true);
+  }
+}
 void ui_set_screen(ui_screen s) {
+  if (s != UI_SETTINGS)
+    motion::session.cancel();
+  if (s != UI_STEAM) {
+    g_steam_panel = steam_panel::none;
+    g_search_editing = false;
+    g_detail_open = false;
+    g_steam_relink_modal = false;
+  }
+  if (s != g_screen) {
+    bool shared =
+        (g_screen == UI_SHELF && s == UI_LIBRARY) || (g_screen == UI_LIBRARY && s == UI_SHELF);
+    morphing_art = shared && motion::enabled(motion::morph) && last_art.right > last_art.left;
+    moving_art_key = g_hero_cur_key;
+    leaving_art = last_art;
+    entering_art = {};
+    last_art = {};
+    tab_morph = {0, 0};
+  }
   if (g_screen != s) {
     g_screen = s;
     g_tab_t = 0.0f;
@@ -2673,6 +4633,12 @@ void ui_set_screen(ui_screen s) {
 void ui_set_quick_menu(bool visible) {
   g_quick_menu = visible;
   g_screen = visible ? UI_QUICKMENU : UI_SHELF;
+}
+void ui_set_running_game(bool running, const std::wstring& name) {
+  g_island_guest_running = running;
+  g_island_running_game = running ? name : std::wstring{};
+  if (running) g_session_start_ms = GetTickCount64();
+  g_overlay.set_guest_running(running);
 }
 void ui_set_fps(float fps) { g_fps = fps; }
 void ui_set_sysinfo(const std::wstring& info) { g_sysinfo = info; }
@@ -2719,6 +4685,18 @@ ui_click ui_hit_test(int x, int y) {
     }
     return {ui_click_type::none, 0};
   }
+  if (g_telemetry_modal) {
+    const telemetry_modal_layout l = get_telemetry_modal_layout();
+    if (hits(l.opt_in_x, l.btn_y, l.btn_w, l.btn_h)) {
+      g_telemetry_modal_sel = 0;
+      return {ui_click_type::telemetry_opt_in, 0};
+    }
+    if (hits(l.opt_out_x, l.btn_y, l.btn_w, l.btn_h)) {
+      g_telemetry_modal_sel = 1;
+      return {ui_click_type::telemetry_opt_out, 1};
+    }
+    return {ui_click_type::none, 0};
+  }
 
   // Top capsule nav bar tabs
   const nav_layout nl = get_nav_layout();
@@ -2727,21 +4705,21 @@ ui_click ui_hit_test(int x, int y) {
       return {ui_click_type::tab, i};
     }
   }
-  // Clicking Wi-Fi icon jumps to Tools/Transfer
-  if (hits(nl.wifi_cx - sc(26.0f), nl.wifi_cy - sc(26.0f), sc(52.0f), sc(52.0f))) {
+  // Clicking Wi-Fi icon inside the status island jumps to Tools/Transfer
+  if (hits(nl.wifi_hit_x, nl.wifi_hit_y, nl.wifi_hit_w, nl.wifi_hit_h)) {
     return {ui_click_type::open_transfer, 0};
   }
 
-  const float pad_x = sx(44.0f);
+  const home_columns cols = get_home_columns();
+  const float pad_x = cols.pad_x;
   const float top_y = sy(108.0f);
-  const float gap = sx(18.0f);
-  const float full_w = g_w - 2.0f * pad_x;
+  const float gap = cols.gap;
+  const float full_w = cols.full_w;
 
   if (g_screen == UI_SHELF) {
-    const float hero_w = full_w * 0.742f;
     const float hero_h = sy(368.0f);
-    const float right_x = pad_x + hero_w + gap;
-    const float right_w = full_w - hero_w - gap;
+    const float right_x = cols.right_x;
+    const float right_w = cols.right_w;
     const float card_h = (hero_h - gap) * 0.5f;
 
     // Right cards: Library -> tab 1, Storage -> Tools tab 3
@@ -2862,50 +4840,236 @@ ui_click ui_hit_test(int x, int y) {
     const float cw = (right_w - 2.0f * gpad - (cols - 1) * cgap) / (float)cols;
     const float ch = cw / 1.92f;
     const int vis_rows = std::max(1, (int)((grid_h - 2.0f * gpad + cgap) / (ch + cgap)));
-    const int start_row = std::max(0, (g_selected / cols) - vis_rows + 1);
+    const float scroll =
+        motion::enabled(motion::scrolling)
+            ? std::clamp(library_scroll.pos, 0.f,
+                         float(std::max(0, (int(g_games.size()) + cols - 1) / cols - vis_rows)))
+            : float(std::max(0, (g_selected / cols) - vis_rows + 1));
+    const int start_row = int(scroll);
     for (int i = start_row * cols; i < (int)g_games.size(); ++i) {
       const int r = (i / cols) - start_row, c = i % cols;
-      if (r >= vis_rows) break;
+      if (r > vis_rows)
+        break;
       const float cx = right_x + gpad + c * (cw + cgap);
-      const float cy = grid_y + gpad + r * (ch + cgap);
-      if (hits(cx, cy, cw, ch)) {
+      const float cy = grid_y + gpad + ((i / cols) - scroll) * (ch + cgap);
+      if (y >= grid_y + gpad - sc(4) && y < grid_y + grid_h && hits(cx, cy, cw, ch)) {
         return (i == g_selected) ? ui_click{ui_click_type::play, i}
                                  : ui_click{ui_click_type::select_game, i};
       }
     }
   } else if (g_screen == UI_STEAM) {
-    const float full_h = g_h - top_y - sy(54.0f);
-    const float left_w = full_w * 0.54f;
-    const float right_x = pad_x + left_w + gap;
-    const float right_w = full_w - left_w - gap;
-    const float filter_w = (left_w - sx(48.0f)) / 3;
-    for (int i = 0; i < 3; ++i) {
-      const float x = pad_x + sx(16.0f) + i * (filter_w + sx(8.0f));
-      if (hits(x, top_y + sy(62.0f), filter_w, sy(36.0f))) {
-        if (i != g_steam_filter) ui_steam_cycle_filter(i - g_steam_filter);
+    const steam_screen_layout l = get_steam_layout();
+    if (g_detail_open) {
+      if (hits(l.det_act_x, l.det_act_y, l.det_act_w, l.det_act_h)) {
+        g_detail_btn = 0;
+        if (g_detail_buy_qr) return {ui_click_type::steam_refresh, 0};
+        const bool owned_in_lib = std::any_of(
+            g_steam_library.begin(), g_steam_library.end(),
+            [](const ui_steam_item& it) {
+              return it.app_id == g_detail_app_id && g_detail_app_id != 0;
+            });
+        if (owned_in_lib || !g_detail_from_store) {
+          return {ui_click_type::steam_action,
+                  static_cast<int>(g_detail_app_id)};
+        }
+        g_detail_buy_qr = true;
+        g_detail_btn = 0;
+        ui_sfx_confirm();
         return {ui_click_type::select_steam, 0};
       }
+      if (hits(l.det_back_x, l.det_back_y, l.det_back_w, l.det_back_h)) {
+        ui_steam_back();
+        return {ui_click_type::select_steam, 0};
+      }
+      if (!hits(l.det_x, l.det_y, l.det_w, l.det_h)) {
+        g_detail_buy_qr = false;
+        g_detail_open = false;
+        g_steam_focus = steam_focus_zone::content;
+        ui_sfx_back();
+        return {ui_click_type::select_steam, 0};
+      }
+      return {ui_click_type::none, 0};
     }
-    const float list_y0 = top_y + sy(112.0f);
-    const float row_h = sy(68.0f);
-    const int max_vis = std::max(1, (int)((full_h - sy(128.0f)) / row_h));
-    int start = ((int)g_steam_items.size() > max_vis)
-                    ? std::clamp(g_steam_selected - max_vis / 2, 0,
-                                 (int)g_steam_items.size() - max_vis)
-                    : 0;
-    for (int i = start; i < (int)g_steam_items.size() && (i - start) < max_vis; ++i) {
-      const float ry = list_y0 + (i - start) * row_h;
-      if (hits(pad_x + sx(16.0f), ry, left_w - sx(32.0f), row_h - sy(8.0f))) {
-        g_steam_selected = i;
+
+    if (g_steam_panel != steam_panel::none) {
+      if (hits(l.cnt_x+l.cnt_w-sx(122),l.cnt_y+sy(12),sx(102),sy(34))) {
+        ui_steam_back();
+        return {ui_click_type::none, 0};
+      }
+      if (steam_social_can_link() &&
+          hits(l.cnt_x+sx(20),l.cnt_y+sy(116),sx(212),sy(42)))
+        return steam_social_open_link();
+      if (g_steam_panel == steam_panel::search && hits(l.cnt_x,l.cnt_y,l.cnt_w,l.cnt_h)) {
+        if (hits(l.cnt_x+sx(20),l.cnt_y+sy(62),l.cnt_w-sx(40),sy(44))) {
+          g_search_editing = true;
+          g_panel_row = 0;
+        } else if (g_search_editing) {
+          for (int i=0; i<=search_key_go; ++i) {
+            const auto key=steam_search_key_rect(l,i);
+            if (hits(key.x,key.y,key.w,key.h)) {
+              g_panel_row=i;
+              steam_search_press_key(i);
+              break;
+            }
+          }
+        } else {
+          const auto items=steam_search_items();
+          const int first=steam_panel_first(int(items.size()));
+          for (int i=first; i<int(items.size()) && i-first<steam_panel_visible_rows; ++i) {
+            if (hits(l.cnt_x+sx(20),steam_panel_row_y(l,i-first),l.cnt_w-sx(40),sy(49))) {
+              g_panel_row=i;
+              activate_steam_panel();
+              break;
+            }
+          }
+        }
+        return {ui_click_type::none, 0};
+      }
+    }
+
+    // Sidebar section & utility rows
+    const float ax = l.sb_x + l.sb_pad;
+    for (int i=steam_search_row; i<=steam_notifications_row; ++i) {
+      if (hits(ax,steam_panel_sidebar_y(l,i),l.sb_inner_w,sy(42))) {
+        open_steam_panel(i);
+        return {ui_click_type::none, 0};
+      }
+    }
+    for (int i = 0; i < 3; ++i) {
+      const float ry = l.nav_y0 + i * (l.nav_h + l.nav_gap);
+      if (hits(ax, ry, l.sb_inner_w, l.nav_h)) {
+        g_steam_sidebar_idx = i;
+        g_steam_focus = steam_focus_zone::sidebar;
+        g_steam_panel = steam_panel::none;
+        g_search_editing = false;
+        select_steam_section(i);
+        ui_sfx_move();
         return {ui_click_type::select_steam, i};
       }
     }
-    if (hits(right_x + sx(24.0f), top_y + sy(104.0f), right_w - sx(48.0f), sy(48.0f))) {
-      return {ui_click_type::steam_action, g_steam_selected};
+    if (g_steam_signed_in) {
+      if (hits(ax, l.relink_y, l.sb_inner_w, l.util_h)) {
+        g_steam_sidebar_idx = steam_relink_row;
+        g_steam_panel = steam_panel::none;
+        g_steam_focus = steam_focus_zone::sidebar;
+        g_steam_relink_modal = true;
+        return {ui_click_type::steam_qr, 0};
+      }
+      if (hits(ax, l.signout_y, l.sb_inner_w, l.util_h)) {
+        g_steam_sidebar_idx = steam_signout_row;
+        g_steam_panel = steam_panel::none;
+        g_steam_focus = steam_focus_zone::sidebar;
+        return {ui_click_type::steam_sign_out, 0};
+      }
     }
-    if (!(g_qr_size > 0 && g_qr_text.find("s.team") != std::string::npos) &&
-        hits(right_x + sx(24.0f), top_y + full_h - sy(74.0f), right_w - sx(48.0f), sy(46.0f))) {
-      return {ui_click_type::steam_qr, 0};
+
+    if (g_steam_panel != steam_panel::none) return {ui_click_type::none, 0};
+
+    const bool qr_active =
+        (g_qr_size > 0 && g_qr_text.find("s.team") != std::string::npos);
+    const bool show_signin_panel =
+        (!g_steam_signed_in && g_steam_section == steam_section::library) ||
+        (g_steam_relink_modal && qr_active);
+    if (show_signin_panel) {
+      if (!qr_active &&
+          hits(l.qr_retry_x, l.qr_retry_y, l.qr_retry_w, l.qr_retry_h)) {
+        return {ui_click_type::steam_qr, 0};
+      }
+      if (g_steam_relink_modal &&
+          !hits(l.qr_panel_x, l.qr_panel_y, l.qr_panel_w, l.qr_panel_h)) {
+        g_steam_relink_modal = false;
+        ui_sfx_back();
+        return {ui_click_type::select_steam, 0};
+      }
+      return {ui_click_type::none, 0};
+    }
+
+    if (g_steam_section == steam_section::library) {
+      const int total = static_cast<int>(g_steam_library.size());
+      const int sel_clamped =
+          total > 0 ? std::clamp(g_steam_selected, 0, total - 1) : 0;
+      const int total_rows = (total + l.lib_cols - 1) / l.lib_cols;
+      const int sel_row = sel_clamped / l.lib_cols;
+      const int start_row = (total_rows > l.lib_vis_rows)
+                                ? std::clamp(sel_row - l.lib_vis_rows + 1, 0,
+                                             total_rows - l.lib_vis_rows)
+                                : 0;
+      for (int i = start_row * l.lib_cols; i < total; ++i) {
+        const int r = (i / l.lib_cols) - start_row;
+        const int c = i % l.lib_cols;
+        if (r >= l.lib_vis_rows) break;
+        const float cx = l.cnt_x + c * (l.lib_card_w + l.lib_gap);
+        const float cy = l.cnt_y + r * l.lib_row_pitch;
+        if (hits(cx, cy, l.lib_card_w, l.lib_card_h + l.lib_label_h)) {
+          g_steam_selected = i;
+          open_steam_detail_from_library(g_steam_library[i]);
+          return {ui_click_type::select_steam, i};
+        }
+      }
+    } else if (g_steam_section == steam_section::store) {
+      for (int i = 0; i < 3; ++i) {
+        const float fx = l.cnt_x + i * (l.chip_w + l.chip_gap);
+        if (hits(fx, l.chip_y, l.chip_w, l.chip_h)) {
+          const bool retry = (i == g_store_category);
+          g_store_category = i;
+          g_store_row = -1;
+          g_steam_focus = steam_focus_zone::content;
+          ensure_store_category_loaded(i, retry);
+          ui_sfx_move();
+          return {ui_click_type::select_steam, i};
+        }
+      }
+      std::vector<steam_store_item> items;
+      {
+        std::lock_guard<std::mutex> lk(g_store_mu);
+        items = g_store_cats[g_store_category].items;
+      }
+      const int total = static_cast<int>(items.size());
+      const int sel_clamped =
+          total > 0 ? std::clamp(g_store_row, 0, total - 1) : 0;
+      const int start_row =
+          (total > l.store_vis_rows)
+              ? std::clamp(sel_clamped - l.store_vis_rows / 2, 0,
+                           total - l.store_vis_rows)
+              : 0;
+      for (int i = start_row; i < total && (i - start_row) < l.store_vis_rows;
+           ++i) {
+        const float ry = l.store_y0 + (i - start_row) * l.store_pitch;
+        if (hits(l.cnt_x, ry, l.cnt_w, l.store_row_h)) {
+          g_store_row = i;
+          auto si = items[i];
+          sync_store_item_with_library(si);
+          open_steam_detail_from_store(si);
+          return {ui_click_type::select_steam, i};
+        }
+      }
+    } else {
+      const auto dls = get_active_steam_downloads();
+      const int total = static_cast<int>(dls.size());
+      const int sel_clamped =
+          total > 0 ? std::clamp(g_dl_selected, 0, total - 1) : 0;
+      const int start_row =
+          (total > l.dl_vis_rows)
+              ? std::clamp(sel_clamped - l.dl_vis_rows / 2, 0,
+                           total - l.dl_vis_rows)
+              : 0;
+      for (int i = start_row; i < total && (i - start_row) < l.dl_vis_rows;
+           ++i) {
+        const float ry = l.dl_y0 + (i - start_row) * l.dl_pitch;
+        const float btn_x = l.cnt_x + l.cnt_w - sx(18.0f) - l.dl_cancel_w;
+        const float btn_y = ry + (l.dl_row_h - l.dl_cancel_h) * 0.5f;
+        if (hits(btn_x, btn_y, l.dl_cancel_w, l.dl_cancel_h)) {
+          g_dl_selected = i;
+          g_steam_focus = steam_focus_zone::content;
+          return {ui_click_type::steam_action, static_cast<int>(dls[i].app_id)};
+        }
+        if (hits(l.cnt_x, ry, l.cnt_w, l.dl_row_h)) {
+          g_dl_selected = i;
+          g_steam_focus = steam_focus_zone::content;
+          ui_sfx_move();
+          return {ui_click_type::select_steam, i};
+        }
+      }
     }
   } else if (g_screen == UI_TOOLS) {
     const float left_w = full_w * 0.42f;
@@ -2956,7 +5120,309 @@ ui_click ui_hit_test(int x, int y) {
   return {ui_click_type::none, 0};
 }
 
+#ifdef TRT_DASHBOARD_MOTION_VISUAL_TEST
+#include "../../tests/dashboard_motion_visual.inl"
+#endif
+// ===========================================================================
+// In-game overlay menu (F9 / View+Menu / POST /api/overlay).
+//
+// Rendering model: the overlay is composited into the guest's backbuffer
+// from the Present hook (ui_overlay_composite, called by bridge_d3d after
+// the host prepare step has the guest frame in the backbuffer), so it
+// tracks the game's own frame rate with zero extra presents. If the guest
+// stops presenting (paused/menu-parked), the main loop keeps the menu
+// alive at a throttled rate through ui_overlay_composite_fallback. Both
+// paths serialize on g_overlay_draw_mu and share overlay_draw_locked().
+// The guest is never suspended; input isolation lives in trt (input.cpp).
+// ===========================================================================
+
+struct overlay_layout {
+  float px, py, pw, ph, row_x, row_y0, row_w, row_h;
+  int first_row;  // switch-game scroll window
+  int vis_rows;   // switch-game visible rows
+};
+
+static overlay_layout get_overlay_layout() {
+  overlay_layout L{};
+  L.pw = sx(900.0f);
+  float ph = sy(392.0f);
+  if (g_overlay.page == overlay_page::steam) ph = sy(430.0f);
+  if (g_overlay.page == overlay_page::switch_game) ph = sy(560.0f);
+  const float max_ph = g_h - sy(36.0f);
+  if (ph > max_ph) ph = max_ph;
+  L.ph = ph;
+  L.px = (g_w - L.pw) * 0.5f;
+  L.py = (g_h - L.ph) * 0.5f;
+  L.row_x = L.px + sx(24.0f);
+  L.row_w = L.pw - sx(48.0f);
+  L.row_y0 = L.py + sy(106.0f);
+  L.row_h = sy(56.0f);
+  L.vis_rows = 7;
+  const int n = (int)g_games.size();
+  int first = g_overlay.game_sel - 3;
+  if (first < 0) first = 0;
+  const int max_first = n > L.vis_rows ? n - L.vis_rows : 0;
+  if (first > max_first) first = max_first;
+  L.first_row = first;
+  return L;
+}
+
+static void draw_overlay() {
+  const ULONGLONG now = GetTickCount64();
+  float t = 1.0f;
+  if (g_overlay_open_ms)
+    t = std::clamp((float)(now - g_overlay_open_ms) / 160.0f, 0.0f, 1.0f);
+  const overlay_layout L = get_overlay_layout();
+
+  // Scrim over the live guest frame (alpha follows the open animation).
+  ID2D1SolidColorBrush* dim = nullptr;
+  g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.03f, 0.03f, 0.05f, 0.66f * t),
+                               &dim);
+  if (dim) {
+    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), dim);
+    dim->Release();
+  }
+  const float scale = 0.96f + 0.04f * t;
+  g_ctx->SetTransform(D2D1::Matrix3x2F::Scale(D2D1::SizeF(scale, scale),
+                                              D2D1::Point2F(g_w * 0.5f, g_h * 0.5f)));
+
+  draw_glass_card(L.px, L.py, L.pw, L.ph, 26.0f, false);
+  stroke_rrect(L.px, L.py, L.pw, L.ph, sc(26.0f), g_br_accent, sc(1.6f));
+
+  // Header: game name (left), guest FPS (right), session clock (subline).
+  const std::wstring gname =
+      g_island_running_game.empty() ? std::wstring(L"Game") : g_island_running_game;
+  text_out(g_f_h2, L.px + sx(28.0f), L.py + sy(18.0f), L.pw * 0.62f, sy(36.0f),
+           gname.c_str(), g_br_white);
+  const float fps = g_overlay_fps > 0.5f
+                        ? g_overlay_fps
+                        : (g_fps > 0.5f ? g_fps : 60.0f);
+  wchar_t perf[64];
+  swprintf(perf, 64, L"%.0f FPS", fps);
+  text_out(g_f_nav, L.px + L.pw - sx(228.0f), L.py + sy(22.0f), sx(200.0f),
+           sy(30.0f), perf, g_br_accent, DWRITE_TEXT_ALIGNMENT_TRAILING);
+  const ULONGLONG secs =
+      g_session_start_ms ? (now - g_session_start_ms) / 1000 : 0;
+  wchar_t sub[96];
+  swprintf(sub, 96, L"TIRAMISU OVERLAY  -  Session %llu:%02llu", secs / 60,
+           secs % 60);
+  text_out(g_f_small, L.px + sx(28.0f), L.py + sy(56.0f), L.pw - sx(56.0f),
+           sy(22.0f), sub, g_br_accent);
+  g_ctx->DrawLine({L.px + sx(28.0f), L.py + sy(90.0f)},
+                  {L.px + L.pw - sx(28.0f), L.py + sy(90.0f)}, g_br_border,
+                  sc(1.0f));
+
+  auto draw_row = [&](int slot, const wchar_t* label, bool selected,
+                      bool chevron) {
+    const float ry = L.row_y0 + slot * L.row_h;
+    const float rh = L.row_h - sy(8.0f);
+    if (selected) {
+      draw_champagne_pill(L.row_x, ry, L.row_w, rh);
+      text_out(g_f_body, L.row_x + sx(20.0f), ry, L.row_w - sx(40.0f), rh,
+               label, g_br_ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      if (chevron)
+        text_out(g_f_nav, L.row_x + sx(20.0f), ry, L.row_w - sx(40.0f), rh,
+                 L">", g_br_ink, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+      fill_rrect(L.row_x, ry, L.row_w, rh, rh * 0.5f, g_br_pill_bg);
+      text_out(g_f_body, L.row_x + sx(20.0f), ry, L.row_w - sx(40.0f), rh,
+               label, g_br_sub, DWRITE_TEXT_ALIGNMENT_LEADING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      if (chevron)
+        text_out(g_f_nav, L.row_x + sx(20.0f), ry, L.row_w - sx(40.0f), rh,
+                 L">", g_br_dim, DWRITE_TEXT_ALIGNMENT_TRAILING,
+                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+  };
+
+  if (g_overlay.page == overlay_page::root) {
+    static const wchar_t* k_labels[overlay_state::k_root_items] = {
+        L"Resume", L"Switch Game", L"Steam", L"Tiramisu Home"};
+    for (int i = 0; i < overlay_state::k_root_items; ++i)
+      draw_row(i, k_labels[i], g_overlay.root_sel == i, i == 1 || i == 2);
+  } else if (g_overlay.page == overlay_page::switch_game) {
+    const int n = (int)g_games.size();
+    if (n == 0) {
+      text_out(g_f_body, L.row_x + sx(20.0f), L.row_y0, L.row_w - sx(40.0f),
+               sy(30.0f), L"No games on the shelf", g_br_sub);
+    }
+    for (int j = 0; j < L.vis_rows && L.first_row + j < n; ++j) {
+      const int gi = L.first_row + j;
+      draw_row(j, g_games[(size_t)gi].name.c_str(),
+               g_overlay.game_sel == gi, false);
+    }
+  } else {  // steam page: read-only account summary
+    float y = L.row_y0;
+    const float tx = L.row_x + sx(20.0f);
+    const float tw = L.row_w - sx(40.0f);
+    if (g_steam_signed_in) {
+      wchar_t who[160];
+      swprintf(who, 160, L"Signed in as %s",
+               g_steam_persona.empty() ? L"Steam user" : g_steam_persona.c_str());
+      text_out(g_f_body, tx, y, tw, sy(30.0f), who, g_br_white);
+      y += sy(38.0f);
+      wchar_t lib[96];
+      swprintf(lib, 96, L"Library - %d games", (int)g_steam_library.size());
+      text_out(g_f_small, tx, y, tw, sy(24.0f), lib, g_br_sub);
+      y += sy(44.0f);
+      const auto dls = get_active_steam_downloads();
+      if (dls.empty()) {
+        text_out(g_f_small, tx, y, tw, sy(24.0f), L"No active downloads",
+                 g_br_dim);
+      } else {
+        int shown = 0;
+        for (const auto& dl : dls) {
+          if (shown++ >= 3) break;
+          text_out(g_f_small, tx, y, tw, sy(22.0f), dl.title.c_str(),
+                   g_br_white);
+          const float pct = std::clamp(dl.download_pct, 0.0f, 1.0f);
+          fill_rrect(tx, y + sy(24.0f), tw, sy(10.0f), sy(5.0f), g_br_pill_bg);
+          if (pct > 0.001f)
+            fill_rrect(tx, y + sy(24.0f), tw * pct, sy(10.0f), sy(5.0f),
+                       g_br_accent);
+          y += sy(48.0f);
+        }
+      }
+    } else {
+      text_out(g_f_body, tx, y, tw, sy(30.0f), L"Not signed in", g_br_white);
+      y += sy(38.0f);
+      text_out(g_f_small, tx, y, tw, sy(48.0f),
+               L"Sign in from the Steam tab to see your account, library and "
+               L"downloads here.",
+               g_br_dim);
+    }
+  }
+
+  text_out(g_f_small, L.px, L.py + L.ph - sy(38.0f), L.pw, sy(22.0f),
+           L"F9 or View+Menu to close  -  B / Esc: Back", g_br_dim,
+           DWRITE_TEXT_ALIGNMENT_CENTER);
+  g_ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+// Caller holds g_overlay_draw_mu. Same D2D frame shape as ui_render():
+// bind backbuffer 0, draw, restore the previous target.
+static void overlay_draw_locked() {
+  const ULONGLONG now = GetTickCount64();
+  g_overlay_last_draw_ms = now;
+  // Guest FPS from the composite cadence (one composite per guest present).
+  ++g_overlay_frames;
+  if (!g_overlay_fps_ms) g_overlay_fps_ms = now;
+  if (now - g_overlay_fps_ms >= 500 && now > g_overlay_fps_ms) {
+    g_overlay_fps =
+        g_overlay_frames * 1000.0f / (float)(now - g_overlay_fps_ms);
+    g_overlay_frames = 0;
+    g_overlay_fps_ms = now;
+  }
+  ID2D1Image* old_target = nullptr;
+  g_ctx->GetTarget(&old_target);
+  ID2D1Bitmap1* bmp = nullptr;
+  IDXGISurface* surf = nullptr;
+  if (SUCCEEDED(g_swap->GetBuffer(0, __uuidof(IDXGISurface), (void**)&surf))) {
+    D2D1_BITMAP_PROPERTIES1 bp{};
+    bp.pixelFormat = {DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE};
+    bp.bitmapOptions =
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+    bp.dpiX = 96.0f;
+    bp.dpiY = 96.0f;
+    if (SUCCEEDED(g_ctx->CreateBitmapFromDxgiSurface(surf, &bp, &bmp)) && bmp) {
+      g_ctx->SetTarget(bmp);
+      g_ctx->BeginDraw();
+      draw_overlay();
+      draw_toast_overlay();
+      draw_vector_cursor();
+      g_ctx->EndDraw();
+      bmp->Release();
+    }
+    surf->Release();
+    g_ctx->SetTarget(old_target);
+  }
+  if (old_target) old_target->Release();
+}
+
+void ui_overlay_set_open(bool open) {
+  if (open) {
+    if (g_overlay.open_menu()) {
+      g_overlay_open_ms = GetTickCount64();
+      g_overlay_fps_ms = 0;
+      g_overlay_frames = 0;
+      g_overlay_fps = 0.0f;
+      g_overlay.set_game_count((int)g_games.size());
+    }
+  } else {
+    g_overlay.close();
+  }
+}
+
+bool ui_overlay_is_open() { return g_overlay.open; }
+
+void ui_overlay_nav(int delta) { g_overlay.nav(delta); }
+
+overlay_action ui_overlay_activate() { return g_overlay.activate(); }
+
+bool ui_overlay_back() {
+  if (!g_overlay.open) return false;
+  return g_overlay.back();
+}
+
+std::string ui_overlay_selected_game_key() {
+  const int i = g_overlay.game_sel;
+  if (i < 0 || i >= (int)g_games.size()) return {};
+  return g_games[(size_t)i].key_utf8;
+}
+
+overlay_action ui_overlay_click(int x, int y) {
+  if (!g_overlay.open) return overlay_action::none;
+  const overlay_layout L = get_overlay_layout();
+  auto hits = [x, y](float l, float t, float w, float h) {
+    return x >= l && y >= t && x < l + w && y < t + h;
+  };
+  if (g_overlay.page == overlay_page::root) {
+    for (int i = 0; i < overlay_state::k_root_items; ++i) {
+      const float ry = L.row_y0 + i * L.row_h;
+      if (hits(L.row_x, ry, L.row_w, L.row_h - sy(8.0f))) {
+        g_overlay.root_sel = i;
+        return g_overlay.activate();
+      }
+    }
+  } else if (g_overlay.page == overlay_page::switch_game) {
+    const int n = (int)g_games.size();
+    for (int j = 0; j < L.vis_rows && L.first_row + j < n; ++j) {
+      const float ry = L.row_y0 + j * L.row_h;
+      if (hits(L.row_x, ry, L.row_w, L.row_h - sy(8.0f))) {
+        g_overlay.game_sel = L.first_row + j;
+        return g_overlay.activate();
+      }
+    }
+  }
+  return overlay_action::none;
+}
+
+// Present-hook path: runs on the guest thread right after the host prepare
+// step has the guest frame in the backbuffer, before the real Present.
+void ui_overlay_composite() {
+  if (!g_overlay.open || !g_ctx || !g_swap) return;
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
+  if (!g_overlay.open) return;
+  overlay_draw_locked();
+}
+
+// Main-loop path for guests that stop presenting while the menu is open.
+void ui_overlay_composite_fallback() {
+  if (!g_overlay.open || !g_ctx || !g_swap) return;
+  if (GetTickCount64() - g_overlay_last_draw_ms < 66) return;
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
+  if (!g_overlay.open) return;
+  if (GetTickCount64() - g_overlay_last_draw_ms < 66) return;
+  overlay_draw_locked();
+}
+
 void ui_render() {
+#ifdef TRT_DASHBOARD_MOTION_VISUAL_TEST
+  if (g_ctx && g_swap && !g_quick_menu)
+    compare_dashboard_interactions();
+#endif
   if (!g_ctx || !g_swap) return;
   const ULONGLONG now_ms = GetTickCount64();
   const float dt = (g_last_frame_ms != 0 && now_ms > g_last_frame_ms)
@@ -2964,8 +5430,23 @@ void ui_render() {
                                     0.001f, 0.05f)
                        : 0.016f;
   g_last_frame_ms = now_ms;
+  motion::delta = dt;
+  ripple_time += dt;
+  if (g_controller_active) {
+    motion::pointer_x = (g_screen == UI_SHELF || g_screen == UI_LIBRARY)
+                            ? (.125f + .25f * (std::max(0, g_selected) % 4))
+                            : (.1f + .2f * std::min(4, int(g_screen)));
+    motion::pointer_y = g_screen == UI_LIBRARY ? .69f : .42f;
+  } else {
+    motion::pointer_x = std::clamp(g_ptr_x / g_w, 0.f, 1.f);
+    motion::pointer_y = std::clamp(g_ptr_y / g_h, 0.f, 1.f);
+  }
+  if (motion::enabled(motion::morph))
+    tab_morph.step(1.f, dt, motion::session.current());
   g_anim_time += dt;
-  if (g_hero_xfade_t < 1.0f) {
+  if (motion::reduced()) {
+    g_hero_xfade_t = 1.0f;
+  } else if (g_hero_xfade_t < 1.0f) {
     g_hero_xfade_t = std::min(1.0f, g_hero_xfade_t + dt / 0.34f);
   }
   if (g_toast_ttl > 0.0f) {
@@ -3025,43 +5506,61 @@ void ui_render() {
     // Draw dashboard underneath whenever boot animation isn't 100% opaque
     // (gives a silky 0.45s crossfade dissolve straight into the choreographed entrance!)
     if (!boot_active || bop < 0.995f) {
+      ui_apply_theme_if_dirty();
       if (g_screen == UI_QUICKMENU) {
         draw_quick_menu();
+        draw_toast_overlay();
       } else {
-        draw_ambient_background();
-        draw_top_navigation();
-        switch (g_screen) {
-          case UI_SHELF:
-            draw_home_screen();
-            break;
-          case UI_LIBRARY: {
-            anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f,
-                             g_w * 0.5f, g_h * 0.5f);
-            if (tab_a.visible) draw_library_screen();
-            break;
-          }
-          case UI_STEAM: {
-            anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f,
-                             g_w * 0.5f, g_h * 0.5f);
-            if (tab_a.visible) draw_steam_screen();
-            break;
-          }
-          case UI_TOOLS: {
-            anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f,
-                             g_w * 0.5f, g_h * 0.5f);
-            if (tab_a.visible) draw_tools_screen();
-            break;
-          }
-          case UI_SETTINGS: {
-            anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f,
-                             g_w * 0.5f, g_h * 0.5f);
-            if (tab_a.visible) draw_settings_screen();
-            break;
-          }
-          default:
-            draw_home_screen();
-            break;
+        if (g_screen == UI_STEAM) {
+          draw_steam_background();
+        } else {
+          draw_ambient_background();
         }
+        draw_top_navigation();
+        {
+          page_blur reveal;
+          float scale = motion::enabled(motion::morph) ? .94f + .06f * tab_morph.pos : 1.f;
+          motion_transform panelMorph(
+              D2D1::Matrix3x2F::Scale(scale, scale, {g_w * .5f, g_h * .5f}));
+          switch (g_screen) {
+            case UI_SHELF:
+              draw_home_screen();
+              break;
+            case UI_LIBRARY: {
+              anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f, g_w * 0.5f,
+                               g_h * 0.5f);
+              if (tab_a.visible)
+                draw_library_screen();
+              break;
+            }
+            case UI_STEAM: {
+              anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f, g_w * 0.5f,
+                               g_h * 0.5f);
+              if (tab_a.visible)
+                draw_steam_screen();
+              break;
+            }
+            case UI_TOOLS: {
+              anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f, g_w * 0.5f,
+                               g_h * 0.5f);
+              if (tab_a.visible)
+                draw_tools_screen();
+              break;
+            }
+            case UI_SETTINGS: {
+              anim_scope tab_a(g_tab_t, 0.00f, 0.38f, 0.0f, sy(22.0f), 0.985f, g_w * 0.5f,
+                               g_h * 0.5f);
+              if (tab_a.visible)
+                draw_settings_screen();
+              break;
+            }
+            default:
+              draw_home_screen();
+              break;
+          }
+        }
+        draw_shared_art();
+        draw_motion_overlay();
         {
           anim_scope ov_a(g_intro_t, 0.45f, 0.35f, 0.0f, sy(14.0f));
           if (ov_a.visible) {
@@ -3070,6 +5569,7 @@ void ui_render() {
           }
         }
         draw_toast_overlay();
+        if (g_telemetry_modal) draw_telemetry_modal();
       }
       if (!boot_active) draw_vector_cursor();
     }
@@ -3097,7 +5597,14 @@ void ui_render() {
       }
     }
 
-    g_ctx->EndDraw();
+    const auto drawn = g_ctx->EndDraw();
+    static HRESULT last_draw = S_OK;
+    if (FAILED(drawn) && drawn != last_draw) {
+      char line[120];
+      snprintf(line, sizeof(line), "dashboard: D2D EndDraw failed (0x%08lx)", (unsigned long)drawn);
+      log_line(line);
+    }
+    last_draw = drawn;
     bmp->Release();
     surf->Release();
     g_ctx->SetTarget(old_target);

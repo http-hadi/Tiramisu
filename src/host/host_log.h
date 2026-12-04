@@ -12,6 +12,8 @@ namespace longan {
 // resolve LocalState once and open the log file (append). Returns the
 // LocalState directory (UTF-8) for later use (drive_c mount), empty on fail.
 std::string log_open(const std::string& package_path);
+// The LocalState directory log_open resolved (empty before log_open).
+const std::string& log_local_state();
 void log_line(const char* line);
 // Read the last bytes of the on-disk log (tiramisu.log) — evidence that
 // survives a crash. Returns the byte count written to out (0 = no file).

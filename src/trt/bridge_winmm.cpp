@@ -43,6 +43,17 @@ extern "C" unsigned int __stdcall timeEndPeriod(unsigned int uPeriod);
 
 namespace {
 
+#define WINMM_LOG_UNIMPL_ONCE()                                         \
+  do {                                                                  \
+    static std::atomic<bool> s_winmm_unimpl_logged{false};              \
+    if (!s_winmm_unimpl_logged.exchange(true, std::memory_order_relaxed)) { \
+      char uline[128];                                                  \
+      snprintf(uline, sizeof(uline), "winmm: %s called (unimplemented)", \
+               __func__);                                               \
+      trt_core_log(uline);                                              \
+    }                                                                   \
+  } while (0)
+
 // timeGetTime: ms since boot, wrapping at 2^32 like Windows.
 u32 now_ms() {
   struct timespec ts;
@@ -311,6 +322,7 @@ u32 TRT_GUEST_ABI trt_joyConfigChanged(u32 dwFlags) {
 // the device" (MCIERR_INVALID_DEVICE_NAME = 263) visibly rather than crash ----
 
 u32 TRT_GUEST_ABI trt_mciSendStringW(const u16* cmd, u16* ret, u32 ret_len, void*) {
+  WINMM_LOG_UNIMPL_ONCE();
   char line[192];
   char u8[96];
   size_t n = 0;
@@ -324,11 +336,13 @@ u32 TRT_GUEST_ABI trt_mciSendStringW(const u16* cmd, u16* ret, u32 ret_len, void
 }
 
 u32 TRT_GUEST_ABI trt_mciSendCommandA(u32 dev, u32 msg, u64 p1, u64 p2) {
+  WINMM_LOG_UNIMPL_ONCE();
   (void)dev; (void)msg; (void)p1; (void)p2;
   return 263;  // MCIERR_INVALID_DEVICE_NAME
 }
 
 u32 TRT_GUEST_ABI trt_mciSendCommandW(u32 dev, u32 msg, u64 p1, u64 p2) {
+  WINMM_LOG_UNIMPL_ONCE();
   (void)dev; (void)msg; (void)p1; (void)p2;
   return 263;  // MCIERR_INVALID_DEVICE_NAME
 }
@@ -349,6 +363,7 @@ u32 TRT_GUEST_ABI trt_GetProfileStringW(const u16* app, const u16* key,
 }
 
 u32 TRT_GUEST_ABI trt_PlaySoundW(const u16* name, void*, u32 flags) {
+  WINMM_LOG_UNIMPL_ONCE();
   char line[128];
   snprintf(line, sizeof(line), "winmm: PlaySoundW(flags=%u) -> no legacy audio, ignored", flags);
   trt_core_log(line);
@@ -590,7 +605,7 @@ u32 TRT_GUEST_ABI trt_waveOutPrepareHeader(u64 hwo, void* hdr, u32 cb) {
 // waveOutMessage: device-specific driver message. With no legacy wave
 // devices there is no driver to receive it — MMSYSERR_BADDEVICEID (4),
 // the API's own named failure, same as the rest of the waveOut surface.
-u32 TRT_GUEST_ABI trt_waveOutMessage(u64, u32, u64, u64) { return 4; }
+u32 TRT_GUEST_ABI trt_waveOutMessage(u64, u32, u64, u64) { WINMM_LOG_UNIMPL_ONCE(); return 4; }
 u32 TRT_GUEST_ABI trt_waveOutBreakLoop(u64 hwo) {
   return hwo == kWaveOutHandle ? 0 : 4;
 }
@@ -612,24 +627,28 @@ u32 TRT_GUEST_ABI trt_waveOutGetVolume(u64 dev, u32* vol) {
 }
 // waveInMessage / waveOutMessage twins; GetErrorText* answer "no such
 // error for an invalid device" with the API's own bad-device code.
-u32 TRT_GUEST_ABI trt_waveInMessage(u64, u32, u64, u64) { return 4; }
+u32 TRT_GUEST_ABI trt_waveInMessage(u64, u32, u64, u64) { WINMM_LOG_UNIMPL_ONCE(); return 4; }
 u32 TRT_GUEST_ABI trt_waveOutGetErrorTextW(u32 err, u16* buf, u32 len) {
+  WINMM_LOG_UNIMPL_ONCE();
   (void)err; (void)buf; (void)len;
   return 4;  // MMSYSERR_BADDEVICEID
 }
 u32 TRT_GUEST_ABI trt_waveInGetErrorTextW(u32 err, u16* buf, u32 len) {
+  WINMM_LOG_UNIMPL_ONCE();
   (void)err; (void)buf; (void)len;
   return 4;
 }
-u32 TRT_GUEST_ABI trt_midiInGetNumDevs(void) { return 0; }
+u32 TRT_GUEST_ABI trt_midiInGetNumDevs(void) { WINMM_LOG_UNIMPL_ONCE(); return 0; }
 u32 TRT_GUEST_ABI trt_midiInOpen(void** ph, u32 dev, u64 cb, u64 inst, u32 fl) {
+  WINMM_LOG_UNIMPL_ONCE();
   (void)dev; (void)cb; (void)inst; (void)fl;
   if (ph) *ph = nullptr;
   return 6;  // MMSYSERR_NODRIVER
 }
-u32 TRT_GUEST_ABI trt_midiInHandleOp(void*) { return 4; /*MMSYSERR_INVALHANDLE*/ }
-u32 TRT_GUEST_ABI trt_midiInGetDevCapsA(u64, void*, u32) { return 4; }
+u32 TRT_GUEST_ABI trt_midiInHandleOp(void*) { WINMM_LOG_UNIMPL_ONCE(); return 4; /*MMSYSERR_INVALHANDLE*/ }
+u32 TRT_GUEST_ABI trt_midiInGetDevCapsA(u64, void*, u32) { WINMM_LOG_UNIMPL_ONCE(); return 4; }
 u32 TRT_GUEST_ABI trt_midiInGetErrorTextA(u32 err, char* buf, u32 len) {
+  WINMM_LOG_UNIMPL_ONCE();
   (void)err;
   if (buf && len > 0) buf[0] = 0;
   return 8;  // MMSYSERR_BADERRNUM

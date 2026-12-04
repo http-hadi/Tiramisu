@@ -64,6 +64,8 @@ struct webxfer_state {
   std::string launch_name;
   bool launch_requested = false;
   bool stop_requested = false;
+  bool overlay_open = false;             // in-game overlay currently open
+  bool overlay_toggle_requested = false;  // POST /api/overlay latch
   bool rescan_requested = false;
   // Scoped rescan (item 4): the game dir that changed, or empty for a full
   // rescan (manual /api/rescan, or a change that spans games). Set by the
@@ -101,6 +103,8 @@ void webxfer_set_network_games_dir(const std::string& path);
 bool webxfer_find_game(const char* name, char* out_exe, size_t cap,
                        std::string* out_game_dir = nullptr);
 bool webxfer_poll_stop();
+bool webxfer_poll_overlay_toggle();
+void webxfer_set_overlay_open(bool open);
 // Consume a pending rescan request. The overload also returns the scoped
 // game dir (empty = full rescan). The no-arg form keeps the old contract
 // (used by tests and any caller that always rescans fully).

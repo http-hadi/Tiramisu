@@ -663,7 +663,7 @@ extern "C" const char* trt_errstr(int code) {
     case TRT_ERR_IMPORT: return "IMPORT (unresolvable symbol)";
     case TRT_ERR_TLS_BOUNDS: return "TLS_BOUNDS";
     case TRT_ERR_SEAL: return "SEAL (final protect failed)";
-    case TRT_ERR_DELAY_IMPORT: return "DELAY_IMPORT (delay-load directory not processed in v0)";
+    case TRT_ERR_DELAY_IMPORT: return "DELAY_IMPORT (delay-load bind failed: PE32 trap table full)";
     case TRT_ERR_MANAGED: return "MANAGED (.NET assembly: CLR header present, no .NET Framework CLR on console)";
     case TRT_ERR_MONO: return "MONO (Mono embedding failure; see trt_mono_last_error)";
     case TRT_ERR_PE32_EXECUTION: return "PE32_EXECUTION (see interpreter diagnostics)";
@@ -1067,7 +1067,7 @@ extern "C" int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
   if (dirs[TRT_PE_DIR_DELAY_IMPORT].virtual_address) {
     const u64 dd_va = dirs[TRT_PE_DIR_DELAY_IMPORT].virtual_address;
     const u64 dd_sz = dirs[TRT_PE_DIR_DELAY_IMPORT].size;
-    u32 n_delay_mods = 0, n_delay_bound = 0, n_delay_stub = 0;
+    u32 n_delay_mods = 0, n_delay_bound = 0, n_delay_stub = 0, n_delay_skipped = 0;
     for (u64 d = 0; d + sizeof(trt_delayload_descriptor) <= (dd_sz ? dd_sz : 4096);
          d += sizeof(trt_delayload_descriptor)) {
       if (dd_va + d + sizeof(trt_delayload_descriptor) > size_of_image) break;
@@ -1075,19 +1075,56 @@ extern "C" int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
           (const trt_delayload_descriptor*)(img.base + dd_va + d);
       if (!dd->name_rva && !dd->iat_rva) break;  // terminator
       const int rva_based = (dd->attributes & 1u) != 0;
-      // legacy descriptors store VAs: convert to RVAs
-      const u64 name_rva = rva_based ? dd->name_rva
-                                     : (u64)dd->name_rva - preferred;
-      const u64 iat_rva = rva_based ? dd->iat_rva : (u64)dd->iat_rva - preferred;
-      const u64 int_rva = rva_based ? dd->int_rva : (u64)dd->int_rva - preferred;
-      const u64 mod_rva = rva_based ? dd->module_handle_rva
-                                    : (u64)dd->module_handle_rva - preferred;
+      // attributes bit0 set: every field is an RVA. Clear (legacy VC6-era
+      // linkers): fields are VAs - the guest base (post-reloc) or the
+      // preferred base (no fixups cover them). Some linkers clear the bit
+      // yet still emit RVAs, so a raw value that is an in-image RVA below
+      // every possible VA base is accepted as one too.
+      auto to_rva = [&](u32 field) -> u64 {
+        if (rva_based) return field;
+        const u64 rg = (u64)field - (u64)(uintptr_t)img.base;
+        if (rg < size_of_image) return rg;
+        const u64 rp = (u64)field - preferred;
+        if (rp < size_of_image) return rp;
+        if (field < size_of_image && (u64)field < preferred) return field;
+        return rp;
+      };
+      const u64 name_rva = to_rva(dd->name_rva);
+      const u64 iat_rva = to_rva(dd->iat_rva);
+      const u64 int_rva = to_rva(dd->int_rva);
+      const u64 mod_rva = dd->module_handle_rva ? to_rva(dd->module_handle_rva) : 0;
       if (name_rva >= size_of_image || iat_rva >= size_of_image ||
-          int_rva >= size_of_image)
-        return fail(&img, be, TRT_ERR_DELAY_IMPORT, "delay descriptor out of image");
+          int_rva >= size_of_image) {
+        // Structurally unusable descriptor: name the fields, bind nothing,
+        // leave every slot of it untouched (the guest's own lazy helper
+        // still owns them) and keep loading - a delay import must never
+        // be what kills the whole load.
+        char bad[224];
+        snprintf(bad, sizeof(bad),
+                 "trt: DELAY descriptor #%u unusable (attr=%x name=%x iat=%x int=%x"
+                 " -> rva name=%llx iat=%llx int=%llx image=%llx); left to the"
+                 " guest's lazy delay-load helper",
+                 (unsigned)(d / sizeof(trt_delayload_descriptor)), dd->attributes, dd->name_rva, dd->iat_rva,
+                 dd->int_rva, (unsigned long long)name_rva,
+                 (unsigned long long)iat_rva, (unsigned long long)int_rva,
+                 (unsigned long long)size_of_image);
+        logf_be(be, bad);
+        ++n_delay_skipped;
+        continue;
+      }
       const char* mod_name = (const char*)(img.base + name_rva);
-      if (strnlen(mod_name, 256) == 256)
-        return fail(&img, be, TRT_ERR_DELAY_IMPORT, "delay dll name unterminated");
+      const u64 name_room = size_of_image - name_rva < 256 ? size_of_image - name_rva : 256;
+      if (memchr(mod_name, 0, (size_t)name_room) == nullptr) {
+        char bad[160];
+        snprintf(bad, sizeof(bad),
+                 "trt: DELAY descriptor #%u dll name unterminated (rva=%llx);"
+                 " left to the guest's lazy delay-load helper",
+                 (unsigned)(d / sizeof(trt_delayload_descriptor)),
+                 (unsigned long long)name_rva);
+        logf_be(be, bad);
+        ++n_delay_skipped;
+        continue;
+      }
       for (u64 t = 0;; t += 8) {
         if (int_rva + t + 8 > size_of_image || iat_rva + t + 8 > size_of_image)
           break;
@@ -1132,8 +1169,9 @@ extern "C" int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
       ++n_delay_mods;
     }
     char line[128];
-    snprintf(line, sizeof(line), "trt: delay imports modules=%u bound=%u stub=%u",
-             n_delay_mods, n_delay_bound, n_delay_stub);
+    snprintf(line, sizeof(line),
+             "trt: delay imports modules=%u bound=%u stub=%u skipped=%u",
+             n_delay_mods, n_delay_bound, n_delay_stub, n_delay_skipped);
     logf_be(be, line);
   }
 
@@ -1531,7 +1569,7 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
   if (dirs[TRT_PE_DIR_DELAY_IMPORT].virtual_address) {
     const u64 dd_va = dirs[TRT_PE_DIR_DELAY_IMPORT].virtual_address;
     const u64 dd_sz = dirs[TRT_PE_DIR_DELAY_IMPORT].size;
-    u32 n_delay_mods = 0, n_delay_bound = 0, n_delay_stub = 0;
+    u32 n_delay_mods = 0, n_delay_bound = 0, n_delay_stub = 0, n_delay_skipped = 0;
     for (u64 d = 0; d + sizeof(trt_delayload_descriptor) <= (dd_sz ? dd_sz : 4096);
          d += sizeof(trt_delayload_descriptor)) {
       if (dd_va + d + sizeof(trt_delayload_descriptor) > size_of_image) break;
@@ -1544,22 +1582,55 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
       // field, a preferred-base VA when they do not. Try the guest base
       // first, fall back to the preferred base; the bounds check below
       // rejects anything that lands outside the image either way.
+      // Some linkers clear attributes bit0 yet still emit RVAs: an in-image
+      // raw value below every possible VA base is accepted as an RVA.
       auto va_to_rva = [&](u32 field) -> u64 {
         if (rva_based) return field;
         const u64 rg = (u64)field - (u64)guest_base;
         if (rg < size_of_image) return rg;
-        return (u64)field - preferred;
+        const u64 rp = (u64)field - preferred;
+        if (rp < size_of_image) return rp;
+        if (field < size_of_image && (u64)field < preferred &&
+            (u64)field < (u64)guest_base)
+          return field;
+        return rp;
       };
       const u64 name_rva = va_to_rva(dd->name_rva);
       const u64 iat_rva = va_to_rva(dd->iat_rva);
       const u64 int_rva = va_to_rva(dd->int_rva);
-      const u64 mod_rva = va_to_rva(dd->module_handle_rva);
+      const u64 mod_rva = dd->module_handle_rva ? va_to_rva(dd->module_handle_rva) : 0;
       if (name_rva >= size_of_image || iat_rva >= size_of_image ||
-          int_rva >= size_of_image)
-        return fail_out(TRT_ERR_DELAY_IMPORT, "delay descriptor out of image");
+          int_rva >= size_of_image) {
+        // Structurally unusable descriptor: name the fields, bind nothing,
+        // leave every slot of it untouched (the guest's own lazy helper
+        // still owns them) and keep loading - a delay import must never
+        // be what kills the whole load.
+        char bad[224];
+        snprintf(bad, sizeof(bad),
+                 "trt: PE32 DELAY descriptor #%u unusable (attr=%x name=%x iat=%x"
+                 " int=%x -> rva name=%llx iat=%llx int=%llx image=%llx); left to"
+                 " the guest's lazy delay-load helper",
+                 (unsigned)(d / sizeof(trt_delayload_descriptor)), dd->attributes,
+                 dd->name_rva, dd->iat_rva, dd->int_rva,
+                 (unsigned long long)name_rva, (unsigned long long)iat_rva,
+                 (unsigned long long)int_rva, (unsigned long long)size_of_image);
+        logf_be(be, bad);
+        ++n_delay_skipped;
+        continue;
+      }
       const char* mod_name = (const char*)(img.base + name_rva);
-      if (strnlen(mod_name, 256) == 256)
-        return fail_out(TRT_ERR_DELAY_IMPORT, "delay dll name unterminated");
+      const u64 name_room = size_of_image - name_rva < 256 ? size_of_image - name_rva : 256;
+      if (memchr(mod_name, 0, (size_t)name_room) == nullptr) {
+        char bad[160];
+        snprintf(bad, sizeof(bad),
+                 "trt: PE32 DELAY descriptor #%u dll name unterminated (rva=%llx);"
+                 " left to the guest's lazy delay-load helper",
+                 (unsigned)(d / sizeof(trt_delayload_descriptor)),
+                 (unsigned long long)name_rva);
+        logf_be(be, bad);
+        ++n_delay_skipped;
+        continue;
+      }
       for (u64 t = 0;; t += 4) {
         if (int_rva + t + 4 > size_of_image || iat_rva + t + 4 > size_of_image)
           break;
@@ -1592,6 +1663,13 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
           if (pe32_trap_alloc(mod_name, sym_name, ordinal, nullptr, 1,
                               &slot) != 0)
             return fail_out(TRT_ERR_DELAY_IMPORT, "PE32 trap table full");
+          {
+            char gline[256];
+            snprintf(gline, sizeof(gline),
+                     "trt: PE32 DELAY import %s!%s is a NAMED GAP (stubbed)",
+                     mod_name, sym_name ? sym_name : "#ordinal");
+            logf_be(be, gline);
+          }
           memcpy(img.base + iat_rva + t, &slot, 4);
           ++img.pe32_trap_count;
           ++n_delay_stub;
@@ -1610,8 +1688,8 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
     }
     char line[128];
     snprintf(line, sizeof(line),
-             "trt: PE32 delay imports modules=%u bound=%u stub=%u",
-             n_delay_mods, n_delay_bound, n_delay_stub);
+             "trt: PE32 delay imports modules=%u bound=%u stub=%u skipped=%u",
+             n_delay_mods, n_delay_bound, n_delay_stub, n_delay_skipped);
     logf_be(be, line);
   }
 

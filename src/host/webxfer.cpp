@@ -27,6 +27,7 @@
 #include "mod_manager.h"
 #ifdef TIRAMISU_UWP_HOST
   #include "cover_art.h"
+  #include "telemetry.h"
   #include "../trt/bridge_d3d.h"
   #include "../trt/bridge_user32.h"
   #include "swapchain.h"
@@ -2381,6 +2382,41 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     respond(s, "200 OK", "application/json", out);
     return false;
   }
+  if (strcmp(method, "GET") == 0 && url_path == "/api/steam/search") {
+    const std::string q = trim_ws(query_param(query, "q"));
+    if (q.empty()) {
+      respond(s, "200 OK", "application/json", "{\"ok\":true,\"query\":\"\",\"items\":[]}");
+      return false;
+    }
+    std::vector<steam_store_item> items;
+    std::string err;
+    if (!steam_client_search_store(q, &items, &err)) {
+      const std::string body = "{\"ok\":false,\"error\":\"" +
+                               json_escape(err.empty() ? "Steam Store search failed" : err) +
+                               "\",\"items\":[]}";
+      respond(s, "502 Bad Gateway", "application/json", body);
+      return false;
+    }
+    std::string out = "{\"ok\":true,\"query\":\"" + json_escape(q) + "\",\"items\":[";
+    for (size_t i = 0; i < items.size(); ++i) {
+      if (i) out += ",";
+      const auto& item = items[i];
+      out += "{\"appid\":" + std::to_string(item.app_id) +
+             ",\"title\":\"" + json_escape(item.title) +
+             "\",\"price\":\"" + json_escape(item.price_str) +
+             "\",\"windows\":" + (item.windows ? "true" : "false") +
+             ",\"controller\":\"" + json_escape(item.controller_support) +
+             "\",\"owned\":" + (item.owned ? "true" : "false") +
+             ",\"installed\":" + (item.installed ? "true" : "false") +
+             ",\"downloading\":" + (item.downloading ? "true" : "false") +
+             ",\"queued\":" + (item.queued ? "true" : "false") +
+             ",\"pct\":" + std::to_string(item.download_pct) +
+             ",\"status\":\"" + json_escape(item.status_text) + "\"}";
+    }
+    out += "]}";
+    respond(s, "200 OK", "application/json", out);
+    return false;
+  }
   if (strcmp(method, "POST") == 0 &&
       (url_path.rfind("/api/steam/download/", 0) == 0 ||
        url_path.rfind("/api/steam/cancel/", 0) == 0)) {
@@ -2680,6 +2716,7 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     std::string download_phase;
     bool launch_requested = false;
     int ap_attempt = 0;
+    bool overlay_open = false;
     unsigned long long upload_done = 0, upload_total = 0;
     {
       std::lock_guard<std::mutex> lk(g_mu);
@@ -2702,6 +2739,7 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       ap_game = g_ap.game;
       ap_attempt = g_ap.attempt;
       ap_result = g_ap.result;
+      overlay_open = g.overlay_open;
       upload_done = g_upload_done.load();
       upload_total = g_upload_total.load();
     }
@@ -2739,6 +2777,7 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
              "\"last_launch_result\":\"%s\",\"last_launch_name\":\"%s\","
              "\"autopilot_game\":\"%s\",\"autopilot_attempt\":%d,"
              "\"autopilot_result\":\"%s\","
+             "\"overlay_open\":%s,"
              "\"control_code\":\"%s\","
              "\"upload_done\":%llu,\"upload_total\":%llu,"
              "\"download_phase\":\"%s\",\"download_done\":%llu,\"download_total\":%llu}",
@@ -2754,6 +2793,7 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
              json_escape(last_launch_result).c_str(),
              json_escape(last_launch_name).c_str(),
              json_escape(ap_game).c_str(), ap_attempt, ap_result.c_str(),
+             overlay_open ? "true" : "false",
              json_escape(ctrl_code).c_str(),
              upload_done, upload_total,
              json_escape(download_phase).c_str(),
@@ -2993,6 +3033,16 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     {
       std::lock_guard<std::mutex> lk(g_mu);
       g.stop_requested = true;
+    }
+    respond(s, "200 OK", "application/json", "{\"ok\":true}");
+    return false;
+  }
+  if (strcmp(method, "POST") == 0 && url_path == "/api/overlay") {
+    // Toggle the in-game overlay menu. The main loop polls the latch and
+    // performs the toggle on the UI thread; webxfer never touches ui.cpp.
+    {
+      std::lock_guard<std::mutex> lk(g_mu);
+      g.overlay_toggle_requested = true;
     }
     respond(s, "200 OK", "application/json", "{\"ok\":true}");
     return false;
@@ -3839,6 +3889,9 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       respond(s, "500 Server Error", "text/plain", "Could not save settings");
       return false;
     }
+#ifdef TIRAMISU_UWP_HOST
+    if (!st.crash_report) telemetry_purge_queue(g_local_state_dir);
+#endif
     const auto network_root = settings_get_global().network_games_root;
     webxfer_set_network_games_dir(network_root);
     if (network_root != previous_network_root) {
@@ -4295,6 +4348,18 @@ bool webxfer_poll_stop() {
   if (!g.stop_requested) return false;
   g.stop_requested = false;
   return true;
+}
+
+bool webxfer_poll_overlay_toggle() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  if (!g.overlay_toggle_requested) return false;
+  g.overlay_toggle_requested = false;
+  return true;
+}
+
+void webxfer_set_overlay_open(bool open) {
+  std::lock_guard<std::mutex> lk(g_mu);
+  g.overlay_open = open;
 }
 
 bool webxfer_poll_rescan(std::string* out_game) {

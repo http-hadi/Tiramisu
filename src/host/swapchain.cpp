@@ -26,6 +26,7 @@
 #include <dxgi1_6.h>
 
 #include "settings.h"
+#include "dashboard_motion_gpu.h"
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -35,6 +36,9 @@
 #pragma comment(lib, "d3dcompiler.lib")
 
 namespace longan {
+
+// ui.cpp: composites the in-game overlay into the backbuffer (Present hook).
+void ui_overlay_composite();
 
 namespace {
 winrt::com_ptr<IUnknown> g_window;
@@ -123,8 +127,14 @@ VSOut main(uint id : SV_VertexID) {
 const char* k_ps = R"(
 cbuffer BgParams : register(b0) {
   float4 uTimeRes; // x = time (sec), y = width, z = height, w = 0
+  float4 uTheme;   // xyz = tint RGB, w = style (0=Waves..7=Neon Grid)
+  float4 uMisc;    // x = brightness (0.5..1.0), yzw = unused
 };
 struct VSOut { float4 p : SV_POSITION; float2 uv : UV; };
+
+float bgHash(float2 p) {
+  return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453123);
+}
 
 // Compute one high-definition PSP XMB silk ribbon:
 // returns (translucent silk veil, razor-sharp luminous crest, caustic sheen)
@@ -159,49 +169,166 @@ float3 pspRibbon(float2 uv, float t, float baseY, float amp, float freq,
 float4 main(VSOut i) : SV_Target {
   float t = uTimeRes.x * 0.58;
   float2 uv = i.uv;
+  float3 col = float3(0.0, 0.0, 0.0);
 
-  // Neutral lifted studio matte-black gradient (black, NOT pitch-crushed dark black!)
-  float3 colTop = float3(0.058, 0.060, 0.066);  // #0F0F11 soft studio black
-  float3 colMid = float3(0.102, 0.106, 0.116);  // #1A1B1E elevated neutral charcoal
-  float3 colBot = float3(0.052, 0.054, 0.060);  // #0D0E0F matte obsidian
-  float midBand = exp(-pow((uv.y - 0.56) / 0.38, 2.0));
-  float3 col = lerp(lerp(colTop, colBot, uv.y), colMid, midBand);
+  if (uTheme.w < 0.5) {
+    // Neutral lifted studio matte-black gradient (black, NOT pitch-crushed dark black!)
+    float3 colTop = float3(0.058, 0.060, 0.066);  // #0F0F11 soft studio black
+    float3 colMid = float3(0.102, 0.106, 0.116);  // #1A1B1E elevated neutral charcoal
+    float3 colBot = float3(0.052, 0.054, 0.060);  // #0D0E0F matte obsidian
+    float midBand = exp(-pow((uv.y - 0.56) / 0.38, 2.0));
+    float3 canvas = lerp(lerp(colTop, colBot, uv.y), colMid, midBand);
 
-  // Subtle neutral silver studio key-light breathing behind the ribbons
-  float keyGlow = exp(-pow((uv.y - 0.58) / 0.26, 2.0)) *
-                  (0.78 + 0.22 * sin(uv.x * 3.14159 + t * 0.32));
-  col += float3(0.048, 0.050, 0.056) * keyGlow;
+    // Subtle neutral silver studio key-light breathing behind the ribbons
+    float keyGlow = exp(-pow((uv.y - 0.58) / 0.26, 2.0)) *
+                    (0.78 + 0.22 * sin(uv.x * 3.14159 + t * 0.32));
+    canvas += float3(0.048, 0.050, 0.056) * keyGlow;
+    canvas = lerp(canvas, uTheme.rgb * 0.03, 0.22);
 
-  // Ribbon 1 (Deep background atmospheric mist — cool neutral silver)
-  float3 w1 = pspRibbon(uv, t, 0.44, 0.080, 0.62, 0.36, 0.3, 0.19);
-  col += float3(0.28, 0.29, 0.32) * w1.x * 0.28;
-  col += float3(0.62, 0.64, 0.68) * w1.y * 0.16;
+    float3 rib = float3(0.0, 0.0, 0.0);
 
-  // Ribbon 2 (Upper-mid drifting silk — brushed titanium-silver)
-  float3 w2 = pspRibbon(uv, t, 0.53, 0.088, 0.78, -0.48, 1.9, 0.15);
-  col += float3(0.38, 0.39, 0.42) * w2.x * 0.32;
-  col += float3(0.82, 0.84, 0.87) * w2.y * 0.28;
+    // Ribbon 1 (Deep background atmospheric mist — cool neutral silver)
+    float3 w1 = pspRibbon(uv, t, 0.44, 0.080, 0.62, 0.36, 0.3, 0.19);
+    rib += float3(0.28, 0.29, 0.32) * w1.x * 0.28;
+    rib += float3(0.62, 0.64, 0.68) * w1.y * 0.16;
 
-  // Ribbon 3 (Primary iconic PSP hero silk wave — brilliant liquid pearl-white)
-  float3 w3 = pspRibbon(uv, t, 0.61, 0.074, 0.92, 0.62, 4.1, 0.12);
-  col += float3(0.50, 0.51, 0.54) * w3.x * 0.38;
-  col += float3(0.96, 0.97, 0.99) * w3.y * 0.50;
-  col += float3(0.22, 0.23, 0.26) * w3.z * 0.16;
+    // Ribbon 2 (Upper-mid drifting silk — brushed titanium-silver)
+    float3 w2 = pspRibbon(uv, t, 0.53, 0.088, 0.78, -0.48, 1.9, 0.15);
+    rib += float3(0.38, 0.39, 0.42) * w2.x * 0.32;
+    rib += float3(0.82, 0.84, 0.87) * w2.y * 0.28;
 
-  // Ribbon 4 (Foreground counter-wave — crisp platinum filament)
-  float3 w4 = pspRibbon(uv, t, 0.70, 0.058, 1.10, -0.74, 0.9, 0.092);
-  col += float3(0.46, 0.47, 0.49) * w4.x * 0.30;
-  col += float3(0.90, 0.91, 0.93) * w4.y * 0.38;
+    // Ribbon 3 (Primary iconic PSP hero silk wave — brilliant liquid pearl-white)
+    float3 w3 = pspRibbon(uv, t, 0.61, 0.074, 0.92, 0.62, 4.1, 0.12);
+    rib += float3(0.50, 0.51, 0.54) * w3.x * 0.38;
+    rib += float3(0.96, 0.97, 0.99) * w3.y * 0.50;
+    rib += float3(0.22, 0.23, 0.26) * w3.z * 0.16;
 
-  // Ribbon 5 (Fine lower-screen whisper ribbon for full-frame balance)
-  float3 w5 = pspRibbon(uv, t, 0.82, 0.040, 1.32, 0.85, 2.7, 0.070);
-  col += float3(0.36, 0.37, 0.39) * w5.x * 0.22;
-  col += float3(0.78, 0.79, 0.82) * w5.y * 0.24;
+    // Ribbon 4 (Foreground counter-wave — crisp platinum filament)
+    float3 w4 = pspRibbon(uv, t, 0.70, 0.058, 1.10, -0.74, 0.9, 0.092);
+    rib += float3(0.46, 0.47, 0.49) * w4.x * 0.30;
+    rib += float3(0.90, 0.91, 0.93) * w4.y * 0.38;
 
-  // Gentle studio edge falloff (keeps corners rich matte-black, never crushed)
-  float2 vp = uv - 0.5;
-  float vig = 1.0 - dot(vp * float2(0.46, 0.58), vp * float2(0.46, 0.58));
-  col *= saturate(0.80 + 0.24 * vig);
+    // Ribbon 5 (Fine lower-screen whisper ribbon for full-frame balance)
+    float3 w5 = pspRibbon(uv, t, 0.82, 0.040, 1.32, 0.85, 2.7, 0.070);
+    rib += float3(0.36, 0.37, 0.39) * w5.x * 0.22;
+    rib += float3(0.78, 0.79, 0.82) * w5.y * 0.24;
+
+    float ribLum = dot(rib, float3(0.299, 0.587, 0.114));
+    float tintLum = max(dot(uTheme.rgb, float3(0.299, 0.587, 0.114)), 0.60);
+    float3 ribTinted = ribLum * (uTheme.rgb / tintLum);
+    rib = lerp(rib, ribTinted, 0.60);
+
+    col = canvas + rib;
+
+    // Gentle studio edge falloff (keeps corners rich matte-black, never crushed)
+    float2 vp = uv - 0.5;
+    float vig = 1.0 - dot(vp * float2(0.46, 0.58), vp * float2(0.46, 0.58));
+    col *= saturate(0.80 + 0.24 * vig);
+  } else if (uTheme.w < 1.5) {
+    // Style 1: Smooth theme-tinted vertical gradient
+    col = lerp(uTheme.rgb * 0.16, float3(0.012, 0.012, 0.014), smoothstep(0.0, 1.0, uv.y));
+    float2 vp = uv - 0.5;
+    float vig = 1.0 - dot(vp * float2(0.46, 0.58), vp * float2(0.46, 0.58));
+    col *= saturate(0.80 + 0.24 * vig);
+  } else if (uTheme.w < 2.5) {
+    // Style 2: Solid near-black with subtle theme whisper
+    col = float3(0.016, 0.016, 0.018) + uTheme.rgb * 0.012;
+  } else if (uTheme.w < 3.5) {
+    // Style 3: Aurora — layered northern-lights curtains
+    float3 tint = uTheme.rgb;
+    float tintLuma = dot(tint, float3(0.299, 0.587, 0.114));
+    col = float3(0.014, 0.015, 0.018) + tint * 0.018;
+    float botFade = 1.0 - smoothstep(0.35, 1.0, uv.y);
+    [unroll]
+    for (int a = 0; a < 3; ++a) {
+      float fi = (float)a;
+      float yi = 0.60 + 0.10 * sin(uv.x * 3.0 + t * 0.25 + fi * 1.7) + fi * 0.085;
+      float wave = saturate(0.45 + 0.55 * sin(uv.x * 8.0 - t * 0.6 + fi * 2.1));
+      float intensity = exp(-abs(uv.y - yi) * (14.0 - fi * 2.0)) * wave * botFade;
+      float3 bandCol = tint * 0.8 + float3(0.1, 0.25, 0.18) * (1.0 - tintLuma);
+      if (a == 1) bandCol = lerp(bandCol, tint.gbr, 0.5);
+      col += bandCol * intensity * 0.16;
+    }
+  } else if (uTheme.w < 4.5) {
+    // Style 4: Starfield — two parallax layers of hash stars + faint nebula
+    float3 tint = uTheme.rgb;
+    float aspect = uTimeRes.y / max(uTimeRes.z, 1.0);
+    float neb = 0.5 + 0.5 * sin(uv.x * 2.1 + uv.y * 1.3 + t * 0.05);
+    col = float3(0.012, 0.013, 0.016) + tint * 0.045 * neb;
+    float3 starCol = lerp(float3(0.95, 0.96, 1.0), tint, 0.25);
+    [unroll]
+    for (int l = 0; l < 2; ++l) {
+      float S = (l == 0) ? 90.0 : 160.0;
+      float2 suv = float2((uv.x + t * 0.002 * (float)(l + 1)) * S * aspect, uv.y * S);
+      float2 cell = floor(suv);
+      float2 fuv = frac(suv);
+      float rnd = bgHash(cell + float2((float)l * 31.7, 0.0));
+      float rx = bgHash(cell + float2(71.3, 19.7 + (float)l * 11.0));
+      float ry = bgHash(cell + float2(13.1, 47.3 + (float)l * 19.0));
+      float2 center = float2(0.2 + 0.6 * rx, 0.2 + 0.6 * ry);
+      float d = distance(fuv, center);
+      float star = (1.0 - smoothstep(0.0, 0.11, d)) * step(0.92, rnd);
+      float twinkle = 0.6 + 0.4 * sin(t * (1.0 + rnd * 3.0) + rnd * 40.0);
+      float layerScale = (l == 0) ? 0.65 : 0.40;
+      col += starCol * star * twinkle * layerScale;
+    }
+  } else if (uTheme.w < 5.5) {
+    // Style 5: Particles — sparse rising bokeh dust, 2 layers
+    float3 tint = uTheme.rgb;
+    float aspect = uTimeRes.y / max(uTimeRes.z, 1.0);
+    col = float3(0.013, 0.014, 0.017) + tint * 0.014;
+    [unroll]
+    for (int p = 0; p < 2; ++p) {
+      float S = (p == 0) ? 7.0 : 11.0;
+      float2 suv = float2(uv.x * S * aspect, uv.y * S);
+      float2 cell = floor(suv);
+      float2 fuv = frac(suv);
+      float rnd = bgHash(cell + float2((float)p * 41.3, 17.9));
+      if (rnd > 0.60) {
+        float r2 = bgHash(cell + float2(73.1, 29.7 + (float)p * 13.0));
+        float r3 = bgHash(cell + float2(19.7, 83.3 + (float)p * 23.0));
+        float px = 0.28 + 0.44 * r2;
+        float py = frac(r3 - t * 0.015 * (0.5 + rnd));
+        float rad = 0.10 + 0.16 * bgHash(cell + float2(91.1, 37.3));
+        float d = distance(fuv, float2(px, py));
+        float disc = 1.0 - smoothstep(rad * 0.2, rad, d);
+        float life = smoothstep(0.0, 0.25, py) * (1.0 - smoothstep(0.75, 1.0, py));
+        float3 pCol = (rnd > 0.90) ? lerp(tint, float3(1.0, 0.96, 0.90), 0.55) : tint;
+        float alpha = (rnd > 0.90) ? 0.13 : 0.09;
+        col += pCol * disc * life * alpha;
+      }
+    }
+  } else if (uTheme.w < 6.5) {
+    // Style 6: Plasma — classic multi-sine plasma, kept very dim
+    float3 tint = uTheme.rgb;
+    float3 base = float3(0.012, 0.013, 0.016);
+    float v = sin(uv.x * 6.0 + t * 0.7)
+            + sin(uv.y * 4.0 - t * 0.55)
+            + sin((uv.x + uv.y) * 5.0 + t * 0.45)
+            + sin(length(uv - 0.5) * 9.0 - t * 0.8);
+    float c = 0.5 + 0.5 * sin(v * 1.4);
+    col = base + tint * c * 0.10 + tint.gbr * (1.0 - c) * 0.04;
+  } else {
+    // Style 7: Neon Grid — dark synthwave horizon
+    float3 tint = uTheme.rgb;
+    float horizon = 0.44;
+    float dy = uv.y - horizon;
+    col = float3(0.011, 0.012, 0.016);
+    float skyGlow = exp(-abs(dy) * (dy < 0.0 ? 7.0 : 12.0));
+    col += tint * skyGlow * 0.09;
+    if (dy > 0.001) {
+      float2 p = float2(uv.x - 0.5, dy);
+      float z = 0.10 / max(p.y, 0.001);
+      float gx = abs(frac(p.x * z * 3.0) - 0.5);
+      float gz = abs(frac(z * 1.2 - t * 0.7) - 0.5);
+      float lineMask = smoothstep(0.465, 0.495, max(gx, gz));
+      float fade = smoothstep(0.0, 0.045, p.y) * exp(-p.y * 3.0);
+      col += tint * lineMask * fade * 0.38;
+    }
+    col += exp(-abs(dy) * 220.0) * tint * 0.55;
+  }
+
+  col *= uMisc.x;
 
   // Interleaved gradient noise dither (eliminates 8-bit dark-gradient banding)
   float2 px = uv * uTimeRes.yz;
@@ -1029,6 +1156,11 @@ bool blit_texture_to_backbuffer(ID3D11Texture2D* src, ID3D11Texture2D* dst) {
 }
 }  // namespace
 
+// In-game overlay composite: ui.cpp draws the menu into the backbuffer the
+// prepare hook just filled. ui_overlay_composite() no-ops unless the menu
+// is open, so a closed overlay costs the guest one indirect call per frame.
+void TRT_GUEST_ABI composite_overlay() { longan::ui_overlay_composite(); }
+
 void TRT_GUEST_ABI prepare_d3d11_present() {
   if (!g_swap || !g_ctx || !g_device) return;
   end_guest_draw_sample();
@@ -1129,6 +1261,7 @@ void publish_gpu_hooks() {
   hooks.configure_d3d11_swapchain = &configure_d3d11_swapchain;
   hooks.get_d3d11_backbuffer = &get_d3d11_backbuffer;
   hooks.prepare_d3d11_present = &prepare_d3d11_present;
+  hooks.composite_overlay = &composite_overlay;
   hooks.d3d11on12_create = [](void* dev, u32 flags, const void* levels,
                               u32 count, void* const* queues, u32 num_queues,
                               u32 node_mask, void** out_dev, void** out_ctx,
@@ -1466,8 +1599,21 @@ void swapchain_restore_launcher_format() {
   if (FAILED(hr)) log_line("d3d: could not restore launcher backbuffers");
 }
 
+void swapchain_suspend_motion() { motion::gpu.suspend(); }
+
 void swapchain_render_frame(float t) {
   if (!g_ctx || !g_rtv || g_in_d3d12) return;
+  if (motion::session.current().effect != motion::classic) {
+    const auto& theme = trt_theme_at(motion::theme_index(trt_settings_theme_preset()));
+    if (motion::gpu.draw(g_device.get(), g_ctx.get(), g_rtv.get(), g_w, g_h, t, theme.tint,
+                         trt_settings_bg_motion())) {
+      motion::gpu.gallery(g_device.get(), g_ctx.get(), g_rtv.get(), g_w, g_h, t, theme.tint,
+                          trt_settings_bg_motion());
+      return;
+    }
+  } else if (motion::gallery_page < 1) {
+    motion::gpu.suspend();
+  }
   static winrt::com_ptr<ID3D11VertexShader> vs;
   static winrt::com_ptr<ID3D11PixelShader> ps;
   static winrt::com_ptr<ID3D11Buffer> cb;
@@ -1491,7 +1637,7 @@ void swapchain_render_frame(float t) {
       log_line(em);
     }
     D3D11_BUFFER_DESC bd{};
-    bd.ByteWidth = 16;
+    bd.ByteWidth = 48;
     bd.Usage = D3D11_USAGE_DEFAULT;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     g_device->CreateBuffer(&bd, nullptr, cb.put());
@@ -1500,7 +1646,15 @@ void swapchain_render_frame(float t) {
   g_ctx->ClearRenderTargetView(g_rtv.get(), clear);
   if (vs && ps) {
     if (cb) {
-      float params[4] = {t, (float)g_w, (float)g_h, 0.0f};
+      const int preset = motion::theme_index(trt_settings_theme_preset());
+      const int style = std::clamp(trt_settings_bg_style(), 0, 7);
+      const int bright = std::clamp(trt_settings_bg_brightness(), 50, 100);
+      const float anim_t = trt_settings_bg_motion() && !motion::reduced() ? t : 8.0f;
+      const trt_theme_def& th = trt_theme_at(preset);
+      float params[12] = {
+          anim_t, (float)g_w, (float)g_h, 0.0f,
+          th.tint[0], th.tint[1], th.tint[2], (float)style,
+          (float)bright / 100.0f, 0.0f, 0.0f, 0.0f};
       g_ctx->UpdateSubresource(cb.get(), 0, nullptr, params, 0, 0);
       ID3D11Buffer* cbs[1] = {cb.get()};
       g_ctx->PSSetConstantBuffers(0, 1, cbs);
@@ -1517,6 +1671,11 @@ void swapchain_render_frame(float t) {
     g_ctx->VSSetShader(vs.get(), nullptr, 0);
     g_ctx->PSSetShader(ps.get(), nullptr, 0);
     g_ctx->Draw(3, 0);
+  }
+  if (motion::gallery_page >= 1) {
+    auto& theme = trt_theme_at(motion::theme_index(trt_settings_theme_preset()));
+    motion::gpu.gallery(g_device.get(), g_ctx.get(), g_rtv.get(), g_w, g_h, t, theme.tint,
+                        trt_settings_bg_motion());
   }
 }
 
@@ -1556,6 +1715,7 @@ void* swapchain_dxgi() { return g_swap.get(); }
 void* swapchain_d3d() { return g_device.get(); }
 
 void swapchain_shutdown() {
+  motion::gpu.reset();
   g_blit_pipe = {};
   d3d9_rt::shutdown();
   gl_rt::shutdown();
