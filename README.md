@@ -9,7 +9,8 @@
 **A Windows PE64 application runtime for Xbox Dev Mode.**
 Wine's job, targeting UWP instead of POSIX.
 
-[![Downloads](https://img.shields.io/github/downloads/xanstomper/Tiramisu/total)](https://github.com/xanstomper/Tiramisu/releases)
+[![Downloads](https://img.shields.io/github/downloads/xanstomper/Tiramisu/total?style=for-the-badge&logo=github&label=Total%20Downloads&color=brightgreen)](https://github.com/xanstomper/Tiramisu/releases)
+
 [![Cuphead playable](https://img.shields.io/badge/Cuphead-playable-brightgreen)](#cuphead--native-xbox-gameplay)
 [![Celeste playable](https://img.shields.io/badge/Celeste-playable-brightgreen)](#celeste--playable)
 [![RACCOIN playable](https://img.shields.io/badge/RACCOIN-playable-brightgreen)](#raccoin--playable)
