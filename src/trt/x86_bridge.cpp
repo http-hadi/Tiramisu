@@ -13,6 +13,7 @@
 #include "pe_exports.h"
 #include "dynamic_api.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -35,6 +36,7 @@
 
 extern "C" const char* TRT_STDCALL trt_GetCommandLineA(void);
 extern "C" const u16* TRT_STDCALL trt_GetCommandLineW(void);
+extern "C" u32 TRT_STDCALL trt_GetLastError(void);
 
 // Registry of bridge functions: maps (module, symbol) -> function pointer
 struct bridge_entry {
@@ -54,6 +56,7 @@ static int lookup_arg_count(const char* module, const char* symbol);
 static int lookup_cdecl(const char* module, const char* symbol);
 static int mod_eq(const char* a, const char* b);
 static int sym_eq(const char* a, const char* b);
+static bool x86_kernel_module(const char* module);
 static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
                                 const char* symbol, const uint32_t* args,
                                 int nargs);
@@ -170,6 +173,8 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
 
 static int special_import(x86_context* ctx, const char* module, const char* symbol,
                           const uint32_t* args, uint32_t* out);
+static int x86_create_process(x86_context* ctx, const char* module, const char* symbol,
+                              const u32* args, u32* out);
 
 static bool x86_vc10_guest_export(const char* symbol) {
     return sym_eq(symbol, "malloc") || sym_eq(symbol, "_malloc_crt") ||
@@ -180,6 +185,9 @@ static bool x86_vc10_guest_export(const char* symbol) {
 // Resolve then call (public entry used by the older direct-call path).
 uint32_t x86_call_bridge(x86_context* ctx, const char* module, const char* symbol,
                          uint32_t* args, int nargs) {
+    uint32_t process_result = 0;
+    if (nargs == 10 && x86_create_process(ctx, module, symbol, args, &process_result))
+        return process_result;
     if (mod_eq(module, "msvcr100")) {
         uint32_t result = 0;
         if (x86_vc10_guest_export(symbol) && special_import(ctx, module, symbol, args, &result))
@@ -589,6 +597,14 @@ static bool decode_msvc_mangled_abi(const char* sym, int* cdecl_out, int* nargs_
 static int lookup_arg_count(const char* module, const char* symbol) {
     const char* module_in = module;  // before the alias rewrites below
     if (symbol) {
+        int launcher_arity = -1;
+        if (sym_eq(symbol, "CreateProcessA") || sym_eq(symbol, "CreateProcessW")) launcher_arity = 10;
+        else if (sym_eq(symbol, "WaitForSingleObjectEx")) launcher_arity = 3;
+        else if (sym_eq(symbol, "WaitForSingleObject") || sym_eq(symbol, "GetExitCodeProcess"))
+            launcher_arity = 2;
+        else if (sym_eq(symbol, "CloseHandle") || sym_eq(symbol, "SetLastError")) launcher_arity = 1;
+        else if (sym_eq(symbol, "GetLastError")) launcher_arity = 0;
+        if (launcher_arity >= 0 && x86_kernel_module(module)) return launcher_arity;
         const char* at = strrchr(symbol, '@');
         if (at && at > symbol && at[1] >= '0' && at[1] <= '9') {
             int bytes = atoi(at + 1);
@@ -1496,7 +1512,6 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"kernel32","CreateTimerQueueTimer",7},
         {"kernel32","ChangeTimerQueueTimer",4},
         {"kernel32","DeleteTimerQueueTimer",3},
-        {"kernel32","CreateProcessA",10},
         {"kernel32","VerLanguageNameW",3},
         {"kernel32","VerLanguageNameA",3},
         {"kernel32","GetPriorityClass",1},
@@ -2480,7 +2495,12 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
                                         sym_eq(symbol, "GetDiskFreeSpaceExA"))) ||
         (mod_eq(module, "shell32") && sym_eq(symbol, "SHGetDiskFreeSpaceExW"))) P(0xF);
     if (mod_eq(module, "shell32") && sym_eq(symbol, "SHGetSettings")) P(0x1);
-    if (mod_eq(module, "kernel32")) {
+    if (sym_eq(symbol, "CloseHandle") || sym_eq(symbol, "WaitForSingleObject") ||
+        sym_eq(symbol, "WaitForSingleObjectEx") || sym_eq(symbol, "GetExitCodeProcess")) {
+        if (x86_kernel_module(module)) P(sym_eq(symbol, "GetExitCodeProcess") ? 0x2 : 0x0);
+    }
+    if (mod_eq(module, "kernel32") || mod_eq(module, "kernelbase") ||
+        mod_eq(module, "kernel32legacy")) {
         if (sym_eq(symbol, "CreateFileA") || sym_eq(symbol, "CreateFileW")) P(0x9);
         if (sym_eq(symbol, "ReadFile") || sym_eq(symbol, "WriteFile")) P(0x1A);
         if (sym_eq(symbol, "GetModuleHandleA") || sym_eq(symbol, "GetModuleHandleW")) P(0x1);
@@ -2669,6 +2689,84 @@ static void* x86_resolve_dynamic(const char* module, const char* symbol,
 static bool x86_nt_span(x86_context* ctx, u32 address, u32 count) {
     return address != 0 && count != 0 && uint64_t(address) + count <= 0x100000000ull &&
            x86_span_mapped(ctx, address, count);
+}
+
+// Validate text in the guest reservation before giving it to a host CRT or
+// handing off an environment block to the virtual process bridge.
+static bool x86_process_text(x86_context* ctx, u32 va, bool wide, bool environment) {
+    if (!va) return true;
+    const u32 stride = wide ? sizeof(u16) : 1;
+    const u64 arena_end = 1ull << 32;
+    const u64 end = environment && wide ? arena_end
+                         : std::min<u64>(arena_end, u64(va) + 32767ull * stride);
+    bool previous_zero = false;
+    for (u64 at = va; at + stride <= end; at += stride) {
+        if (!x86_nt_span(ctx, (u32)at, stride)) return false;
+        const bool zero = wide ? x86_mem_read16(ctx, (u32)at) == 0
+                               : x86_mem_read8(ctx, (u32)at) == 0;
+        if (zero && (!environment || previous_zero)) return true;
+        previous_zero = zero;
+    }
+    return false;
+}
+
+template<class Char>
+static int x86_process_call(x86_context* ctx, void* fn, const u32* args, void* result) {
+    using create_fn = int (TRT_GUEST_ABI *)(const Char*, Char*, void*, void*, int, u32,
+                                            void*, const Char*, const void*, void*);
+    const auto at = [&](u32 va) -> u8* { return va ? ctx->mem.base + va : nullptr; };
+    return reinterpret_cast<create_fn>(fn)(reinterpret_cast<const Char*>(at(args[0])),
+        reinterpret_cast<Char*>(at(args[1])), nullptr, nullptr, (int)args[4], args[5],
+        at(args[6]), reinterpret_cast<const Char*>(at(args[7])), nullptr, result);
+}
+
+static bool x86_kernel_module(const char* module) {
+    if (!module) return false;
+    if (mod_eq(module, "kernel32") || mod_eq(module, "kernelbase") ||
+        mod_eq(module, "kernel32legacy")) return true;
+    const char* target = trt_apiset_target(module);
+    return target && mod_eq(target, "kernel32");
+}
+
+static int x86_create_process(x86_context* ctx, const char* module, const char* symbol,
+                              const u32* args, u32* out) {
+    if (!symbol) return 0;
+    const bool wide = sym_eq(symbol, "CreateProcessW");
+    if ((!wide && !sym_eq(symbol, "CreateProcessA")) || !x86_kernel_module(module)) return 0;
+
+    *out = 0;
+    constexpr u32 k_startup_info_size = 68;
+    constexpr u32 k_process_info_size = 16;
+    if (!ctx->mem.base || !x86_nt_span(ctx, args[8], k_startup_info_size) ||
+        x86_mem_read32(ctx, args[8]) < k_startup_info_size ||
+        !x86_nt_span(ctx, args[9], k_process_info_size) || (!args[0] && !args[1])) {
+        ctx->last_error = 87;
+        return 1;
+    }
+    if (!x86_process_text(ctx, args[0], wide, false) ||
+        !x86_process_text(ctx, args[1], wide, false) ||
+        !x86_process_text(ctx, args[7], wide, false) ||
+        !x86_process_text(ctx, args[6], (args[5] & 0x400u) != 0, true)) {
+        ctx->last_error = 87;
+        return 1;
+    }
+    void* fn = trt_resolve_export("kernel32.dll", symbol, 0);
+    if (!fn || (args[5] & 0x80000u /*EXTENDED_STARTUPINFO_PRESENT*/)) {
+        ctx->last_error = 50; // ERROR_NOT_SUPPORTED
+        return 1;
+    }
+
+    struct { u64 process, thread; u32 process_id, thread_id; } pi{};
+    static_assert(sizeof(pi) == 24, "Win64 PROCESS_INFORMATION");
+    const int ok = wide ? x86_process_call<u16>(ctx, fn, args, &pi)
+                        : x86_process_call<char>(ctx, fn, args, &pi);
+    if (!ok) ctx->last_error = (int)trt_GetLastError();
+    x86_mem_write32(ctx, args[9], (u32)pi.process);
+    x86_mem_write32(ctx, args[9] + 4, (u32)pi.thread);
+    x86_mem_write32(ctx, args[9] + 8, pi.process_id);
+    x86_mem_write32(ctx, args[9] + 12, pi.thread_id);
+    *out = ok != 0;
+    return 1;
 }
 
 struct x86_nt_wide {
@@ -4451,12 +4549,17 @@ static int special_import(x86_context* ctx, const char* module, const char* symb
                           const uint32_t* args, uint32_t* out) {
     // The 32-bit guest needs its OWN runtime loader and allocator semantics;
     // both are answered before any 64-bit bridge sees the call.
+    if (x86_create_process(ctx, module, symbol, args, out)) return 1;
     if (x86_pe32_runtime(ctx, module, symbol, args, out)) return 1;
     if (x86_special_crt_cpp_and_seh(ctx, module, symbol, args, out)) return 1;
     if (x86_special_shlwapi_and_cef(ctx, module, symbol, args, out)) return 1;
+    if ((sym_eq(symbol, "GetLastError") || sym_eq(symbol, "SetLastError")) &&
+        (x86_kernel_module(module) || mod_eq(module, "msvcrt"))) {
+        if (sym_eq(symbol, "GetLastError")) *out = (u32)ctx->last_error;
+        else { ctx->last_error = (int)args[0]; *out = 0; }
+        return 1;
+    }
     if (mod_eq(module, "kernel32") || mod_eq(module, "msvcrt")) {
-        if (sym_eq(symbol, "GetLastError")) { *out = (uint32_t)ctx->last_error; return 1; }
-        if (sym_eq(symbol, "SetLastError")) { ctx->last_error = (int)args[0]; *out = 0; return 1; }
         if (sym_eq(symbol, "TlsAlloc")) {
             for (int i = 0; i < 64; i++) {
                 if (!ctx->regs.tls_used[i]) { ctx->regs.tls_used[i] = 1; *out = (uint32_t)i; return 1; }

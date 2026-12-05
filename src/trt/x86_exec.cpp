@@ -654,6 +654,8 @@ static void eip_profile_report(x86_context* ctx) {
 
 }  // namespace
 
+const char* x86_last_import_name() { return g_x86_last_import; }
+
 // Override the hot-loop threshold for the next x86_run() calls (0 disables).
 // Used by tests and by a harness that wants the diagnostic earlier than 20M.
 extern "C" void x86_set_hotloop_limit(uint64_t limit) {
@@ -3940,6 +3942,7 @@ static bool map_pe32_dependencies(x86_context* ctx, const trt_image& main,
 int x86_run_pe32(x86_context* ctx, void* image_base, size_t image_size,
                  uint32_t guest_base, uint32_t entry_rva, uint32_t stack_base,
                  size_t stack_size, const trt_image* image) {
+    g_x86_last_import[0] = 0;
     // The caller normally initializes first (to install the log hook); only
     // initialize when it did not, so a second call never leaks the 4GB
     // reservation.

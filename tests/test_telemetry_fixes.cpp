@@ -12,10 +12,12 @@
 #include "../src/trt/bridge_reg.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -30,8 +32,8 @@ i32 TRT_GUEST_ABI trt_ucrt_open_osfhandle(i64 osf, i32 flags);
 void trt_sync_reset_launch_stats(void);
 }
 
-static int g_pass = 0;
-static int g_fail = 0;
+static size_t g_pass = 0;
+static size_t g_fail = 0;
 
 static void check(bool ok, const char* name) {
   if (ok) {
@@ -605,7 +607,97 @@ static void test_volume_space() {
         "missing disk-space path fails without writing outputs");
 }
 
-int main() {
+static void model_launcher_child(const char* exe, const char* cmdline, int* pid) {
+  *pid = strcmp(exe, "launcher-fixture.exe") == 0 &&
+         strcmp(cmdline, "launcher-fixture.exe --probe") == 0 ? 7300 : -1;
+}
+
+static void test_pe32_launcher(unsigned soak_seconds = 0) {
+  constexpr u32 ansi_app = 0x21000, ansi_cmd = 0x21100, wide_app = 0x21200;
+  constexpr u32 startup = 0x22000, info = 0x23000;
+  constexpr u32 witness = 0xC1A05E55u;
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  const bool mapped = x86_mem_commit(&ctx, 0x20000, 0x10000) == 0;
+  check(mapped, "map PE32 launcher fixture");
+  if (!mapped) { x86_mem_free(&ctx); return; }
+  ctx.regs.esp = 0x2F000;
+  constexpr char app[] = "launcher-fixture.exe";
+  constexpr char cmd[] = "launcher-fixture.exe --probe";
+  memcpy(ctx.mem.base + ansi_app, app, sizeof(app));
+  memcpy(ctx.mem.base + ansi_cmd, cmd, sizeof(cmd));
+  for (size_t i = 0; i < sizeof(app); ++i) x86_mem_write16(&ctx, wide_app + 2 * i, (u8)app[i]);
+  x86_mem_write32(&ctx, startup, 68); // sizeof(STARTUPINFO) in the PE32 ABI
+
+  int nargs = 0, cdecl_call = 0;
+  auto invoke = [&](const char* name, std::initializer_list<u32> args,
+                    const char* module = "kernel32.dll") {
+    u32 at = ctx.regs.esp + 4;
+    for (u32 arg : args) { x86_mem_write32(&ctx, at, arg); at += sizeof(u32); }
+    return x86_dispatch_import(&ctx, -1, module, name, &nargs, &cdecl_call);
+  };
+  auto seed_output = [&] {
+    for (u32 offset = 0; offset < 24; offset += 4) x86_mem_write32(&ctx, info + offset, witness);
+  };
+  auto adjacent_intact = [&] {
+    return x86_mem_read32(&ctx, info + 16) == witness &&
+           x86_mem_read32(&ctx, info + 20) == witness;
+  };
+  const auto previous_hook = trt_boot_spawn_hook;
+  const auto start = std::chrono::steady_clock::now();
+  const auto until = start + std::chrono::seconds(soak_seconds);
+  size_t cycles = 0;
+  const auto failures_at_start = g_fail;
+  do {
+    seed_output();
+    trt_boot_spawn_hook = nullptr;
+    const u32 denied = invoke("CreateProcessW", {wide_app, 0, 0, 0, 0, 0, 0, 0, startup, info},
+                              "api-ms-win-core-processthreads-l1-1-0.dll");
+    check(denied == 0 && nargs == 10 && !cdecl_call,
+          "forwarded PE32 CreateProcessW preserves the normal result and stack width");
+    const u32 last_error = invoke("GetLastError", {}, "api-ms-win-core-errorhandling-l1-1-0.dll");
+    check(last_error == 5 && nargs == 0 && !cdecl_call,
+          "forwarded GetLastError reads the PE32 launcher error");
+    check(x86_mem_read32(&ctx, info) == 0 && x86_mem_read32(&ctx, info + 12) == 0 &&
+          adjacent_intact(), "PE32 denial only writes the 16-byte PROCESS_INFORMATION");
+
+    seed_output();
+    trt_boot_spawn_hook = model_launcher_child;
+    const u32 created = invoke("CreateProcessA", {ansi_app, ansi_cmd, 0, 0, 0, 0, 0, 0, startup, info});
+    const u32 child = x86_mem_read32(&ctx, info);
+    check(created == 1 && nargs == 10 && !cdecl_call && child &&
+          x86_mem_read32(&ctx, info + 4) == 0 && x86_mem_read32(&ctx, info + 8) == 7300 &&
+          x86_mem_read32(&ctx, info + 12) == 0 && adjacent_intact(),
+          "PE32 CreateProcessA marshals the modeled child fields without touching adjacent data");
+    if (created && child && child != witness) {
+      check(invoke("WaitForSingleObject", {child, 0}, "api-ms-win-core-synch-l1-2-0.dll") == 0 && nargs == 2,
+            "process handle stays opaque when a PE32 caller waits on it");
+      check(invoke("CloseHandle", {child}, "api-ms-win-core-handle-l1-1-0.dll") == 1 && nargs == 1,
+            "PE32 caller closes the modeled process handle");
+    }
+    ++cycles;
+  } while (g_fail == failures_at_start && std::chrono::steady_clock::now() < until);
+
+  trt_boot_spawn_hook = previous_hook;
+  x86_mem_free(&ctx);
+  if (soak_seconds) {
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
+    printf("PE32 launcher soak: %zu cycles in %.2f seconds\n", cycles, elapsed.count());
+  }
+}
+
+int main(int argc, char** argv) {
+  unsigned soak_seconds = 0;
+  if (argc != 1) {
+    char* end = nullptr;
+    const unsigned long seconds = argc == 3 ? strtoul(argv[2], &end, 10) : 0;
+    if (argc != 3 || strcmp(argv[1], "--pe32-launcher-soak") != 0 ||
+        !seconds || !end || *end || seconds > 86400) {
+      fprintf(stderr, "usage: %s [--pe32-launcher-soak seconds]\n", argv[0]);
+      return 2;
+    }
+    soak_seconds = (unsigned)seconds;
+  }
   trt_backend be{};
   be.alloc = test_alloc;
   be.protect = test_protect;
@@ -614,6 +706,12 @@ int main() {
   trt_bridge_boot(&be);
   trt_bridge_register_kernel32();
   trt_bridge_register_user32();
+
+  test_pe32_launcher(soak_seconds);
+  if (soak_seconds) {
+    printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+  }
 
   test_legacy_crt_and_dwm();
   test_volume_space();
@@ -624,6 +722,6 @@ int main() {
   test_abi_and_pe32_crt();
   test_game_api_resolutions();
 
-  printf("RESULT: %d passed, %d failed\n", g_pass, g_fail);
+  printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

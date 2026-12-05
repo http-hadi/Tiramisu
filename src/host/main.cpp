@@ -2292,10 +2292,12 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
                                    0x00100000, 0x00100000, x->image);
             },
             &ra, &run_seh_code, &run_seh_addr)) {
-      char errline[224];
+      char errline[300];
+      const char* last_import = x86_last_import_name();
       snprintf(errline, sizeof(errline),
-               "host: x86_run_pe32 raised host SEH 0x%08x at 0x%llx (eip=0x%08x)",
-               run_seh_code, (unsigned long long)run_seh_addr, xctx.regs.eip);
+               "host: x86_run_pe32 raised host SEH 0x%08x at 0x%llx (eip=0x%08x last bridge=%.112s)",
+               run_seh_code, (unsigned long long)run_seh_addr, xctx.regs.eip,
+               last_import[0] ? last_import : "(none)");
       longan::log_line(errline);
       checkpoint_outcome(longan::launch_outcome::host_fault, run_seh_code, run_seh_addr);
       rc = X86_EXEC_GUEST_ERROR;
