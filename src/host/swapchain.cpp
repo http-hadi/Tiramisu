@@ -1766,24 +1766,35 @@ void swapchain_bind_d3d9() {
 
 void swapchain_present() {
   if (!g_swap || g_in_d3d12) return;
-  // Settings knobs (community wave): vsync off -> Present(0), frame-rate cap
-  // -> minimum frame time enforced on the UI thread's present cadence.
+  // Frame pacing: with vsync on, Present(1) alone paces the loop at the
+  // display rate -- never sleep on top of it. The old code slept until the
+  // frame-rate cap had elapsed since the previous present call and then
+  // presented with vsync on top; the two pacers beat against each other
+  // (a 60Hz display settling at ~56Hz in the editor, far worse under load)
+  // and the uneven frame times read as lag. The cap now applies only when
+  // vsync is off, as a coarse sleep plus a short spin for accuracy.
   const bool vsync = trt_settings_vsync();
   const int cap = trt_settings_frame_rate_cap();
-  static std::chrono::steady_clock::time_point last_present{};
-  auto now = std::chrono::steady_clock::now();
-  if (cap > 0) {
-    const auto min_dt = std::chrono::milliseconds(1000 / cap);
-    auto since = now - last_present;
-    if (since < min_dt) {
-      const auto wait = min_dt - since;
-      Sleep((unsigned)std::chrono::duration_cast<std::chrono::milliseconds>(
-                wait)
-                .count());
-      now = std::chrono::steady_clock::now();
+  if (!vsync && cap > 0) {
+    static std::chrono::steady_clock::time_point last_present{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last_present.time_since_epoch().count() != 0) {
+      const auto target =
+          last_present + std::chrono::microseconds(1000000 / cap);
+      if (now < target) {
+        const auto remain = target - now;
+        if (remain > std::chrono::milliseconds(2)) {
+          Sleep((unsigned)std::chrono::duration_cast<
+                    std::chrono::milliseconds>(remain)
+                    .count() -
+                1);
+        }
+        while (std::chrono::steady_clock::now() < target) {
+        }
+      }
     }
+    last_present = std::chrono::steady_clock::now();
   }
-  last_present = now;
   g_swap->Present(vsync ? 1 : 0, 0);
 }
 

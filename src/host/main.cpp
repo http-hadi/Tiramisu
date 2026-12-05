@@ -5221,8 +5221,8 @@ struct tiramisu_host
         longan::swapchain_restore_d3d11();
         longan::ui_set_screen(longan::UI_QUICKMENU);
         longan::ui_render();
-        longan::swapchain_present();
-        Sleep(16);  // ~60fps for menu
+        longan::swapchain_present();  // present paces the menu (see
+                                      // swapchain_present: no extra sleep)
         continue;
       }
       longan::swapchain_restore_d3d11();
