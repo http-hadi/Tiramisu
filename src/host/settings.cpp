@@ -82,6 +82,8 @@ constexpr dashboard_setting<int> dashboard_numbers[] = {
 constexpr dashboard_setting<std::string> dashboard_text[] = {
     {"default_input", &host_settings::default_input},
     {"network_games_root", &host_settings::network_games_root},
+    {"update_feed_url", &host_settings::update_feed_url},
+    {"update_seen_version", &host_settings::update_seen_version},
 };
 
 void skip_json_space(std::string_view& input) {

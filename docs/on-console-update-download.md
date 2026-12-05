@@ -1,7 +1,7 @@
 # On-console update downloads
 
 Status: **implemented, not yet released.** The code is on master; the
-0.2.28.0 version bump, packaging, console deployment and the end-to-end
+0.2.29.0 version bump, packaging, console deployment and the end-to-end
 test are still to do (see the release checklist at the bottom).
 
 ## What it does
@@ -143,7 +143,7 @@ only an uninstall wipes them.
 
 ## Release checklist (for when the release is cut)
 
-1. Bump `package/AppxManifest.xml` to 0.2.28.0 **before** snapshotting
+1. Bump `package/AppxManifest.xml` to 0.2.29.0 **before** snapshotting
    the build trees (both editions).
 2. Build + package main and EdgeSpoof as usual.
 3. Deploy main to the console (stop the guest first; one package at a
@@ -156,6 +156,6 @@ only an uninstall wipes them.
    install. Relaunch again and confirm the popup does not re-show for
    the same version. Restore the default feed URL afterwards.
 5. Deploy the Edge package the same way.
-6. Commit, tag v0.2.28.0, and publish the release with exactly these
+6. Commit, tag v0.2.29.0, and publish the release with exactly these
    asset names: `Tiramisu.msix`, `dev.cer`, `Tiramisu-EdgeSpoof.msix`,
    `edge-dev.cer`.
