@@ -2139,11 +2139,15 @@ FILE* file_os(void* h) {
 
 // extern-C accessors for gap / ntdll / thread bridges
 extern "C" FILE* trt_file_os(void* h) { return file_os(h); }
-int trt_file_dup_host_fd(void* handle) {
+int trt_file_dup_host_fd(void* handle, int require_write) {
   std::lock_guard<std::mutex> lock(g_files_mu);
   const file_rec* record = file_at_locked(handle);
   if (!record || record->mode == 'd' || record->mode == 'R') {
     errno = EBADF;
+    return -1;
+  }
+  if (require_write && record->mode != 'w') {
+    errno = EACCES;
     return -1;
   }
   FILE* file = static_cast<FILE*>(record->os);

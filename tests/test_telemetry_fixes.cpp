@@ -151,10 +151,15 @@ static void test_crt_descriptor_ownership() {
   auto adopt = resolve_fn<i32(TRT_GUEST_ABI*)(i64, i32)>("msvcrt.dll", "_open_osfhandle");
   auto read_fd = resolve_fn<i32(TRT_GUEST_ABI*)(i32, void*, u32)>("msvcrt.dll", "_read");
   auto close_fd = resolve_fn<i32(TRT_GUEST_ABI*)(i32)>("msvcrt.dll", "_close");
-  check(open_file && close_file && get_error && nt_close && adopt && read_fd && close_fd,
-        "descriptor lifecycle exports resolve");
-  if (!open_file || !close_file || !get_error || !nt_close || !adopt || !read_fd || !close_fd)
-    return;
+  auto fdopen = resolve_fn<void*(TRT_GUEST_ABI*)(i32, const char*)>("msvcrt.dll", "_fdopen");
+  auto fileno = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcrt.dll", "_fileno");
+  auto fclose = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcrt.dll", "fclose");
+  auto reopen = resolve_fn<i32(TRT_GUEST_ABI*)(void**, const char*, const char*, void*)>(
+      "msvcrt.dll", "freopen_s");
+  const bool bound = open_file && close_file && get_error && nt_close && adopt &&
+                     read_fd && close_fd && fdopen && fileno && fclose && reopen;
+  check(bound, "descriptor lifecycle exports resolve");
+  if (!bound) return;
 
   char filename[] = ".telemetry-crt-XXXXXX";
   const int seed = mkstemp(filename);
@@ -177,17 +182,39 @@ static void test_crt_descriptor_ownership() {
     return;
   }
   const int fd = adopt(handle, 0);
+  const int stream_fd = adopt(handle, 0);
+  const int reopen_fd = adopt(handle, 0);
   check(fd >= 3, "adopt a read-only VFS file into the legacy CRT");
   check(close_file(file) == 1, "close original VFS file after CRT adoption");
   check(close_file(file) == 0 && get_error() == 6 && nt_close(file) == 0xC0000008u,
         "Win32 and NT return invalid handle after the VFS file closes");
   check(adopt(handle, 0) == -1, "CRT rejects a retired VFS file handle");
-  if (fd < 3) return;
-  char bytes[4]{};
-  check(read_fd(fd, bytes, sizeof(bytes)) == 4 && memcmp(bytes, "test", 4) == 0,
-        "adopted descriptor survives closing the original VFS file");
-  check(close_fd(fd) == 0 && close_fd(fd) == -1,
-        "close releases only the owned descriptor and rejects a duplicate close");
+  if (fd >= 3) {
+    char bytes[4]{};
+    check(read_fd(fd, bytes, sizeof(bytes)) == 4 && memcmp(bytes, "test", 4) == 0,
+          "adopted descriptor survives closing the original VFS file");
+    check(close_fd(fd) == 0 && close_fd(fd) == -1,
+          "close releases a descriptor without a stream and rejects a duplicate close");
+  }
+  check(stream_fd >= 3 && fdopen(stream_fd, "r+b") == nullptr,
+        "fdopen rejects a stream mode incompatible with the descriptor");
+  void* stream = stream_fd >= 3 ? fdopen(stream_fd, "rb") : nullptr;
+  check(stream && fileno(stream) == stream_fd, "fdopen retains the guest descriptor number");
+  if (stream && fileno(stream) == stream_fd) {
+    check(fdopen(stream_fd, "rb") == nullptr, "fdopen refuses a second owner");
+    check(fclose(stream) == 0 && close_fd(stream_fd) == -1,
+          "fclose retires the associated descriptor");
+  }
+
+  stream = reopen_fd >= 3 ? fdopen(reopen_fd, "rb") : nullptr;
+  check(stream != nullptr, "attach the stream used for the failed reopen test");
+  if (stream && fileno(stream) == reopen_fd) {
+    void* reopened = stream;
+    check(reopen(&reopened, path, "rb", stream) == ENOENT && !reopened,
+          "freopen_s reports a missing path and clears the output");
+    check(fileno(stream) == -1 && close_fd(reopen_fd) == -1,
+          "failed reopen retires both the stream and its descriptor");
+  }
 }
 
 static void test_shell_settings() {

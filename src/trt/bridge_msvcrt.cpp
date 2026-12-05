@@ -227,22 +227,28 @@ int file_slot_of(const void* gf) {
   return idx;
 }
 
-msvcrt_FILE* alloc_file_slot(FILE* osf, int fd) {
-  if (!osf) return nullptr;
+int free_file_slot_locked() {
+  for (int i = 3; i < k_max_files; ++i) {
+    if (g_os_fds[i] < 0) return i;
+  }
+  return -1;
+}
+
+void set_file_slot_locked(int slot, FILE* stream, int fd) {
+  g_files[slot] = {};
+  g_files[slot]._file = slot;
+  g_os_files[slot] = stream;
+  g_os_fds[slot] = fd;
+}
+
+int alloc_file_slot(FILE* stream, int fd) {
+  if (fd < 0) return -1;
   file_lock();
   init_files_locked();
-  for (int i = 3; i < k_max_files; ++i) {
-    if (!g_os_files[i]) {
-      memset(&g_files[i], 0, sizeof(g_files[i]));
-      g_files[i]._file = fd >= 0 ? fd : i;
-      g_os_files[i] = osf;
-      g_os_fds[i] = fd;
-      file_unlock();
-      return &g_files[i];
-    }
-  }
+  const int slot = free_file_slot_locked();
+  if (slot >= 0) set_file_slot_locked(slot, stream, fd);
   file_unlock();
-  return nullptr;
+  return slot;
 }
 
 FILE* os_file_of(void* gf, int* slot_out = nullptr) {
@@ -1183,13 +1189,13 @@ msvcrt_FILE* open_vfs_file(const char* p8, const u16* p16, const char* m) {
 #else
   int fd = fileno(osf);
 #endif
-  msvcrt_FILE* gf = alloc_file_slot(osf, fd);
-  if (!gf) {
+  const int slot = alloc_file_slot(osf, fd);
+  if (slot < 0) {
     fclose(osf);
     set_errno_from_host(EMFILE);
     return nullptr;
   }
-  return gf;
+  return &g_files[slot];
 }
 
 void* TRT_GUEST_ABI crt_fopen(const char* p, const char* m) {
@@ -1210,42 +1216,67 @@ void* TRT_GUEST_ABI crt__wfsopen(const u16* p, const u16* m, i32 shflag) {
   return crt__wfopen(p, m);
 }
 
+struct owned_file {
+  FILE* stream = nullptr;
+  int fd = -1;
+};
+
+owned_file take_file_slot_locked(int slot) {
+  if (slot < 0 || slot >= k_max_files) return {};
+  const owned_file result{g_os_files[slot], g_os_fds[slot]};
+  g_os_files[slot] = nullptr;
+  g_os_fds[slot] = -1;
+  g_files[slot] = {};
+  return result;
+}
+
+int close_host_fd(int fd) {
+#ifdef _WIN32
+  return ::_close(fd);
+#else
+  return close(fd);
+#endif
+}
+
 i32 TRT_GUEST_ABI crt_freopen_s(void** out, const char* p, const char* m, void* gf) {
-  if (!out) return EINVAL;
-  int slot = -1;
-  FILE* old = os_file_of(gf, &slot);
-  if (slot < 0) return EINVAL;
+  if (!out) return set_errno_from_host(EINVAL);
+  *out = nullptr;
+  if (!p || !m || !m[0] || !strchr("rwa", m[0])) return set_errno_from_host(EINVAL);
   const bool wr = mode_writes(m);
   char host[1024];
   resolve_guest_path(p, nullptr, wr, host, sizeof(host));
   if (wr) trt_vfs_ensure_parents(host);
-  FILE* nf = freopen(host, m, old);
-  if (!nf) { *out = nullptr; return errno; }
   file_lock();
-  g_os_files[slot] = nf;
+  init_files_locked();
+  const int slot = file_slot_of(gf);
+  if (slot < 0) {
+    file_unlock();
+    return set_errno_from_host(EBADF);
+  }
+  // freopen closes the old stream even if opening the new path fails.
+  FILE* nf = freopen(host, m, g_os_files[slot]);
+  if (!nf) {
+    const int error = errno;
+    take_file_slot_locked(slot);
+    file_unlock();
+    return set_errno_from_host(error);
+  }
 #ifdef _WIN32
-  g_os_fds[slot] = _fileno(nf);
+  const int fd = _fileno(nf);
 #else
-  g_os_fds[slot] = fileno(nf);
+  const int fd = fileno(nf);
 #endif
+  set_file_slot_locked(slot, nf, fd);
   file_unlock();
   *out = gf;
   return 0;
 }
 
-FILE* take_file_slot_locked(int slot) {
-  if (slot < 3 || slot >= k_max_files) return nullptr;
-  FILE* osf = g_os_files[slot];
-  g_os_files[slot] = nullptr;
-  g_os_fds[slot] = -1;
-  memset(&g_files[slot], 0, sizeof(g_files[slot]));
-  return osf;
-}
-
 i32 TRT_GUEST_ABI crt_fclose(void* gf) {
   file_lock();
   init_files_locked();
-  FILE* osf = take_file_slot_locked(file_slot_of(gf));
+  const int slot = file_slot_of(gf);
+  FILE* osf = slot >= 3 ? take_file_slot_locked(slot).stream : nullptr;
   file_unlock();
   return osf ? fclose(osf) : EOF;
 }
@@ -1253,13 +1284,13 @@ i32 TRT_GUEST_ABI crt_fclose(void* gf) {
 i32 TRT_GUEST_ABI crt__close(i32 fd) {
   file_lock();
   init_files_locked();
-  FILE* osf = take_file_slot_locked(fd);
+  const owned_file file = fd >= 3 ? take_file_slot_locked(fd) : owned_file{};
   file_unlock();
-  if (!osf) {
+  if (file.fd < 0) {
     set_errno_from_host(EBADF);
     return -1;
   }
-  const int result = fclose(osf);
+  const int result = file.stream ? fclose(file.stream) : close_host_fd(file.fd);
   if (result != 0) set_errno_from_host(errno);
   return result;
 }
@@ -1440,15 +1471,38 @@ i32 TRT_GUEST_ABI crt__fileno(void* gf) {
   return res;
 }
 void* TRT_GUEST_ABI crt__fdopen(i32 gfd, const char* m) {
-  int hfd = host_fd_of(gfd);
-  if (hfd < 0 || !m) return nullptr;
+  if (gfd < 0 || !m || !m[0] || !strchr("rwa", m[0])) {
+    set_errno_from_host(gfd < 0 ? EBADF : EINVAL);
+    return nullptr;
+  }
+  file_lock();
+  init_files_locked();
+  const bool tracked = gfd < k_max_files && g_os_fds[gfd] >= 0;
+  const int hfd = tracked ? g_os_fds[gfd] : gfd;
+  // Preserve native low-level CRT interop while keeping one stream owner per
+  // descriptor. A tracked descriptor keeps its guest number on fdopen.
+  for (int i = 0; i < k_max_files; ++i) {
+    if (g_os_fds[i] == hfd && (i != gfd || g_os_files[i])) {
+      file_unlock();
+      set_errno_from_host(EINVAL);
+      return nullptr;
+    }
+  }
+  const int slot = tracked ? gfd : free_file_slot_locked();
+  if (slot < 0) {
+    file_unlock();
+    set_errno_from_host(EMFILE);
+    return nullptr;
+  }
 #ifdef _WIN32
-  FILE* f = _fdopen(hfd, m);
+  FILE* f = ::_fdopen(hfd, m);
 #else
   FILE* f = fdopen(hfd, m);
 #endif
-  if (!f) return nullptr;
-  return alloc_file_slot(f, hfd);
+  if (f) set_file_slot_locked(slot, f, hfd);
+  else set_errno_from_host(errno);
+  file_unlock();
+  return f ? &g_files[slot] : nullptr;
 }
 i32 TRT_GUEST_ABI crt__read(i32 gfd, void* buf, u32 cnt) {
   int hfd = host_fd_of(gfd);
@@ -1554,36 +1608,32 @@ i32 TRT_GUEST_ABI crt__open_osfhandle(i64 osfhandle, i32 flags) {
     set_errno_from_host(EINVAL);
     return -1;
   }
-  const int fd = trt_file_dup_host_fd((void*)(uintptr_t)osfhandle);
+  const int fd = trt_file_dup_host_fd((void*)(uintptr_t)osfhandle, access != 0);
   if (fd < 0) {
     set_errno_from_host(errno);
     return -1;
   }
-  const bool append = (flags & 0x0008) != 0; // Windows _O_APPEND
-  const char* mode = access == 0 ? "rb" : access == 1 ? (append ? "ab" : "wb")
-                                                       : (append ? "a+b" : "r+b");
 #ifdef _WIN32
-  FILE* own = ::_fdopen(fd, mode);
+  const bool configured = ::_setmode(fd, (flags & _O_TEXT) ? _O_TEXT : _O_BINARY) >= 0;
 #else
-  FILE* own = fdopen(fd, mode);
+  const int current = fcntl(fd, F_GETFL);
+  constexpr int k_windows_append = 0x0008;
+  const bool configured = current >= 0 &&
+      (!(flags & k_windows_append) || fcntl(fd, F_SETFL, current | O_APPEND) == 0);
 #endif
-  if (!own) {
+  if (!configured) {
     const int error = errno;
-#ifdef _WIN32
-    ::_close(fd);
-#else
-    close(fd);
-#endif
+    close_host_fd(fd);
     set_errno_from_host(error);
     return -1;
   }
-  msvcrt_FILE* slot = alloc_file_slot(own, fd);
-  if (!slot) {
-    fclose(own);
+  const int slot = alloc_file_slot(nullptr, fd);
+  if (slot < 0) {
+    close_host_fd(fd);
     set_errno_from_host(EMFILE);
     return -1;
   }
-  return (i32)(slot - &g_files[0]);
+  return slot;
 }
 
 #ifdef _WIN32
@@ -1622,7 +1672,7 @@ extern "C" i32 TRT_GUEST_ABI trt_ucrt_open_osfhandle(i64 osfhandle, i32 flags) {
       ::_set_errno(EINVAL);
       return -1;
     }
-    const int dup_fd = trt_file_dup_host_fd((void*)(uintptr_t)hv);
+    const int dup_fd = trt_file_dup_host_fd((void*)(uintptr_t)hv, 0);
     if (dup_fd < 0) return -1;
     if (mode && ::_setmode(dup_fd, mode) < 0) {
       const int error = errno;
