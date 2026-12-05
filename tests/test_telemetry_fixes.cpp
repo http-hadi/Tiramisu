@@ -9,6 +9,7 @@
 
 #include "../src/trt/trt.h"
 #include "../src/trt/x86_cpu.h"
+#include "../src/trt/bridge_reg.h"
 
 #include <cerrno>
 #include <cmath>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 
 extern "C" {
 int trt_abi_arg_count(const char* module, const char* symbol);
@@ -135,6 +137,98 @@ static void test_handles_and_sync() {
   check(trt_resolve_module(nullptr, "api-ms-win-crt-stdio-l1-1-0.dll",
                            "_open_osfhandle", 0) == (void*)&trt_ucrt_open_osfhandle,
         "api-ms-win-crt-stdio!_open_osfhandle routes to safe wrapper");
+  check(trt_resolve_module(nullptr, "ucrtbase", "_open_osfhandle", 0) ==
+        (void*)&trt_ucrt_open_osfhandle,
+        "extensionless UCRT forwards to guarded handle adoption");
+}
+
+static void test_crt_descriptor_ownership() {
+  auto open_file = resolve_fn<void*(TRT_STDCALL*)(const char*, u32, u32, void*, u32, u32, void*)>(
+      "kernel32.dll", "CreateFileA");
+  auto close_file = resolve_fn<int(TRT_STDCALL*)(void*)>("kernel32.dll", "CloseHandle");
+  auto get_error = resolve_fn<u32(TRT_STDCALL*)()>("kernel32.dll", "GetLastError");
+  auto nt_close = resolve_fn<u32(TRT_GUEST_ABI*)(void*)>("ntdll.dll", "NtClose");
+  auto adopt = resolve_fn<i32(TRT_GUEST_ABI*)(i64, i32)>("msvcrt.dll", "_open_osfhandle");
+  auto read_fd = resolve_fn<i32(TRT_GUEST_ABI*)(i32, void*, u32)>("msvcrt.dll", "_read");
+  auto close_fd = resolve_fn<i32(TRT_GUEST_ABI*)(i32)>("msvcrt.dll", "_close");
+  check(open_file && close_file && get_error && nt_close && adopt && read_fd && close_fd,
+        "descriptor lifecycle exports resolve");
+  if (!open_file || !close_file || !get_error || !nt_close || !adopt || !read_fd || !close_fd)
+    return;
+
+  char filename[] = ".telemetry-crt-XXXXXX";
+  const int seed = mkstemp(filename);
+  check(seed >= 0, "create local VFS file for CRT adoption");
+  if (seed < 0) return;
+  check(write(seed, "test", 4) == 4, "write descriptor test fixture");
+  close(seed);
+  char path[64];
+  snprintf(path, sizeof(path), "Z:\\%s", filename);
+  void* file = open_file(path, 0x80000000u, 1, nullptr, 3, 0, nullptr);
+  unlink(filename);
+  check(file && file != (void*)(uintptr_t)-1, "open read-only VFS file");
+  if (!file || file == (void*)(uintptr_t)-1) return;
+
+  const i64 handle = (i64)(uintptr_t)file;
+  const int failed_fd = adopt(handle, 2); // _O_RDWR on a read-only file
+  check(failed_fd == -1, "incompatible descriptor mode fails without adopting the original");
+  if (failed_fd >= 0) {
+    // An older implementation can register a second owner of the same stream.
+    return;
+  }
+  const int fd = adopt(handle, 0);
+  check(fd >= 3, "adopt a read-only VFS file into the legacy CRT");
+  check(close_file(file) == 1, "close original VFS file after CRT adoption");
+  check(close_file(file) == 0 && get_error() == 6 && nt_close(file) == 0xC0000008u,
+        "Win32 and NT return invalid handle after the VFS file closes");
+  check(adopt(handle, 0) == -1, "CRT rejects a retired VFS file handle");
+  if (fd < 3) return;
+  char bytes[4]{};
+  check(read_fd(fd, bytes, sizeof(bytes)) == 4 && memcmp(bytes, "test", 4) == 0,
+        "adopted descriptor survives closing the original VFS file");
+  check(close_fd(fd) == 0 && close_fd(fd) == -1,
+        "close releases only the owned descriptor and rejects a duplicate close");
+}
+
+static void test_shell_settings() {
+  auto settings = resolve_fn<void(TRT_STDCALL*)(u32*, u32)>("shell32.dll", "SHGetSettings");
+  auto create = resolve_fn<int(TRT_STDCALL*)(u64, const u16*, u32, void*, u32, u32, void**, u32*)>(
+      "advapi32.dll", "RegCreateKeyExW");
+  auto set = resolve_fn<int(TRT_STDCALL*)(u64, const char*, u32, u32, const u8*, u32)>(
+      "advapi32.dll", "RegSetValueExA");
+  auto close_key = resolve_fn<int(TRT_STDCALL*)(u64)>("advapi32.dll", "RegCloseKey");
+  check(settings && create && set && close_key, "shell options and registry exports resolve");
+  if (!settings || !create || !set || !close_key) return;
+
+  char filename[] = ".telemetry-registry-XXXXXX";
+  const int seed = mkstemp(filename);
+  check(seed >= 0, "create isolated registry fixture");
+  if (seed < 0) return;
+  close(seed);
+  u16 hive[64] = {'Z', ':', '\\'};
+  for (size_t i = 0; filename[i]; ++i) hive[i + 3] = (u8)filename[i];
+  trt_registry_set_hive_path(hive);
+
+  u32 state = 0x8000u;
+  settings(&state, 0x2002u);
+  check(state == 0x8800u, "shell option defaults preserve unrequested bits");
+
+  constexpr char advanced[] = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+  u16 key_name[sizeof(advanced)]{};
+  for (size_t i = 0; i < sizeof(advanced); ++i) key_name[i] = (u8)advanced[i];
+  void* key = nullptr;
+  check(create(0x80000001u, key_name, 0, nullptr, 0, 2, &key, nullptr) == 0,
+        "create guest Explorer preferences");
+  if (key) {
+    const u32 hide_extensions = 0, show_hidden = 1;
+    check(set((uintptr_t)key, "HideFileExt", 0, 4, (const u8*)&hide_extensions, 4) == 0 &&
+          set((uintptr_t)key, "Hidden", 0, 4, (const u8*)&show_hidden, 4) == 0,
+          "write guest Explorer preferences");
+    settings(&state, 0x0003u);
+    check(state == 0x8803u, "shell settings reflect registry and invert HideFileExt");
+    close_key((uintptr_t)key);
+  }
+  unlink(filename);
 }
 
 static void test_abi_and_pe32_crt() {
@@ -250,6 +344,13 @@ static void test_abi_and_pe32_crt() {
   x86_dispatch_import(&ctx, -1, "shlwapi.dll", "StrFormatKBSizeA", &nargs, &is_cdecl);
   check(strcmp((const char*)(ctx.mem.base + str_va), "2 KB") == 0,
         "PE32 StrFormatKBSizeA formats 2048 -> 2 KB");
+
+  x86_mem_write32(&ctx, str_va, 0x9000u);
+  x86_mem_write32(&ctx, ctx.regs.esp + 4u, str_va);
+  x86_mem_write32(&ctx, ctx.regs.esp + 8u, 0x4000u);
+  x86_dispatch_import(&ctx, -1, "shell32.dll", "SHGetSettings", &nargs, &is_cdecl);
+  check(nargs == 2 && !is_cdecl && x86_mem_read32(&ctx, str_va) == 0x8000u,
+        "PE32 SHGetSettings uses the guest output buffer and stdcall ABI");
 
   x86_mem_free(&ctx);
 }
@@ -491,6 +592,8 @@ int main() {
   test_volume_space();
   test_vc10_math_and_dde_lifetime();
   test_handles_and_sync();
+  test_crt_descriptor_ownership();
+  test_shell_settings();
   test_abi_and_pe32_crt();
   test_game_api_resolutions();
 

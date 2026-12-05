@@ -13,6 +13,7 @@
 #include "iso.h"
 #include "vfs_remote.h"
 #include <algorithm>
+#include <cerrno>
 #include <memory>
 #include "trt.h"
 #include "pe.h"
@@ -2138,6 +2139,22 @@ FILE* file_os(void* h) {
 
 // extern-C accessors for gap / ntdll / thread bridges
 extern "C" FILE* trt_file_os(void* h) { return file_os(h); }
+int trt_file_dup_host_fd(void* handle) {
+  std::lock_guard<std::mutex> lock(g_files_mu);
+  const file_rec* record = file_at_locked(handle);
+  if (!record || record->mode == 'd' || record->mode == 'R') {
+    errno = EBADF;
+    return -1;
+  }
+  FILE* file = static_cast<FILE*>(record->os);
+#ifdef _WIN32
+  const int fd = ::_fileno(file);
+  return fd < 0 ? -1 : ::_dup(fd);
+#else
+  const int fd = fileno(file);
+  return fd < 0 ? -1 : dup(fd);
+#endif
+}
 extern "C" int trt_file_is_regular_open(void* h) {
   std::lock_guard<std::mutex> lk(g_files_mu);
   file_rec* r = file_at_locked(h);
@@ -2937,8 +2954,14 @@ int TRT_STDCALL trt_CloseHandle(void* h) {
   }
   std::lock_guard<std::mutex> lk(g_files_mu);
   u32 idx = 0;
-  if (!file_at_locked(h, &idx)) return 1;  // non-file handles: pretend closed
-  return file_release_locked(idx);
+  if (file_at_locked(h, &idx)) return file_release_locked(idx);
+  const uintptr_t value = reinterpret_cast<uintptr_t>(h);
+  if (value == 0 || value == static_cast<uintptr_t>(-1) || value == 0xFFFFFFFFu ||
+      (value >> 20) == 0x777u) {
+    err_ref_for_current_thread() = 6;
+    return 0;
+  }
+  return 1;  // Preserve the fallback for handles outside known registries.
 }
 
 u32 TRT_STDCALL trt_GetFileSize(void* h, u32* hi);

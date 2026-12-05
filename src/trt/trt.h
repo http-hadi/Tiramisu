@@ -358,6 +358,8 @@ void trt_fls_on_thread_exit(void);       // invoke non-null FLS callbacks on exi
 void trt_queue_io_apc(void* fn, u64 err, u64 bytes, void* overlapped);
 int trt_file_release(void* handle);
 int trt_file_stat_size(void* handle, u64* size_out);
+// Return a caller-owned descriptor for a local VFS file, or -1 with errno.
+int trt_file_dup_host_fd(void* handle);
 // Host descriptor + real size behind a guest file handle (bridge_kernel32.cpp).
 // -1 when the handle is not a regular host file. bridge_mem.cpp uses it to
 // file-back read-only views (map the SSD's page cache instead of copying it

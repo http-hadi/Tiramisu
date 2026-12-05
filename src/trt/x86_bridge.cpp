@@ -1454,7 +1454,8 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"kernel32","GetEnvironmentStringsW",0},
         {"kernel32","FreeEnvironmentStringsW",1},
         {"kernel32","IsValidLocale",2},
-        {"shell32","SHGetDiskFreeSpaceExW",4},{"kernel32","GetDiskFreeSpaceExW",4},
+        {"shell32","SHGetDiskFreeSpaceExW",4},{"shell32","SHGetSettings",2},
+        {"kernel32","GetDiskFreeSpaceExW",4},
         {"kernel32","GetDiskFreeSpaceExA",4},
         {"kernel32","GetDriveTypeA",1},
         {"kernel32","FindFirstFileExA",6},
@@ -2209,7 +2210,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"msvcrt","__set_app_type",1},{"msvcrt","__setusermatherr",1},
         {"msvcrt","_controlfp",2},{"msvcrt","_controlfp_s",3},
         {"msvcrt","_set_new_mode",1},{"msvcrt","_lock",1},{"msvcrt","_unlock",1},
-        {"msvcrt","_XcptFilter",2},{"msvcrt","_open_osfhandle",2},
+        {"msvcrt","_XcptFilter",2},{"msvcrt","_open_osfhandle",2},{"msvcrt","_close",1},
         {"msvcrt","qsort",4},{"msvcrt","bsearch",5},{"msvcrt","signal",2},
         {"vcruntime140","__std_exception_copy",2},{"vcruntime140","__std_exception_destroy",1},
         {"vcruntime140","__current_exception",0},{"vcruntime140","__current_exception_context",0},
@@ -2478,6 +2479,7 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
     if ((mod_eq(module, "kernel32") && (sym_eq(symbol, "GetDiskFreeSpaceExW") ||
                                         sym_eq(symbol, "GetDiskFreeSpaceExA"))) ||
         (mod_eq(module, "shell32") && sym_eq(symbol, "SHGetDiskFreeSpaceExW"))) P(0xF);
+    if (mod_eq(module, "shell32") && sym_eq(symbol, "SHGetSettings")) P(0x1);
     if (mod_eq(module, "kernel32")) {
         if (sym_eq(symbol, "CreateFileA") || sym_eq(symbol, "CreateFileW")) P(0x9);
         if (sym_eq(symbol, "ReadFile") || sym_eq(symbol, "WriteFile")) P(0x1A);

@@ -334,7 +334,7 @@ void* resolve_module_export(const char* module, const char* symbol,
   // Intercept ucrtbase handle-adoption before OS ucrtbase passes synthetic
   // handles into kernelbase!GetFileType (STATUS_INVALID_HANDLE 0xc0000008).
   if (!ordinal && symbol && g_ucrt_open_osfhandle_fn &&
-      (name_eq(module, "ucrtbase.dll") ||
+      (name_eq(module, "ucrtbase.dll") || name_eq(module, "ucrtbase") ||
        starts_with_ci(module, "api-ms-win-crt-")) &&
       strcmp(symbol, "_open_osfhandle") == 0) {
     return g_ucrt_open_osfhandle_fn;

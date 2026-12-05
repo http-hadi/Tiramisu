@@ -47,6 +47,9 @@ inline int mk_dir(const char* p) {
 extern "C" {
 // defined in vfs.cpp (C linkage)
 int trt_vfs_resolve_utf16(const u16* guest_path, char* out, size_t out_cap);
+int TRT_GUEST_ABI trt_RegOpenKeyExA(u64, const char*, u32, u32, void**);
+int TRT_GUEST_ABI trt_RegQueryValueExA(u64, const char*, u32*, u32*, u8*, u32*);
+int TRT_GUEST_ABI trt_RegCloseKey(u64);
 }
 
 // unique name, file scope, OUTSIDE extern "C" (the log collision rule)
@@ -63,6 +66,52 @@ constexpr int E_INVALIDARG_ = (int)0x80070057;
 [[maybe_unused]] constexpr int E_HANDLE_ = (int)0x80070006;
 constexpr u32 k_max_path = 260;
 constexpr u32 CSIDL_FLAG_CREATE = 0x8000;
+
+void TRT_STDCALL shell_SHGetSettings(u32* flags, u32 mask) {
+  if (!flags || (mask & 0xFFABu) == 0) return;
+  constexpr const char* advanced =
+      "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+  void* key = nullptr;
+  trt_RegOpenKeyExA(0x80000001u, advanced, 0, 1, &key); // HKCU, KEY_QUERY_VALUE
+
+  // SSF_* request flags and SHELLFLAGSTATE bit offsets differ.
+  struct option {
+    u32 mask;
+    u8 bit;
+    const char* value_name;
+    u32 enabled_value;
+    bool default_enabled;
+  };
+  constexpr option options[] = {
+      {0x0001, 0,  "Hidden",          1, false},
+      {0x0002, 1,  "HideFileExt",     0, false},
+      {0x8000, 2,  "ConfirmFileDelete", 0, true},
+      {0x0020, 3,  "ShowSuperHidden", 1, false},
+      {0x0008, 4,  "ShowCompColor",   1, false},
+      {0x0080, 5,  nullptr,           0, true},
+      {0x0200, 6,  nullptr,           0, false},
+      {0x0400, 7,  nullptr,           0, false},
+      {0x0800, 8,  "DontPrettyPath",  1, false},
+      {0x0100, 9,  "ShowAttribCol",   1, false},
+      {0x1000, 10, "MapNetDrvBtn",    1, false},
+      {0x2000, 11, "ShowInfoTip",     1, true},
+      {0x4000, 12, "HideIcons",       1, false},
+  };
+  for (const auto& o : options) {
+    if (!(mask & o.mask)) continue;
+    bool enabled = o.default_enabled;
+    if (key && o.value_name) {
+      u32 value = 0, type = 0, bytes = sizeof(value);
+      if (trt_RegQueryValueExA((uintptr_t)key, o.value_name, nullptr, &type,
+                              (u8*)&value, &bytes) == 0 && type == 4 && bytes == sizeof(value)) {
+        enabled = value == o.enabled_value;
+      }
+    }
+    const u32 state_mask = 1u << o.bit;
+    *flags = (*flags & ~state_mask) | (enabled ? state_mask : 0);
+  }
+  if (key) trt_RegCloseKey((uintptr_t)key);
+}
 
 // csidl -> vfs path (utf8). Returns 0 = known, 1 = unsupported (named).
 int csidl_path(u32 csidl, char* out, u32 cap) {
@@ -713,8 +762,10 @@ int trt_bridge_register_shell(void) {
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
   static const trt_named_fn k_shell_only[] = {
       {"SHGetDiskFreeSpaceExW", (void*)&trt_GetDiskFreeSpaceExW},
+      {"SHGetSettings", (void*)&shell_SHGetSettings},
   };
-  trt_module_register("shell32.dll", TRT_ROUTE_BUILTIN, k_shell_only, 1);
+  trt_module_register("shell32.dll", TRT_ROUTE_BUILTIN, k_shell_only,
+                      (int)(sizeof(k_shell_only) / sizeof(k_shell_only[0])));
   // shfolder.dll is a thin shim onto SHGetFolderPath — same export set
   trt_module_register("shfolder.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

@@ -1233,16 +1233,35 @@ i32 TRT_GUEST_ABI crt_freopen_s(void** out, const char* p, const char* m, void* 
   return 0;
 }
 
-i32 TRT_GUEST_ABI crt_fclose(void* gf) {
-  int slot = -1;
-  FILE* osf = os_file_of(gf, &slot);
-  if (!osf || slot < 3) return EOF;
-  file_lock();
+FILE* take_file_slot_locked(int slot) {
+  if (slot < 3 || slot >= k_max_files) return nullptr;
+  FILE* osf = g_os_files[slot];
   g_os_files[slot] = nullptr;
   g_os_fds[slot] = -1;
   memset(&g_files[slot], 0, sizeof(g_files[slot]));
+  return osf;
+}
+
+i32 TRT_GUEST_ABI crt_fclose(void* gf) {
+  file_lock();
+  init_files_locked();
+  FILE* osf = take_file_slot_locked(file_slot_of(gf));
   file_unlock();
-  return fclose(osf);
+  return osf ? fclose(osf) : EOF;
+}
+
+i32 TRT_GUEST_ABI crt__close(i32 fd) {
+  file_lock();
+  init_files_locked();
+  FILE* osf = take_file_slot_locked(fd);
+  file_unlock();
+  if (!osf) {
+    set_errno_from_host(EBADF);
+    return -1;
+  }
+  const int result = fclose(osf);
+  if (result != 0) set_errno_from_host(errno);
+  return result;
 }
 
 u64 TRT_GUEST_ABI crt_fread(void* ptr, u64 sz, u64 nm, void* gf) {
@@ -1526,46 +1545,63 @@ i32 TRT_GUEST_ABI crt__fstat64(i32 gfd, win64_stat64* out) {
   out->w_ctime = (i64)st.st_ctime;
   return 0;
 }
-extern "C" FILE* trt_file_os(void* h);
-
 i32 TRT_GUEST_ABI crt__open_osfhandle(i64 osfhandle, i32 flags) {
-  (void)flags;
-  if (osfhandle == 0 || osfhandle == -1) {
-    set_errno_from_host(EBADF);
-    return -1;
-  }
   if (osfhandle == -10 || osfhandle == -11 || osfhandle == -12) {
     return (i32)(-osfhandle - 10);
   }
-  FILE* osf = trt_file_os((void*)(uintptr_t)osfhandle);
-  if (!osf) {
-    set_errno_from_host(EBADF);
+  const int access = flags & 3;
+  if (access == 3) {
+    set_errno_from_host(EINVAL);
     return -1;
   }
+  const int fd = trt_file_dup_host_fd((void*)(uintptr_t)osfhandle);
+  if (fd < 0) {
+    set_errno_from_host(errno);
+    return -1;
+  }
+  const bool append = (flags & 0x0008) != 0; // Windows _O_APPEND
+  const char* mode = access == 0 ? "rb" : access == 1 ? (append ? "ab" : "wb")
+                                                       : (append ? "a+b" : "r+b");
 #ifdef _WIN32
-  int raw_fd = ::_fileno(osf);
-  int dup_fd = (raw_fd >= 0) ? ::_dup(raw_fd) : -1;
-  FILE* own = (dup_fd >= 0) ? ::_fdopen(dup_fd, "r+b") : osf;
+  FILE* own = ::_fdopen(fd, mode);
 #else
-  int raw_fd = fileno(osf);
-  int dup_fd = (raw_fd >= 0) ? dup(raw_fd) : -1;
-  FILE* own = (dup_fd >= 0) ? fdopen(dup_fd, "rb") : osf;
+  FILE* own = fdopen(fd, mode);
 #endif
-  msvcrt_FILE* slot = alloc_file_slot(own ? own : osf, dup_fd >= 0 ? dup_fd : raw_fd);
+  if (!own) {
+    const int error = errno;
+#ifdef _WIN32
+    ::_close(fd);
+#else
+    close(fd);
+#endif
+    set_errno_from_host(error);
+    return -1;
+  }
+  msvcrt_FILE* slot = alloc_file_slot(own, fd);
   if (!slot) {
-    if (own && own != osf) fclose(own);
-    else if (dup_fd >= 0) {
-#ifdef _WIN32
-      ::_close(dup_fd);
-#else
-      close(dup_fd);
-#endif
-    }
+    fclose(own);
     set_errno_from_host(EMFILE);
     return -1;
   }
   return (i32)(slot - &g_files[0]);
 }
+
+#ifdef _WIN32
+using pfn_open_osf = i32 (TRT_GUEST_ABI*)(i64, i32);
+
+// The console can raise STATUS_INVALID_HANDLE instead of returning an error
+// from the native GetFileType path. Leave unrelated faults to the usual handler.
+__declspec(noinline) static i32 open_native_osfhandle(pfn_open_osf open, i64 handle,
+                                                      i32 flags) {
+  __try {
+    return open(handle, flags);
+  } __except (GetExceptionCode() == 0xC0000008u ? EXCEPTION_EXECUTE_HANDLER
+                                             : EXCEPTION_CONTINUE_SEARCH) {
+    ::_set_errno(EBADF);
+    return -1;
+  }
+}
+#endif
 
 // Guard real OS ucrtbase!_open_osfhandle against Tiramisu synthetic handles
 // (0x777... VFS handles, 0x5B... sync handles, -10..-12 stdio pseudo handles).
@@ -1581,28 +1617,34 @@ extern "C" i32 TRT_GUEST_ABI trt_ucrt_open_osfhandle(i64 osfhandle, i32 flags) {
     return ::_open("NUL", (std_fd == 0) ? _O_RDONLY : _O_WRONLY);
   }
   if ((hv >> 20) == 0x777ull) {
-    FILE* f = trt_file_os((void*)(uintptr_t)hv);
-    if (!f) { ::_set_errno(EBADF); return -1; }
-    const int hfd = ::_fileno(f);
-    const int dup_fd = (hfd >= 0) ? ::_dup(hfd) : -1;
-    if (dup_fd < 0) { ::_set_errno(EBADF); return -1; }
-    if (flags & _O_TEXT) ::_setmode(dup_fd, _O_TEXT);
-    else if (flags & _O_BINARY) ::_setmode(dup_fd, _O_BINARY);
+    const int mode = flags & (_O_TEXT | _O_BINARY | _O_WTEXT | _O_U16TEXT | _O_U8TEXT);
+    if (mode && (mode & (mode - 1))) {
+      ::_set_errno(EINVAL);
+      return -1;
+    }
+    const int dup_fd = trt_file_dup_host_fd((void*)(uintptr_t)hv);
+    if (dup_fd < 0) return -1;
+    if (mode && ::_setmode(dup_fd, mode) < 0) {
+      const int error = errno;
+      ::_close(dup_fd);
+      ::_set_errno(error);
+      return -1;
+    }
     return dup_fd;
   }
   // Reject non-file synthetic handles before OS GetFileType can trap.
-  if (hv == 0 || hv == (u64)-1 || (hv & 0xFFF00000ull) == 0x5B000000ull ||
+  if (hv == 0 || hv == (u64)-1 || hv == 0xFFFFFFFFu ||
+      (hv & 0xFFF00000ull) == 0x5B000000ull ||
       (hv >> 20) == 0x530ull || (hv & 0xFFFF0000ull) == 0x70000000ull ||
       (hv >> 20) == 0x778ull) {
     ::_set_errno(EBADF);
     return -1;
   }
-  using pfn_open_osf = i32 (TRT_GUEST_ABI*)(i64, i32);
   static pfn_open_osf s_real = []() -> pfn_open_osf {
     HMODULE u = ::GetModuleHandleW(L"ucrtbase.dll");
     return u ? (pfn_open_osf)::GetProcAddress(u, "_open_osfhandle") : nullptr;
   }();
-  if (s_real) return s_real(osfhandle, flags);
+  if (s_real) return open_native_osfhandle(s_real, osfhandle, flags);
   ::_set_errno(EBADF);
   return -1;
 #else
@@ -3032,6 +3074,7 @@ const trt_named_fn k_msvcrt_fns[] = {
     {"perror",             (void*)&crt_perror},
     {"_fileno",            (void*)&crt__fileno},
     {"_fdopen",            (void*)&crt__fdopen},
+    {"_close",             (void*)&crt__close},
     {"_read",              (void*)&crt__read},
     {"_write",             (void*)&crt__write},
     {"_lseeki64",          (void*)&crt__lseeki64},
