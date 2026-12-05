@@ -2065,12 +2065,18 @@ struct nt_directory_cursor {
   void reset();
 };
 
+struct file_completion {
+  u64 port = 0;
+  u64 key = 0;
+  u32 modes = 0;
+};
+
 struct file_rec {
   void* os;
   u8 mode;
   u32 refs;
   char vpath[512];
-  u32 io_modes;
+  file_completion completion;
   std::unique_ptr<nt_directory_cursor> directory;
 };
 std::deque<file_rec> g_files;
@@ -2124,6 +2130,7 @@ int file_release_locked(u32 idx) {
   g_files[idx].directory.reset();
   g_files[idx].os = nullptr;
   g_files[idx].refs = 0;
+  g_files[idx].completion = {};
   g_files[idx].vpath[0] = 0;
   return 1;
 }
@@ -2139,6 +2146,16 @@ FILE* file_os(void* h) {
 
 // extern-C accessors for gap / ntdll / thread bridges
 extern "C" FILE* trt_file_os(void* h) { return file_os(h); }
+u32 trt_file_bind_iocp(void* handle, u64 port, u64 key) {
+  std::lock_guard<std::mutex> lock(g_files_mu);
+  file_rec* rec = file_at_locked(handle);
+  if (!rec) return 6;   // ERROR_INVALID_HANDLE
+  if (rec->completion.port) return 87; // ERROR_INVALID_PARAMETER
+  rec->completion.port = port;
+  rec->completion.key = key;
+  return 0;
+}
+
 int trt_file_dup_host_fd(void* handle, int require_write) {
   std::lock_guard<std::mutex> lock(g_files_mu);
   const file_rec* record = file_at_locked(handle);
@@ -2219,7 +2236,6 @@ void* file_alloc(FILE* os, u8 mode, const char* vpath = nullptr) {
       g_files[i].os = os;
       g_files[i].mode = mode;
       g_files[i].refs = 1;
-      g_files[i].io_modes = 0;  // a reused slot resets its notification modes
       snprintf(g_files[i].vpath, sizeof(g_files[i].vpath), "%s",
                vpath ? vpath : "");
       return (void*)(uintptr_t)(0x77700000u | (u32)i);
@@ -2575,18 +2591,18 @@ void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
   return file_alloc(os, write ? 'w' : 'r', vpath);
 }
 
-static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
-                          void* overlapped, size_t* n_out, u32* io_err_out);
 // mmap fast path for large positional reads (defined below; shared with
 // trt_file_pread — the streaming engines' window population).
 static bool file_pread_mmap_locked(FILE* os, u64 offset, void* dst,
                                    size_t bytes, size_t* got_out);
 
 static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
-                          void* overlapped, size_t* n_out, u32* io_err_out) {
+                          void* overlapped, size_t* n_out, u32* io_err_out,
+                          file_completion* completion_out = nullptr) {
   std::unique_lock<std::mutex> lk(g_files_mu);
   u32 rec_idx = 0;
   file_rec* rec = file_at_locked(h, &rec_idx);
+  if (rec && completion_out) *completion_out = rec->completion;
   // .252 FIX: directory handles (mode 'd') are not FILE* --
   // ReadFile/WriteFile on a directory fails with
   // ERROR_ACCESS_DENIED on real Windows, so fail here instead
@@ -2672,25 +2688,32 @@ static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
   return 1;
 }
 
+static void signal_file_completion(void* overlapped, const file_completion& completion,
+                                  u32 bytes) {
+  extern int TRT_STDCALL trt_SetEvent(u64 handle);
+  auto* ov = static_cast<u64*>(overlapped);
+  ov[0] = 0;
+  ov[1] = bytes;
+  const u64 tagged_event = ov[3];
+  const u64 event = tagged_event & ~1ull;
+  if (event) trt_SetEvent(event);
+  if (completion.port && !(completion.modes & 1u) && !(tagged_event & 1u)) {
+    trt_iocp_notify_io(completion.port, completion.key, bytes, overlapped);
+  }
+}
+
 int TRT_STDCALL trt_ReadFile(void* h, void* buf, u32 bytes, u32* read,
                              void* overlapped) {
-  extern int TRT_STDCALL trt_SetEvent(u64 handle);
-  extern void trt_iocp_notify_io(u64 file_handle, u32 bytes, void* overlapped);
   size_t n = 0;
+  file_completion completion;
   if (!buf || !trt_va_prepare_data_range(buf, bytes) ||
-      !file_xfer_impl(h, buf, bytes, 0, overlapped, &n, nullptr)) {
+      !file_xfer_impl(h, buf, bytes, 0, overlapped, &n, nullptr,
+                     overlapped ? &completion : nullptr)) {
     if (read) *read = 0;
     return 0;
   }
   if (read) *read = (u32)n;
-  if (overlapped) {
-    u64* ov = (u64*)overlapped;
-    ov[0] = 0;
-    ov[1] = (u64)n;
-    const u64 hev = ov[3];
-    if (hev) trt_SetEvent(hev);
-    trt_iocp_notify_io((u64)(uintptr_t)h, (u32)n, overlapped);
-  }
+  if (overlapped) signal_file_completion(overlapped, completion, (u32)n);
   return 1;
 }
 
@@ -2700,8 +2723,6 @@ void console_log_bytes(const char* buf, u32 bytes);
 
 int TRT_STDCALL trt_WriteFile(void* h, const void* buf, u32 bytes, u32* written,
                               void* overlapped) {
-  extern int TRT_STDCALL trt_SetEvent(u64 handle);
-  extern void trt_iocp_notify_io(u64 file_handle, u32 bytes, void* overlapped);
   // Synthetic stdio: the Win32 standard pseudo-handles route to the log ring
   // so the guest's own stdout/stderr (Godot's error log) is a discovery
   // surface. Raw bytes only — no console-mode surface exists behind these.
@@ -2714,20 +2735,15 @@ int TRT_STDCALL trt_WriteFile(void* h, const void* buf, u32 bytes, u32* written,
     return 1;
   }
   size_t n = 0;
+  file_completion completion;
   if (!buf || !trt_va_prepare_data_range(buf, bytes) ||
-      !file_xfer_impl(h, (void*)buf, bytes, 1, overlapped, &n, nullptr)) {
+      !file_xfer_impl(h, (void*)buf, bytes, 1, overlapped, &n, nullptr,
+                     overlapped ? &completion : nullptr)) {
     if (written) *written = 0;
     return 0;
   }
   if (written) *written = (u32)n;
-  if (overlapped) {
-    u64* ov = (u64*)overlapped;
-    ov[0] = 0;
-    ov[1] = (u64)n;
-    const u64 hev = ov[3];
-    if (hev) trt_SetEvent(hev);
-    trt_iocp_notify_io((u64)(uintptr_t)h, (u32)n, overlapped);
-  }
+  if (overlapped) signal_file_completion(overlapped, completion, (u32)n);
   return 1;
 }
 
@@ -10406,10 +10422,8 @@ u32 TRT_STDCALL trt_GetCurrentPackagePath(u32* len, u16* path) {
 }
 
 // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (0x1) / FILE_SKIP_SET_EVENT_ON_HANDLE
-// (0x2), stored per file handle. trt_iocp_notify_io (bridge_thread.cpp)
-// consults bit 0 so a SUCCESSFUL overlapped I/O signals the event but does
-// NOT post a completion packet — the previous ok-stub handed engines that
-// set the flag phantom double-completions (event AND packet).
+// (0x2), stored per file record with the completion port and key. Bit 0
+// suppresses the completion packet for a successful overlapped transfer.
 int TRT_STDCALL trt_SetFileCompletionNotificationModes(void* file_handle, u8 flags) {
   if (!file_handle || file_handle == (void*)(uintptr_t)-1) {
     trt_SetLastError(6u); // ERROR_INVALID_HANDLE
@@ -10431,7 +10445,7 @@ int TRT_STDCALL trt_SetFileCompletionNotificationModes(void* file_handle, u8 fla
       trt_SetLastError(6u);
       return 0;
     }
-    rec->io_modes = flags;
+    rec->completion.modes = flags;
   }
   char line[160];
   snprintf(line, sizeof(line),
@@ -10441,14 +10455,6 @@ int TRT_STDCALL trt_SetFileCompletionNotificationModes(void* file_handle, u8 fla
            (flags & 0x2u) ? " [SKIP_SET_EVENT_ON_HANDLE]" : "");
   trt_core_log(line);
   return 1;
-}
-
-// Consulted by the IOCP notify path (bridge_thread.cpp): bit 0 suppresses
-// the success completion packet for this handle.
-extern "C" int trt_file_io_modes(void* file_handle) {
-  std::lock_guard<std::mutex> lk(g_files_mu);
-  const file_rec* rec = file_at_locked(file_handle);
-  return rec ? (int)rec->io_modes : 0;
 }
 
 // ---- Sprint 1 gap batch: interlocked primitives (master prompt 1B) -------

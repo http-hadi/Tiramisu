@@ -5,6 +5,7 @@
 #endif
 
 #include "trt.h"
+#include "bridge_thread.h"
 #include "thunk.h"
 #include "images.h"
 
@@ -33,9 +34,6 @@ extern std::atomic<u64> g_wa_timed_out;
 // wedged owner.
 extern "C" void trt_cs_stall_probe_pause(void);
 
-// Per-handle file completion-notification modes (definition in
-// bridge_kernel32.cpp): bit 0 = FILE_SKIP_COMPLETION_PORT_ON_SUCCESS.
-extern "C" int trt_file_io_modes(void* file_handle);
 #include <mutex>
 #include <string>
 #include <thread>
@@ -234,12 +232,6 @@ std::condition_variable g_sync_cv;
 std::deque<sync_object> g_objects;  // pointer-stable across push_back!
 std::vector<u32> g_free_indices;
 std::unordered_map<std::string, u64> g_named_objects;
-
-struct iocp_assoc {
-  u64 iocp_handle;
-  u64 completion_key;
-};
-std::unordered_map<u64, iocp_assoc> g_iocp_assocs;
 
 struct apc_item {
   void* fn = nullptr;
@@ -1851,16 +1843,20 @@ std::vector<u16> ansi_to_utf16(const char* s) {
   return out;
 }
 
-// Handle encoding: low 32 bits = 0x5B000000u | (idx & 0xFFFFFu),
-// high 32 bits = generation (tolerates 0 if caller truncated to 32 bits).
+// Leave the low two bits clear for Windows handle tags such as hEvent bit 0.
+// The high 32 bits carry the generation (0 after a PE32 truncation).
+constexpr u32 k_sync_index_limit = 1u << 18;
+
+u32 sync_handle_index(u64 h) { return ((u32)h & 0xFFFFFu) >> 2; }
+
 u64 make_handle(u32 idx, u32 gen) {
-  return ((u64)gen << 32) | (0x5B000000u | (idx & 0xFFFFFu));
+  return ((u64)gen << 32) | (0x5B000000u | (idx << 2));
 }
 
 sync_object* object_for_locked(u64 h, u32* out_idx = nullptr) {
   const u32 lo = (u32)h;
-  if ((lo & 0xFFF00000u) != 0x5B000000u) return nullptr;
-  const u32 idx = lo & 0xFFFFFu;
+  if ((lo & 0xFFF00003u) != 0x5B000000u) return nullptr;
+  const u32 idx = sync_handle_index(h);
   if (idx >= g_objects.size()) return nullptr;
   sync_object* o = &g_objects[idx];
   if (o->kind == OBJ_NONE) return nullptr;
@@ -1876,7 +1872,7 @@ u64 alloc_object_locked(obj_kind kind) {
     idx = g_free_indices.back();
     g_free_indices.pop_back();
   } else {
-    if (g_objects.size() >= 0xFFFFFu) return 0;
+    if (g_objects.size() >= k_sync_index_limit) return 0;
     idx = (u32)g_objects.size();
     g_objects.emplace_back();
   }
@@ -1916,17 +1912,8 @@ void maybe_reclaim_object_locked(u32 idx) {
   if (!o.name.empty()) {
     auto it = g_named_objects.find(o.name);
     if (it != g_named_objects.end() &&
-        ((u32)it->second & 0xFFFFFu) == idx) {
+        sync_handle_index(it->second) == idx) {
       g_named_objects.erase(it);
-    }
-  }
-  if (o.kind == OBJ_IOCP) {
-    for (auto it = g_iocp_assocs.begin(); it != g_iocp_assocs.end();) {
-      if (((u32)it->second.iocp_handle & 0xFFFFFu) == idx) {
-        it = g_iocp_assocs.erase(it);
-      } else {
-        ++it;
-      }
     }
   }
 #if defined(_WIN32)
@@ -2468,20 +2455,12 @@ void TRT_STDCALL trt_SetLastError(u32 err);
 u32 TRT_STDCALL trt_GetCurrentThreadId(void);
 int TRT_STDCALL trt_SetEvent(u64 handle);
 
-// Called by bridge_kernel32 ReadFile/WriteFile when OVERLAPPED != nullptr
-void trt_iocp_notify_io(u64 file_handle, u32 bytes, void* overlapped) {
+// File I/O captures the binding before releasing its file lock.
+void trt_iocp_notify_io(u64 port_handle, u64 key, u32 bytes, void* overlapped) {
   std::lock_guard<std::mutex> lk(g_obj_mu);
-  auto it = g_iocp_assocs.find(file_handle);
-  if (it == g_iocp_assocs.end()) return;
-  // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (bridge_kernel32.cpp stores the
-  // per-handle modes): a successful overlapped I/O signals the OVERLAPPED
-  // event but posts NO completion packet — posting one anyway handed
-  // engines that set the flag phantom double-completions.
-  if (trt_file_io_modes((void*)(uintptr_t)file_handle) & 0x1u) return;
-  sync_object* port = object_for_locked(it->second.iocp_handle);
+  sync_object* port = object_for_locked(port_handle);
   if (!port || port->kind != OBJ_IOCP || port->iocp_closed) return;
-  port->iocp_queue.push_back(
-      iocp_packet{bytes, it->second.completion_key, overlapped});
+  port->iocp_queue.push_back(iocp_packet{bytes, key, overlapped});
   g_sync_cv.notify_all();
 }
 
@@ -3631,8 +3610,7 @@ extern "C" void spin_sample_main_ip_gap(u32 tid, int is_final) {
         for (size_t i = 0; i < g_objects.size(); ++i) {
           auto& wo = g_objects[i];
           if (wo.win_handle == (HANDLE)(uintptr_t)s.rcx) {
-            rwinguest = ((u64)wo.generation << 32) |
-                        (0x5B000000u | (u32)i);
+            rwinguest = make_handle((u32)i, wo.generation);
             break;
           }
         }
@@ -5074,24 +5052,37 @@ u64 TRT_STDCALL trt_CreateIoCompletionPort(void* file_handle,
                                            u64 completion_key,
                                            u32 concurrent_threads) {
   (void)concurrent_threads;
+  const auto file_value = (uintptr_t)file_handle;
+  const bool standalone = file_value == (uintptr_t)-1 || file_value == 0xFFFFFFFFu;
+  if (!file_handle || (standalone && existing_port)) {
+    trt_SetLastError(file_handle ? 87 : 6);
+    return 0;
+  }
   std::lock_guard<std::mutex> lk(g_obj_mu);
   u64 port = existing_port;
+  u32 idx = 0;
   if (!port) {
     port = alloc_object_locked(OBJ_IOCP);
     if (!port) {
       trt_SetLastError(8);
       return 0;
     }
-  } else {
-    sync_object* po = object_for_locked(port);
-    if (!po || po->kind != OBJ_IOCP) {
-      trt_SetLastError(6);
+  }
+  sync_object* po = object_for_locked(port, &idx);
+  if (!po || po->kind != OBJ_IOCP || po->iocp_closed) {
+    trt_SetLastError(6);
+    return 0;
+  }
+  if (!standalone) {
+    const u32 error = trt_file_bind_iocp(file_handle, make_handle(idx, po->generation), completion_key);
+    if (error) {
+      if (!existing_port) {
+        po->handle_refs = 0;
+        maybe_reclaim_object_locked(idx);
+      }
+      trt_SetLastError(error);
       return 0;
     }
-  }
-  if (file_handle && file_handle != (void*)(uintptr_t)(i64)-1) {
-    g_iocp_assocs[(u64)(uintptr_t)file_handle] =
-        iocp_assoc{port, completion_key};
   }
   return port;
 }
@@ -5251,10 +5242,11 @@ int TRT_STDCALL trt_GetOverlappedResultEx(void* h, void* ovl, u32* bytes,
   }
   const u64* ov = (const u64*)ovl;
   if (ov[0] == 0x103u /*STATUS_PENDING*/) {
-    if (ov[3] != 0) {
+    const u64 event = ov[3] & ~1ull;
+    if (event != 0) {
       const u32 w = alertable
-                        ? trt_WaitForSingleObjectEx(ov[3], ms, alertable)
-                        : trt_WaitForSingleObject(ov[3], ms);
+                        ? trt_WaitForSingleObjectEx(event, ms, alertable)
+                        : trt_WaitForSingleObject(event, ms);
       if (w == 0xC0u) {
         trt_SetLastError(0xC0u);  // WAIT_IO_COMPLETION
         return 0;
@@ -5428,11 +5420,11 @@ int TRT_STDCALL trt_sync_close(u64 handle) {
   u32 idx = 0;
   sync_object* o = object_for_locked(handle, &idx);
   if (!o) return 0;
-  if (o->kind == OBJ_IOCP) {
+  if (o->handle_refs > 0) --o->handle_refs;
+  if (o->kind == OBJ_IOCP && !o->handle_refs) {
     o->iocp_closed = true;
     g_sync_cv.notify_all();
   }
-  if (o->handle_refs > 0) --o->handle_refs;
   maybe_reclaim_object_locked(idx);
   return 1;
 }

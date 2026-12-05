@@ -32,6 +32,8 @@ void* TRT_STDCALL trt_CreateFileW(const u16* path, u32 access, u32 share,
                                   void* security, u32 disposition, u32 flags,
                                   void* template_handle);
 int TRT_STDCALL trt_CloseHandle(void* h);
+int TRT_STDCALL trt_DuplicateHandle(void* src_proc, void* src_h, void* dst_proc,
+                                   void** out_h, u32 access, int inherit, u32 options);
 int TRT_STDCALL trt_ReadFile(void* h, void* buf, u32 bytes, u32* read,
                              void* overlapped);
 u64 TRT_STDCALL trt_CreateIoCompletionPort(void* file_handle, u64 existing,
@@ -191,7 +193,9 @@ int main() {
               trt_GetLastError() == 258,
           "drained queue times out (WAIT_TIMEOUT)");
 
+    trt_CloseHandle((void*)(uintptr_t)ev);
     trt_CloseHandle((void*)(uintptr_t)port);
+    trt_CloseHandle(fh);
   }
 
   // =========================================================================
@@ -199,8 +203,9 @@ int main() {
   // =========================================================================
   printf("block B: skip-completion-on-success honored\n");
   {
+    fh = trt_CreateFileW(fname, 0x80000000u, 1, nullptr, 3, 0x80, nullptr);
     const u64 port = trt_CreateIoCompletionPort(fh, 0, 0x1111u, 1);
-    CHECK(port != 0, "file associated (second port)");
+    CHECK(port != 0, "a new file handle associates with the second port");
 
     CHECK(trt_SetFileCompletionNotificationModes(fh, 0x1) == 1,
           "SetFileCompletionNotificationModes(SKIP_ON_SUCCESS) accepted");
@@ -233,6 +238,7 @@ int main() {
     CHECK(trt_GetQueuedCompletionStatus(port, &q_bytes, &q_key, &q_ov, 500) == 1,
           "packets post again after the flag clears");
 
+    trt_CloseHandle((void*)(uintptr_t)ev);
     trt_CloseHandle((void*)(uintptr_t)port);
   }
 
@@ -258,6 +264,8 @@ int main() {
   // =========================================================================
   printf("block D: FIFO packet order\n");
   {
+    trt_CloseHandle(fh);
+    fh = trt_CreateFileW(fname, 0x80000000u, 1, nullptr, 3, 0x80, nullptr);
     const u64 port = trt_CreateIoCompletionPort(fh, 0, 0x2222u, 1);
     ov_t ovs[3] = {};
     for (int i = 0; i < 3; ++i) {
@@ -343,11 +351,75 @@ int main() {
               got == 0,
           "read past EOF returns a clean zero-byte read");
 
+    trt_CloseHandle((void*)(uintptr_t)ev);
     trt_CloseHandle((void*)(uintptr_t)port);
     trt_CloseHandle(bf);
   }
 
   trt_CloseHandle(fh);
+
+  printf("block F: file association lifetime and tagged events\n");
+  {
+    const auto open_read = [&] {
+      return trt_CreateFileW(fname, 0x80000000u, 1, nullptr, 3, 0x80, nullptr);
+    };
+    void* original = open_read();
+    constexpr u64 key = 0xC0FFEEu;
+    const u64 port = trt_CreateIoCompletionPort(original, 0, key, 1);
+    CHECK(port != 0, "file binds to the original completion port");
+    const auto invalid = (void*)(uintptr_t)-1;
+    const u64 other = trt_CreateIoCompletionPort(invalid, 0, 0, 1);
+    CHECK(other != 0, "INVALID_HANDLE_VALUE creates a standalone port");
+    CHECK(trt_CreateIoCompletionPort(original, other, 22, 1) == 0 && trt_GetLastError() == 87,
+          "a bound file cannot switch to another port");
+
+    const u64 event = trt_CreateEventW(nullptr, 0, 0, nullptr);
+    CHECK(event && !(event & 3), "event handle leaves both tag bits available");
+    ov_t tagged{};
+    tagged.hevent = event | 1u;
+    u8 data[8];
+    u32 got = 0;
+    CHECK(trt_ReadFile(original, data, sizeof(data), &got, &tagged) && got == sizeof(data),
+          "tagged OVERLAPPED read completes");
+    CHECK(trt_WaitForSingleObject(event, 0) == 0, "tagged hEvent signals the underlying event");
+    void* packet = nullptr;
+    u64 packet_key = 0;
+    CHECK(!trt_GetQueuedCompletionStatus(port, nullptr, nullptr, &packet, 0) &&
+              trt_GetLastError() == 258 && !packet,
+          "the hEvent low bit suppresses the completion packet");
+
+    ov_t normal{};
+    CHECK(trt_ReadFile(original, data, sizeof(data), &got, &normal), "untagged read completes");
+    CHECK(trt_GetQueuedCompletionStatus(port, nullptr, &packet_key, &packet, 0) &&
+              packet == &normal && packet_key == key,
+          "the next untagged read posts to the original port and key");
+
+    void* duplicate = nullptr;
+    CHECK(trt_DuplicateHandle(invalid, (void*)(uintptr_t)port, invalid, &duplicate,
+                              0, 0, 2) && duplicate,
+          "the completion port can be duplicated");
+    if (duplicate) trt_CloseHandle(duplicate);
+    ov_t after_duplicate{};
+    CHECK(trt_ReadFile(original, data, sizeof(data), &got, &after_duplicate) &&
+              trt_GetQueuedCompletionStatus(port, nullptr, &packet_key, &packet, 0) &&
+              packet == &after_duplicate && packet_key == key,
+          "closing a duplicate leaves the original port active");
+    trt_CloseHandle(original);
+    CHECK(trt_CreateIoCompletionPort(original, port, key, 1) == 0 && trt_GetLastError() == 6,
+          "a closed file cannot be associated with a port");
+
+    void* fresh = open_read();
+    ov_t unbound{};
+    CHECK(trt_ReadFile(fresh, data, sizeof(data), &got, &unbound),
+          "a fresh open of the file completes its own read");
+    CHECK(!trt_GetQueuedCompletionStatus(port, nullptr, nullptr, &packet, 0) &&
+              trt_GetLastError() == 258 && !packet,
+          "the fresh open does not inherit the old port");
+    trt_CloseHandle(fresh);
+    trt_CloseHandle((void*)(uintptr_t)event);
+    trt_CloseHandle((void*)(uintptr_t)other);
+    trt_CloseHandle((void*)(uintptr_t)port);
+  }
 
   printf("RESULT: %s (%d failures)\n", failures ? "FAILURES" : "ALL PASS",
          failures);
