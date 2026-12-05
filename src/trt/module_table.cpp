@@ -104,8 +104,15 @@ const dll_alias k_dll_aliases[] = {
 
 const char* dll_alias_lookup(const char* name);  // defined below (case-insens)
 
+const char* canonical_core_module(const char* name) {
+  if (name_eq(name, "kernel32legacy") || name_eq(name, "kernel32legacy.dll"))
+    return "kernel32.dll";
+  return name;
+}
+
 int find_module(const char* name) {
   if (!name) return -1;
+  name = canonical_core_module(name);
   for (int i = 0; i < g_module_count; ++i)
     if (name_eq(name, g_modules[i].name)) return i;
   // PE export forwarders omit ".dll" (e.g. "KERNELBASE.CreateFileW" -> "KERNELBASE").
@@ -206,6 +213,7 @@ static bool is_crt_module(const char* name) {
 }
 
 bool is_overridable_module(const char* name) {
+  name = canonical_core_module(name);
   if (is_crt_module(name)) return native_crt_enabled();
   if (trt_apiset_is_contract(name)) return false;
   static const char* kNoOverride[] = {
@@ -322,8 +330,7 @@ void* resolve_module_export(const char* module, const char* symbol,
   load_shims_if_needed();
   // Xbox UWP forwards some Win32 APIs via kernel32legacy.dll; route it onto
   // our handle-guarded kernel32 table so synthetic handles never leak to OS.
-  if (name_eq(module, "kernel32legacy.dll") || name_eq(module, "kernel32legacy"))
-    module = "kernel32.dll";
+  module = canonical_core_module(module);
   // Intercept ucrtbase handle-adoption before OS ucrtbase passes synthetic
   // handles into kernelbase!GetFileType (STATUS_INVALID_HANDLE 0xc0000008).
   if (!ordinal && symbol && g_ucrt_open_osfhandle_fn &&

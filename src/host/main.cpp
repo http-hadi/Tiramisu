@@ -1198,12 +1198,17 @@ static void describe_fault_pc(uintptr_t pc, char* out, size_t cap) {
   describe_fault_pc_parts(pc, nullptr, 0, nullptr, 0, out, cap);
 }
 
-static int capture_fault_stack(const CONTEXT* initial, DWORD64* frames, int cap) {
+// Keep unwind faults in this frame, separate from the primary guest filter.
+__declspec(noinline) static int capture_fault_stack(const CONTEXT* initial, DWORD64* frames, int cap) {
+  ULONG_PTR stack_low = 0, stack_high = 0;
+  GetCurrentThreadStackLimits(&stack_low, &stack_high);
   int count = 0;
   CONTEXT ctx = *initial;
   __try {
     while (ctx.Rip && count < cap) {
       frames[count++] = ctx.Rip;
+      if (ctx.Rsp < stack_low || ctx.Rsp > stack_high ||
+          stack_high - ctx.Rsp < sizeof(DWORD64)) break;
       const DWORD64 previous_rsp = ctx.Rsp;
       DWORD64 base = 0;
       if (const auto fn = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr)) {
@@ -1221,12 +1226,31 @@ static int capture_fault_stack(const CONTEXT* initial, DWORD64* frames, int cap)
   return count;
 }
 
-static int guest_seh_filter(EXCEPTION_POINTERS* ep) {
+struct guest_fault_snapshot {
+  EXCEPTION_RECORD record;
+  CONTEXT context;
+  DWORD64 frames[32];
+  int frame_count;
+  bool has_record;
+  bool has_context;
+};
+
+static int guest_seh_filter(EXCEPTION_POINTERS* ep, guest_fault_snapshot* fault) {
   if (!ep || !ep->ExceptionRecord) return EXCEPTION_EXECUTE_HANDLER;
   if (trt_dispatch_win32_exception(ep) == -1) return EXCEPTION_CONTINUE_EXECUTION;
-  // Persist the terminal code before walking an untrusted stack or writing logs.
-  checkpoint_outcome(longan::launch_outcome::guest_fault, ep->ExceptionRecord->ExceptionCode);
-  const EXCEPTION_RECORD& record = *ep->ExceptionRecord;
+  fault->record = *ep->ExceptionRecord;
+  fault->has_record = true;
+  if (ep->ContextRecord && fault->record.ExceptionCode != EXCEPTION_STACK_OVERFLOW) {
+    fault->context = *ep->ContextRecord;
+    fault->has_context = true;
+    fault->frame_count = capture_fault_stack(ep->ContextRecord, fault->frames, 32);
+  }
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static void report_guest_fault(const guest_fault_snapshot& fault) {
+  if (!fault.has_record) return;
+  const EXCEPTION_RECORD& record = fault.record;
   char where[192];
   describe_fault_pc(reinterpret_cast<uintptr_t>(record.ExceptionAddress),
                     where, sizeof(where));
@@ -1244,10 +1268,10 @@ static int guest_seh_filter(EXCEPTION_POINTERS* ep) {
              (unsigned long)record.ExceptionCode, where);
   }
   longan::log_line(line);
-  // GPR + faulting-instruction dump (mirrors the old FATAL VEH format).
-  // Must run BEFORE capture_fault_stack: the unwind mutates the context.
-  if (ep->ContextRecord) {
-    const CONTEXT& c = *ep->ContextRecord;
+  // The exception PC is an address label. An execute fault can leave the PC
+  // on a freed or inaccessible page, so never dereference it for logging.
+  if (fault.has_context) {
+    const CONTEXT& c = fault.context;
     char g[512];
     snprintf(g, sizeof(g),
              "  GPRs: rip=%llx rsp=%llx rbp=%llx rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx",
@@ -1261,40 +1285,20 @@ static int guest_seh_filter(EXCEPTION_POINTERS* ep) {
              (unsigned long long)c.R11, (unsigned long long)c.R12, (unsigned long long)c.R13,
              (unsigned long long)c.R14, (unsigned long long)c.R15);
     longan::log_line(g);
-    unsigned char code[32];
-    memset(code, 0, sizeof(code));
-    bool got_code = false;
-    __try {
-      memcpy(code, record.ExceptionAddress, sizeof(code));
-      got_code = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-      got_code = false;
-    }
-    if (got_code) {
-      char cb[256];
-      char* p = cb;
-      p += snprintf(p, sizeof(cb) - (size_t)(p - cb), "  code [pc..pc+32]:");
-      for (int i = 0; i < 32; ++i)
-        p += snprintf(p, sizeof(cb) - (size_t)(p - cb), " %02x", code[i]);
-      longan::log_line(cb);
-    }
   }
   // Crash bundle. On the console there is no debugger to attach and the log
   // tail is the only thing that survives a reboot, so the settings toggle
   // writes one file containing everything a post-mortem needs: the fault, the
   // registers, the settings that were in force, what shaders the title had
-  // translated, and the log tail. Runs before the unwind below, because
-  // capture_fault_stack mutates the context we want to record.
-  DWORD64 frames[32];
-  int count = 0;
+  // translated, and the log tail. The snapshot belongs to this launch.
   if (longan::trt_settings_crash_report()) {
     longan::crash_report_input rep;
     char why[352];
     snprintf(why, sizeof(why), "guest fault: 0x%08lx at %s",
              (unsigned long)record.ExceptionCode, where);
     rep.reason = why;
-    if (ep->ContextRecord) {
-      const CONTEXT& c = *ep->ContextRecord;
+    if (fault.has_context) {
+      const CONTEXT& c = fault.context;
       char d[512];
       snprintf(d, sizeof(d),
                "rip=%llx rsp=%llx rbp=%llx rax=%llx\n"
@@ -1327,9 +1331,6 @@ static int guest_seh_filter(EXCEPTION_POINTERS* ep) {
     } else {
       longan::log_line("crash report: write failed (see LocalState\\crash)");
     }
-    if (ep->ContextRecord) {
-      count = capture_fault_stack(ep->ContextRecord, frames, 32);
-    }
     char t_mod[160] = "unknown";
     char t_off[32] = "0x0";
     describe_fault_pc_parts(reinterpret_cast<uintptr_t>(record.ExceptionAddress),
@@ -1342,30 +1343,28 @@ static int guest_seh_filter(EXCEPTION_POINTERS* ep) {
     tci.phase = g_launch_phase.load();
     tci.fault_module = t_mod;
     tci.fault_offset = t_off;
-    for (int i = 0; i < count && tci.backtrace.size() < longan::k_telemetry_max_backtrace; ++i) {
+    for (int i = 0; i < fault.frame_count && tci.backtrace.size() < longan::k_telemetry_max_backtrace; ++i) {
       char f_mod[160] = {};
       char f_off[32] = {};
-      if (describe_fault_pc_parts(static_cast<uintptr_t>(frames[i]),
+      if (describe_fault_pc_parts(static_cast<uintptr_t>(fault.frames[i]),
                                   nullptr, 0, f_off, sizeof(f_off),
                                   nullptr, 0, f_mod, sizeof(f_mod))) {
         tci.backtrace.push_back(std::string(f_mod) + "+" + f_off);
       }
     }
     longan::telemetry_record_crash(g_local_state, true, tci);
-  } else if (ep->ContextRecord) {
-    count = capture_fault_stack(ep->ContextRecord, frames, 32);
   }
-  for (int i = 1; i < count; ++i) {
-    describe_fault_pc(static_cast<uintptr_t>(frames[i]), where, sizeof(where));
+  for (int i = 1; i < fault.frame_count; ++i) {
+    describe_fault_pc(static_cast<uintptr_t>(fault.frames[i]), where, sizeof(where));
     snprintf(line, sizeof(line), "guest fault caller %d: %s", i, where);
     longan::log_line(line);
   }
-  return EXCEPTION_EXECUTE_HANDLER;
 }
 
 // Pure-POD SEH wrapper: allows C++ try/catch inside guest PE images to unwind
 // natively via Windows .pdata while still catching truly unhandled faults.
 int call_guest_seh(trt_image* img, u64* out_rc, DWORD* out_ex) {
+  guest_fault_snapshot fault{};
   __try {
     if (img->tls_callback_count) {
       checkpoint_phase(longan::launch_phase::native_tls);
@@ -1379,11 +1378,12 @@ int call_guest_seh(trt_image* img, u64* out_rc, DWORD* out_ex) {
         (void*)(img->base + img->entry_rva), img,
         (u64)(uintptr_t)img->base, 0, 0, 0);
     return 0;
-  } __except (guest_seh_filter(GetExceptionInformation())) {
+  } __except (guest_seh_filter(GetExceptionInformation(), &fault)) {
     *out_ex = GetExceptionCode();
-    checkpoint_outcome(longan::launch_outcome::guest_fault, *out_ex);
-    return 1;
   }
+  checkpoint_outcome(longan::launch_outcome::guest_fault, *out_ex);
+  report_guest_fault(fault);
+  return 1;
 }
 
 void run_guest_trapped(trt_image* img, char* detail, size_t cap) {

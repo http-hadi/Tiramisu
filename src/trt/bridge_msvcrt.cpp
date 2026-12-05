@@ -778,7 +778,30 @@ char* TRT_GUEST_ABI crt__strdup(const char* s) {
 char* TRT_GUEST_ABI crt_strerror(i32 e) { return strerror(e); }
 
 i64   TRT_GUEST_ABI crt_strtol(const char* s, char** end, i32 base) { return (i64)strtol(s, end, base); }
-u64   TRT_GUEST_ABI crt_strtoul(const char* s, char** end, i32 base) { return (u64)strtoul(s, end, base); }
+u32 TRT_GUEST_ABI crt_strtoul(const char* s, char** end, i32 base) {
+  // On Windows unsigned long is 32 bits, including for PE64 guests on LP64 hosts.
+  if (!s || base < 0 || base == 1 || base > 36) {
+    if (end) *end = const_cast<char*>(s);
+    t_msvcrt_errno = EINVAL;
+    return 0;
+  }
+  const char* digits = s;
+  while (isspace((unsigned char)*digits)) ++digits;
+  const bool negative = *digits == '-';
+  if (*digits == '-' || *digits == '+') ++digits;
+  if (isspace((unsigned char)*digits) || *digits == '-' || *digits == '+') {
+    if (end) *end = const_cast<char*>(s);
+    return 0;
+  }
+  char* stop = nullptr;
+  const u64 value = strtoull(digits, &stop, base);
+  if (end) *end = stop == digits ? const_cast<char*>(s) : stop;
+  if (value > UINT32_MAX) {
+    t_msvcrt_errno = ERANGE;
+    return UINT32_MAX;
+  }
+  return negative ? 0u - (u32)value : (u32)value;
+}
 i64   TRT_GUEST_ABI crt__strtoi64(const char* s, char** end, i32 base) { return (i64)strtoll(s, end, base); }
 u64   TRT_GUEST_ABI crt__strtoui64(const char* s, char** end, i32 base) { return (u64)strtoull(s, end, base); }
 i32   TRT_GUEST_ABI crt_atoi(const char* s) { return s ? atoi(s) : 0; }
@@ -1035,6 +1058,7 @@ double TRT_GUEST_ABI crt_atan(double x)  { return atan(x); }
 double TRT_GUEST_ABI crt_ceil(double x)  { return ceil(x); }
 double TRT_GUEST_ABI crt_cosh(double x)  { return cosh(x); }
 double TRT_GUEST_ABI crt_log10(double x) { return log10(x); }
+float TRT_GUEST_ABI crt_log10f(float x) { return log10f(x); }
 double TRT_GUEST_ABI crt_sinh(double x)  { return sinh(x); }
 double TRT_GUEST_ABI crt_tan(double x)   { return tan(x); }
 double TRT_GUEST_ABI crt_tanh(double x)  { return tanh(x); }
@@ -3163,7 +3187,12 @@ extern "C" int trt_bridge_register_msvcrt(void) {
       {"calloc", (void*)&crt_calloc}, {"realloc", (void*)&crt_realloc},
       {"free", (void*)&crt_free},
       {"strncpy", (void*)&crt_strncpy}, {"strchr", (void*)&crt_strchr},
-      {"strstr", (void*)&crt_strstr},
+      {"strstr", (void*)&crt_strstr}, {"strtoul", (void*)&crt_strtoul},
+      {"isalnum", (void*)&crt_isalnum}, {"ceil", (void*)&crt_ceil},
+      {"frexp", (void*)&crt_frexp}, {"fmodf", (void*)&crt_fmodf},
+      {"log10f", (void*)&crt_log10f}, {"_finite", (void*)&crt__finite},
+      {"_errno", (void*)&crt__errno}, {"_lock", (void*)&crt_lock},
+      {"_unlock", (void*)&crt_unlock},
       {"_getpid", (void*)&crt__getpid}, {"_initterm", (void*)&crt__initterm},
       {"_initterm_e", (void*)&crt__initterm_e}, {"_vsnprintf", (void*)&crt_vc10_vsnprintf},
   };
