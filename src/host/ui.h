@@ -113,10 +113,9 @@ void ui_toast(std::wstring message, float duration_sec = 3.2f);
 
 // Real Xbox storage telemetry (from GetDiskFreeSpaceExA)
 void ui_set_storage(double used_gb, double total_gb);
-void ui_set_usb_state(const std::vector<std::wstring>& volume_summaries,
-                      const std::vector<ui_usb_item>& items,
-                      bool installing = false, float install_pct = 0.0f,
-                      const std::wstring& install_label = {});
+void ui_set_usb_devices(std::vector<std::wstring> volume_summaries,
+                        std::vector<ui_usb_item> items);
+void ui_set_usb_progress(bool installing, float install_pct, std::wstring install_label);
 int ui_library_filter();
 void ui_library_set_filter(int filter);
 int ui_usb_selected();
@@ -152,8 +151,9 @@ struct ui_setting {
 int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
              void* dwrite_factory_v, void* d2d_device_v, void* swapchain_v);
 void ui_shutdown();
-void ui_set_games(const std::vector<ui_game>& games, int selected);
-void ui_set_lines(const std::vector<std::wstring>& lines);
+void ui_set_games(std::vector<ui_game> games, int selected);
+void ui_set_game_selection(int selected);
+void ui_set_selected_mod_badge(std::wstring badge);
 void ui_set_qr(const std::string& qr_text);  // empty = hide QR
 void ui_set_setup(const std::vector<std::wstring>& steps, int done_count,
                   bool finished);

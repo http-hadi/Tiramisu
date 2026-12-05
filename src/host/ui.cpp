@@ -146,7 +146,6 @@ ID2D1Bitmap* g_boot_bmp = nullptr;
 uint64_t g_boot_frame_ver = 0;
 
 // Dashboard state
-std::vector<std::wstring> g_lines;
 std::vector<std::wstring> g_setup_steps;
 int g_setup_done_count = 0;
 bool g_setup_finished = false;
@@ -4472,20 +4471,21 @@ void ui_set_storage(double used_gb, double total_gb) {
   g_storage_total_gb = total_gb;
 }
 
-void ui_set_usb_state(const std::vector<std::wstring>& volume_summaries,
-                      const std::vector<ui_usb_item>& items,
-                      bool installing, float install_pct,
-                      const std::wstring& install_label) {
-  g_usb_volumes = volume_summaries;
-  g_usb_items = items;
-  g_usb_installing = installing;
-  g_usb_install_pct = install_pct;
-  g_usb_install_label = install_label;
+void ui_set_usb_devices(std::vector<std::wstring> volume_summaries,
+                        std::vector<ui_usb_item> items) {
+  g_usb_volumes = std::move(volume_summaries);
+  g_usb_items = std::move(items);
   if (g_usb_items.empty()) {
     g_usb_selected = 0;
   } else if (g_usb_selected >= (int)g_usb_items.size()) {
     g_usb_selected = (int)g_usb_items.size() - 1;
   }
+}
+
+void ui_set_usb_progress(bool installing, float install_pct, std::wstring install_label) {
+  g_usb_installing = installing;
+  g_usb_install_pct = install_pct;
+  g_usb_install_label = std::move(install_label);
 }
 
 int ui_library_filter() { return g_lib_filter; }
@@ -4701,9 +4701,13 @@ void ui_shutdown() {
   rel(g_ctx); rel(g_dw); rel(g_d2d_device); rel(g_swap); rel(g_factory);
 }
 
-void ui_set_games(const std::vector<ui_game>& games, int selected) {
+void ui_set_games(std::vector<ui_game> games, int selected) {
+  g_games = std::move(games);
+  ui_set_game_selection(selected);
+}
+
+void ui_set_game_selection(int selected) {
   const int prev_sel = g_selected;
-  g_games = games;
   g_selected = selected;
   if (!g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size()) {
     const std::string& next_key = g_games[g_selected].key_utf8;
@@ -4718,7 +4722,11 @@ void ui_set_games(const std::vector<ui_game>& games, int selected) {
     }
   }
 }
-void ui_set_lines(const std::vector<std::wstring>& lines) { g_lines = lines; }
+
+void ui_set_selected_mod_badge(std::wstring badge) {
+  if (g_selected >= 0 && g_selected < (int)g_games.size())
+    g_games[g_selected].mod_badge = std::move(badge);
+}
 void ui_set_setup(const std::vector<std::wstring>& steps, int done_count,
                   bool finished) {
   g_setup_steps = steps;

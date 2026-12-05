@@ -12,6 +12,41 @@ resources while a guest owns the swapchain. A system or dashboard reduced-motion
 preference freezes procedural motion, settles dashboard transitions, and skips
 the separate startup animation on the next launch.
 
+## Xbox One family frame budget
+
+| Console | Classic shader target | Focused shader refresh ceiling |
+| --- | --- | --- |
+| Xbox One and One S | Up to 640 × 360 | 30 Hz |
+| Xbox One X | Up to 960 × 540 | 30 Hz |
+
+The launcher scales the procedural texture to the existing swapchain and draws
+Direct2D text, artwork, and controls at the launcher resolution. Custom
+backgrounds use their quality level within the same size budget. The dashboard
+present loop can display and accept input between shader updates. Unfocused
+motion uses up to 5 shader refreshes per second. Static backgrounds on the One
+family reuse the rendered texture until its settings or size change.
+
+At a 1920 × 1080 launcher size, one default shader update covers one ninth as
+many pixels on One and One S and one quarter as many on One X. These ratios
+count shader pixels before the upscaling pass. Steam's opaque page skips the
+procedural pass. The game shelf and USB lists rebuild when their source changes.
+Progress continues to update every 100 ms, and mod status reads wait for the
+Library selection to settle. Starting a game releases dashboard render
+textures while retaining the compiled dashboard shaders for the return to Home.
+
+The offline motion suite passed 17,306 runs in a 60-second soak. It covers the
+size limits, 59.94 Hz input cadence, missed frames, palette invalidation and
+focus changes. The Windows SDK compiled the classic vertex, classic pixel and
+composite shaders at Shader Model 5. The patched UWP host built and passed its
+subsystem and export checks.
+
+The console validation gate is a before-and-after run with the same content,
+display mode, console model and dashboard settings. Record frame intervals in
+an idle Home session, while scrolling the library, and during repeated tab
+switches. Include a large library, a USB install in progress, and a return
+from gameplay. Repeat on Xbox One, One S and One X. Offline shader and cadence
+checks do not establish on-console frame rates.
+
 ## Series S verification
 
 The 0.0.5.0 Motion Preview MSIX was built and signed from the resumed source,

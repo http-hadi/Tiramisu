@@ -678,6 +678,7 @@ using longan::scan_compat_iso;
 using longan::infer_engine_label;
 std::vector<game_entry> g_games;
 int g_selected = 0;
+uint64_t g_games_revision = 0;
 
 void refresh_storage_stats() {
   if (g_local_state.empty()) return;
@@ -715,6 +716,7 @@ void cycle_selected_exe(int idx, int delta) {
     scan_compat(ge.dir + "\\" + ge.exe, compat, (unsigned)sizeof(compat));
   }
   ge.compat = compat;
+  ++g_games_revision;
   longan::ui_toast(L"Switched exe: " + u82ws(ge.exe), 2.5f);
 }
 
@@ -727,6 +729,7 @@ void cycle_selected_input(int idx) {
     if (ge.input_mode == kModes[i]) cur = i;
   }
   ge.input_mode = kModes[(cur + 1) % 4];
+  ++g_games_revision;
   if (ge.image.empty() && !ge.dir.empty()) {
     std::ofstream inf(ge.dir + "\\tiramisu_input.txt", std::ios::binary);
     if (inf) inf << ge.input_mode << "\n";
@@ -849,6 +852,7 @@ void rescan_games(const char* reason) {
     }
   }
   longan::sort_games_shelf(g_games);
+  ++g_games_revision;
   if (g_selected >= (int)g_games.size()) g_selected = 0;
   g_last_rescan_ms = (ULONGLONG)GetTickCount64();
   refresh_storage_stats();
@@ -889,6 +893,7 @@ void rescan_games_root_only(const char* reason) {
     longan::scan_games_root(g_games, g_network_games_dir, 0, prev_choice);
   for (auto& eg : external_games) g_games.push_back(std::move(eg));
   longan::sort_games_shelf(g_games);
+  ++g_games_revision;
   if (g_selected >= (int)g_games.size()) g_selected = 0;
   g_last_rescan_ms = (ULONGLONG)GetTickCount64();
   refresh_storage_stats();
@@ -932,6 +937,7 @@ void rescan_one_game(const std::string& name, const char* reason = "install") {
       longan::scan_game_entry(g_games, g_games_dir, name + ext, false, 0, prev_choice);
   }
   longan::sort_games_shelf(g_games);
+  ++g_games_revision;
   if (g_selected >= (int)g_games.size()) g_selected = 0;
   g_last_rescan_ms = (ULONGLONG)GetTickCount64();
   refresh_storage_stats();
@@ -3092,6 +3098,7 @@ struct tiramisu_host
         direct.exes.push_back(install.executable);
         direct.input_mode = "auto";
         g_games.push_back(std::move(direct));
+        ++g_games_revision;
         launch_name = g_games.back().name;
       }
       g_pending_launch = {launch_name, it.install_dir, install.executable};
@@ -4071,7 +4078,8 @@ struct tiramisu_host
                          : "input: MouseDevice unavailable; CoreWindow pointer listener active");
     enable_keyboard_interceptor();
 
-    auto next_heartbeat = std::chrono::steady_clock::now();
+    const auto launcher_start = std::chrono::steady_clock::now();
+    auto next_heartbeat = launcher_start;
     g_boot_ms = (ULONGLONG)GetTickCount64();
     while (!g_shutdown.load()) {
       // Heartbeat (item 10): a line every 60 s so a wedged app is
@@ -5055,6 +5063,7 @@ struct tiramisu_host
                        "shelf: %s -> %s (web list fallback)", want.c_str(), wexe);
               longan::log_line(found_line);
               g_games.push_back(std::move(fge));
+              ++g_games_revision;
             } else {
               char drop[160];
               snprintf(drop, sizeof(drop),
@@ -5303,118 +5312,127 @@ struct tiramisu_host
         fps_frames = 0;
         fps_last = now;
       }
-      const std::string transfer_url = longan::webxfer_url();
-      longan::ui_set_transfer(u82ws(transfer_url),
-                               u82ws(longan::webxfer_status_line()));
-      {
+      static ULONGLONG next_transfer_update = 0;
+      static auto last_dashboard_tab = longan::UI_QUICKMENU;
+      const ULONGLONG dashboard_now_ms = GetTickCount64();
+      const bool tab_changed = g_screen != last_dashboard_tab;
+      last_dashboard_tab = g_screen;
+      if (tab_changed || dashboard_now_ms >= next_transfer_update) {
+        next_transfer_update = dashboard_now_ms + 100;
+        const std::string transfer_url = longan::webxfer_url();
+        longan::ui_set_transfer(u82ws(transfer_url),
+                                 u82ws(longan::webxfer_status_line()));
         uint64_t up_done = 0, up_total = 0;
         std::string up_label;
         longan::webxfer_upload_progress(&up_done, &up_total, &up_label);
         longan::ui_set_upload_progress(up_done, up_total, u82ws(up_label));
-      }
-      if (g_screen == longan::UI_STEAM && g_steam_busy && !g_steam_qr.empty()) {
-        longan::ui_set_qr(g_steam_qr);
-      } else {
-        longan::ui_set_qr(transfer_url);
+        longan::ui_set_qr(g_screen == longan::UI_STEAM && g_steam_busy && !g_steam_qr.empty()
+                              ? g_steam_qr : transfer_url);
+        if (!g_setup_active) {
+          bool copying = false;
+          uint64_t copied = 0, total = 0;
+          std::string label;
+          longan::usb_storage::get_copy_progress(&copying, &copied, &total, &label);
+          const float fraction = total ? float(copied) / float(total) : (copying ? .1f : 0.f);
+          longan::ui_set_usb_progress(copying, fraction, u82ws(label));
+        }
       }
       if (!g_setup_active) {
-        std::vector<std::wstring> usb_vols;
-        std::vector<longan::ui_usb_item> usb_items;
-        for (const auto& vol : longan::usb_storage::volumes()) {
-          std::string sum = vol.name;
-          if (!vol.fs.empty()) sum += " [" + vol.fs + "]";
-          if (vol.free_bytes > 0) {
-            char fb[32];
-            snprintf(fb, sizeof(fb), " · %.0f GB free",
-                     (double)vol.free_bytes / (1024.0 * 1024.0 * 1024.0));
-            sum += fb;
-          }
-          usb_vols.push_back(u82ws(sum));
-          const std::string drv = vol.path.size() >= 2 && vol.path[1] == ':'
-                                      ? vol.path.substr(0, 2)
-                                      : vol.name;
-          const std::string db = drv + (vol.fs.empty() ? "" : (" · " + vol.fs));
-          for (const auto& it : vol.items) {
-            std::string sz;
-            if (it.size_bytes > 0) {
-              char sb[32];
-              if (it.size_bytes >= (1ULL << 30))
-                snprintf(sb, sizeof(sb), "%.1f GB", (double)it.size_bytes / (1ULL << 30));
-              else
-                snprintf(sb, sizeof(sb), "%.1f MB", (double)it.size_bytes / (1ULL << 20));
-              sz = sb;
+        static uint64_t last_volume_revision = UINT64_MAX;
+        const uint64_t volume_revision = longan::usb_storage::volume_revision();
+        if (volume_revision != last_volume_revision) {
+          last_volume_revision = volume_revision;
+          std::vector<std::wstring> usb_vols;
+          std::vector<longan::ui_usb_item> usb_items;
+          for (const auto& vol : longan::usb_storage::volumes()) {
+            std::string sum = vol.name;
+            if (!vol.fs.empty()) sum += " [" + vol.fs + "]";
+            if (vol.free_bytes > 0) {
+              char fb[32];
+              snprintf(fb, sizeof(fb), " · %.0f GB free",
+                       (double)vol.free_bytes / (1024.0 * 1024.0 * 1024.0));
+              sum += fb;
             }
-            const std::string kind_disp =
-                it.kind == "zip" ? "ZIP Archive"
-                                 : (it.kind == "iso" ? "Disc Image" : "Game Folder");
-            usb_items.push_back({u82ws(it.id), u82ws(it.name), u82ws(db),
-                                 u82ws(kind_disp), u82ws(sz),
-                                 it.win32_readable, it.installed_internal});
-          }
-        }
-        bool cact = false;
-        uint64_t cd = 0, ct = 0;
-        std::string clab_u8;
-        longan::usb_storage::get_copy_progress(&cact, &cd, &ct, &clab_u8);
-        const float cpct = ct > 0 ? (float)cd / (float)ct : (cact ? 0.1f : 0.0f);
-        longan::ui_set_usb_state(usb_vols, usb_items, cact, cpct, u82ws(clab_u8));
-
-        std::vector<longan::ui_game> uig;
-        uig.reserve(g_games.size());
-        static ULONGLONG s_mod_badge_ms = 0;
-        static std::string s_mod_badge_game;
-        static std::wstring s_mod_badge_val;
-        const ULONGLONG mod_now_ms = GetTickCount64();
-        for (size_t gi = 0; gi < g_games.size(); ++gi) {
-          const auto& ge = g_games[gi];
-          std::wstring disp = u82ws(ge.exe);
-          if (!ge.image.empty()) disp = L"[disc] " + disp;
-          if (ge.exes.size() > 1) {
-            disp = L"[" + std::to_wstring(ge.exe_idx + 1) + L"/" +
-                   std::to_wstring(ge.exes.size()) + L"] " + disp;
-          }
-          std::wstring m_badge;
-          if (static_cast<int>(gi) == g_selected) {
-            const bool badge_dirty = g_mod_badge_dirty.exchange(false);
-            if (badge_dirty || ge.name != s_mod_badge_game ||
-                (mod_now_ms - s_mod_badge_ms) > 650ull) {
-              longan::mod_game_state mst;
-              longan::mod_mgr_load_state(g_local_state, ge.dir, ge.name, &mst);
-              if (mst.mods.empty()) {
-                s_mod_badge_val = L"Mods: none";
-              } else if (!longan::trt_settings_mods_enabled()) {
-                s_mod_badge_val = L"Mods: disabled";
-              } else if (_stricmp(mst.active_profile.c_str(), "vanilla") == 0 || !mst.mods_enabled) {
-                s_mod_badge_val = L"Mods: vanilla";
-              } else {
-                s_mod_badge_val = L"Mods: " + std::to_wstring(mst.enabled_count()) +
-                                  L"/" + std::to_wstring(mst.mods.size()) +
-                                  L" (" + u82ws(mst.active_profile) + L")";
+            usb_vols.push_back(u82ws(sum));
+            const std::string drv = vol.path.size() >= 2 && vol.path[1] == ':'
+                                        ? vol.path.substr(0, 2)
+                                        : vol.name;
+            const std::string db = drv + (vol.fs.empty() ? "" : (" · " + vol.fs));
+            for (const auto& it : vol.items) {
+              std::string sz;
+              if (it.size_bytes > 0) {
+                char sb[32];
+                if (it.size_bytes >= (1ULL << 30))
+                  snprintf(sb, sizeof(sb), "%.1f GB", (double)it.size_bytes / (1ULL << 30));
+                else
+                  snprintf(sb, sizeof(sb), "%.1f MB", (double)it.size_bytes / (1ULL << 20));
+                sz = sb;
               }
-              s_mod_badge_game = ge.name;
-              s_mod_badge_ms = mod_now_ms;
+              const std::string kind_disp =
+                  it.kind == "zip" ? "ZIP Archive"
+                                   : (it.kind == "iso" ? "Disc Image" : "Game Folder");
+              usb_items.push_back({u82ws(it.id), u82ws(it.name), u82ws(db),
+                                   u82ws(kind_disp), u82ws(sz),
+                                   it.win32_readable, it.installed_internal});
             }
-            m_badge = s_mod_badge_val;
           }
-          uig.push_back({u82ws(ge.name), disp, u82ws(ge.input_mode),
-                         infer_engine_label(ge), ge.name,
-                         ge.is_external, ge.win32_readable, u82ws(ge.source_label),
-                         m_badge});
+          longan::ui_set_usb_devices(std::move(usb_vols), std::move(usb_items));
         }
-        longan::ui_set_games(uig, g_selected);
-        std::vector<std::wstring> lines;
-        lines.push_back(u82ws(longan::webxfer_status_line()));
-        lines.push_back(u82ws(get_guest_status()));
-        lines.push_back(u82ws(g_steam_status +
-                              (g_mouse_mode ? "  |  PAD MOUSE (F1)" : "") +
-                              (g_kbd_mouse_mode ? "  |  KBM CURSOR (F8)" : "")));
-        char audio_line[128];
-        longan::audio_status(audio_line, sizeof(audio_line));
-        lines.push_back(u82ws(audio_line));
-        if (!g_games.empty() && g_selected < (int)g_games.size()) {
-          lines.push_back(u82ws(g_games[g_selected].compat));
+
+        static uint64_t last_games_revision = UINT64_MAX;
+        static int last_selected = -1;
+        const bool games_changed = g_games_revision != last_games_revision;
+        const bool selection_changed = g_selected != last_selected;
+        if (games_changed) {
+          last_games_revision = g_games_revision;
+          std::vector<longan::ui_game> games;
+          games.reserve(g_games.size());
+          for (const auto& entry : g_games) {
+            std::wstring display = u82ws(entry.exe);
+            if (!entry.image.empty()) display = L"[disc] " + display;
+            if (entry.exes.size() > 1) {
+              display = L"[" + std::to_wstring(entry.exe_idx + 1) + L"/" +
+                        std::to_wstring(entry.exes.size()) + L"] " + display;
+            }
+            games.push_back({u82ws(entry.name), std::move(display), u82ws(entry.input_mode),
+                             infer_engine_label(entry), entry.name, entry.is_external,
+                             entry.win32_readable, u82ws(entry.source_label), {}});
+          }
+          longan::ui_set_games(std::move(games), g_selected);
+        } else if (selection_changed) {
+          longan::ui_set_game_selection(g_selected);
         }
-        longan::ui_set_lines(lines);
+        last_selected = g_selected;
+
+        // The mod badge is only drawn by the library inspector. Avoid disk
+        // reads while the user is scrolling or on another tab.
+        static ULONGLONG next_mod_badge = 0;
+        if (g_screen == longan::UI_LIBRARY && longan::ui_library_filter() == 0 &&
+            g_selected >= 0 && g_selected < static_cast<int>(g_games.size())) {
+          if (selection_changed || tab_changed)
+            next_mod_badge = dashboard_now_ms + 150;
+          else if (games_changed || g_mod_badge_dirty.load())
+            next_mod_badge = dashboard_now_ms;
+          if (dashboard_now_ms >= next_mod_badge) {
+            next_mod_badge = dashboard_now_ms + 2000;
+            g_mod_badge_dirty.exchange(false);
+            const auto& entry = g_games[g_selected];
+            longan::mod_game_state state;
+            longan::mod_mgr_load_state(g_local_state, entry.dir, entry.name, &state);
+            std::wstring badge = L"Mods: none";
+            if (!state.mods.empty()) {
+              if (!longan::trt_settings_mods_enabled())
+                badge = L"Mods: disabled";
+              else if (_stricmp(state.active_profile.c_str(), "vanilla") == 0 || !state.mods_enabled)
+                badge = L"Mods: vanilla";
+              else
+                badge = L"Mods: " + std::to_wstring(state.enabled_count()) + L"/" +
+                        std::to_wstring(state.mods.size()) + L" (" +
+                        u82ws(state.active_profile) + L")";
+            }
+            longan::ui_set_selected_mod_badge(std::move(badge));
+          }
+        }
       }
       if (g_screen == longan::UI_TOOLS && !g_setup_active) {
         if (g_tools_view != tools_view::root) {
@@ -5440,8 +5458,7 @@ struct tiramisu_host
         }
         longan::ui_set_log_tail(tail);
       }
-      const float t_sec =
-          static_cast<float>(GetTickCount64() - g_boot_ms) * 0.001f;
+      const double t_sec = std::chrono::duration<double>(now - launcher_start).count();
       static ULONGLONG accessibility_poll = 0;
       if (GetTickCount64() >= accessibility_poll) {
         accessibility_poll = GetTickCount64() + 3000;
@@ -5452,7 +5469,7 @@ struct tiramisu_host
               ? longan::motion::gallery_start(longan::motion::session.draft.effect)
               : -1;
       longan::motion::focused = g_input_focused;
-      longan::swapchain_render_frame(t_sec);
+      longan::swapchain_render_frame(t_sec, g_screen != longan::UI_STEAM);
       longan::ui_render();
       longan::swapchain_present();
       ++m_frames;

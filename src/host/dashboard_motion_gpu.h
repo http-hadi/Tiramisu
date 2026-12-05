@@ -1,4 +1,5 @@
 #pragma once
+#include "dashboard_frame.h"
 #include "dashboard_motion_flow.h"
 #include "dashboard_motion_shaders.h"
 #include <d3d11.h>
@@ -31,7 +32,10 @@ class Renderer {
 #endif
   Config previous;
   Flow fluid;
-  float drawn = -100, lastTick = -1, clock = 0, scalePenalty = 0, slow = 0, fast = 0;
+  double drawn = -100, lastTick = -1;
+  float clock = 0, scalePenalty = 0, slow = 0, fast = 0;
+  dashboard_background_clock cadence;
+  std::array<float, 3> previousTint{};
   static Ptr<ID3DBlob> compile(const char* entry, const char* profile) {
     Ptr<ID3DBlob> code, error;
     if (FAILED(D3DCompile(shader_source, sizeof(shader_source) - 1, nullptr, nullptr, nullptr,
@@ -180,8 +184,14 @@ class Renderer {
  public:
   void reset() { *this = Renderer{}; }
   void suspend() {
-    if (owner)
-      reset();
+    if (!target && !galleryTarget) return;
+    target = nullptr;
+    image = nullptr;
+    galleryTarget = nullptr;
+    galleryView = nullptr;
+    galleryStart = -1;
+    lastTick = -1;
+    valid = false;
   }
   void gallery(ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11RenderTargetView* back, UINT w,
                UINT h, float t, const float* theme, bool animate) {
@@ -251,7 +261,7 @@ class Renderer {
     ctx->RSSetViewports(1, &full);
   }
   bool draw(ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11RenderTargetView* back, UINT w,
-            UINT h, float t, const float* theme, bool animate) {
+            UINT h, double t, const float* theme, bool animate, xbox_console_generation generation) {
     const Config c = session.current();
     if (c.effect == classic) {
       suspend();
@@ -263,7 +273,7 @@ class Renderer {
     }
     if (!ready || !w || !h)
       return false;
-    float elapsed = lastTick < 0 ? 0 : std::max(0.f, t - lastTick);
+    const float elapsed = lastTick < 0 ? 0 : float(std::max(0.0, t - lastTick));
     lastTick = t;
     if (c.adaptive && focused && elapsed > 0 && elapsed < .15f) {
       if (elapsed > .039f) {
@@ -284,13 +294,18 @@ class Renderer {
     }
     int quality = std::max(0, c.quality - (c.adaptive ? int(scalePenalty) : 0));
     float scale = quality == 2 ? .8f : quality == 1 ? .55f : .35f;
-    if (!resize(std::max(1u, UINT(w * scale)), std::max(1u, UINT(h * scale))))
+    const auto budget = dashboard_background_extent(generation, w, h);
+    if (!resize(std::max(1u, UINT(budget.width * scale)),
+                std::max(1u, UINT(budget.height * scale))))
       return false;
     bool moving = animate && !reduced();
     if (moving)
       clock += std::min(elapsed, .1f) * (c.speed * .01f) * (c.reverse ? -1.f : 1.f);
-    bool refresh = !valid || moving != wasMoving || !(c == previous) ||
-                   (moving && t - drawn >= 1.f / (focused ? c.fps : 5) - .001f);
+    const std::array<float, 3> tint{theme[0], theme[1], theme[2]};
+    const bool changed = !valid || moving != wasMoving || !(c == previous) ||
+                         tint != previousTint;
+    const unsigned fps = moving ? dashboard_background_fps(generation, c.fps, focused) : 0;
+    const bool refresh = cadence.refresh(t, fps, changed);
     auto bind = [&](ID3D11RenderTargetView* rt, UINT vw, UINT vh) {
       D3D11_VIEWPORT vp{0, 0, float(vw), float(vh), 0, 1};
       ctx->RSSetViewports(1, &vp);
@@ -307,9 +322,9 @@ class Renderer {
     ctx->VSSetShader(vs.get(), nullptr, 0);
     if (refresh) {
       if (c.effect == ether && moving)
-        fluid.tick(std::clamp(t - drawn, 0.f, .1f), clock, c.reactive ? pointer_x : .5f,
+        fluid.tick(float(std::clamp(t - drawn, 0.0, .1)), clock, c.reactive ? pointer_x : .5f,
                    c.reactive ? pointer_y : .5f);
-      auto p = params(c, width, height, clock, theme, scale, moving);
+      auto p = params(c, width, height, clock, theme, float(width) / w, moving);
       ctx->UpdateSubresource(cb.get(), 0, nullptr, &p, 0, 0);
       auto constants = cb.get();
       ctx->PSSetConstantBuffers(0, 1, &constants);
@@ -324,6 +339,7 @@ class Renderer {
       timer.finish(ctx);
 #endif
       previous = c;
+      previousTint = tint;
       drawn = t;
       valid = true;
       wasMoving = moving;

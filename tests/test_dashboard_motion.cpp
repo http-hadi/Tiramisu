@@ -1,5 +1,6 @@
 #include "../src/host/dashboard_motion_editor.h"
 #include "../src/host/dashboard_motion_flow.h"
+#include "../src/host/dashboard_frame.h"
 #include <cassert>
 #include <filesystem>
 #include <chrono>
@@ -7,6 +8,43 @@
 #include <iostream>
 using namespace longan::motion;
 int main() {
+  using namespace longan;
+  using console = xbox_console_generation;
+  static_assert(dashboard_background_extent(console::xbox_one, 1920, 1080) ==
+                dashboard_extent{640, 360});
+  static_assert(dashboard_background_extent(console::xbox_one_s, 1280, 720) ==
+                dashboard_extent{640, 360});
+  static_assert(dashboard_background_extent(console::xbox_one_x, 3840, 2160) ==
+                dashboard_extent{960, 540});
+  static_assert(dashboard_background_extent(console::xbox_one, 800, 600) ==
+                dashboard_extent{480, 360});
+  static_assert(dashboard_background_extent(console::xbox_one, 320, 200) ==
+                dashboard_extent{320, 200});
+  static_assert(dashboard_background_extent(console::xbox_series_s, 1920, 1080) ==
+                dashboard_extent{1920, 1080});
+  static_assert(dashboard_background_extent(console::xbox_series_x, 3840, 2160) ==
+                dashboard_extent{3840, 2160});
+  static_assert(dashboard_background_fps(console::xbox_one, 60, true) == 30);
+  static_assert(dashboard_background_fps(console::xbox_one_s, 15, true) == 15);
+  static_assert(dashboard_background_fps(console::xbox_one_x, 60, false) == 5);
+  static_assert(dashboard_background_fps(console::xbox_series_s, 60, true) == 60);
+
+  dashboard_background_clock cadence;
+  int updates = 0;
+  for (int i = 0; i < 60000; ++i) {
+    if (cadence.refresh(i * (1001.0 / 60000.0), 30, false)) ++updates;
+  }
+  assert(updates == 30030);
+  assert(cadence.refresh(1100, 30, false)); // no catch-up burst after a pause
+  assert(!cadence.refresh(1100.001, 30, false));
+  assert(cadence.refresh(1100.005, 0, false)); // freeze for reduced motion
+  assert(!cadence.refresh(1200, 0, false));
+  assert(cadence.refresh(1200, 0, true)); // palette or size change while frozen
+  assert(!cadence.refresh(1201, 0, false));
+  assert(cadence.refresh(1201, 5, false)); // focus change
+  assert(!cadence.refresh(1201.10, 5, false));
+  assert(cadence.refresh(1201.20, 5, false));
+
   auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
   auto temp =
       std::filesystem::temp_directory_path() / ("dashboard-motion-" + std::to_string(stamp));
@@ -71,5 +109,5 @@ int main() {
            std::abs(cell.y) < 4);
   std::filesystem::remove_all(temp);
   std::cout << "20 backgrounds, 20 flags, draft/cancel/apply, preset persistence, invalid file, "
-               "reduced motion, spring, fluid passed\n";
+               "reduced motion, spring, fluid, Xbox background budgets and cadence passed\n";
 }

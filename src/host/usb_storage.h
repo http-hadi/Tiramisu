@@ -43,6 +43,7 @@ void get_copy_progress(bool* out_active, uint64_t* out_done,
                        uint64_t* out_total, std::string* out_label);
 
 const std::vector<webxfer_storage_volume>& volumes();
+uint64_t volume_revision();
 bool find_item_at_index(int index, std::string* out_id, std::string* out_name);
 
 }  // namespace usb_storage

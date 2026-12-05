@@ -85,6 +85,7 @@ std::string g_games_dir;
 std::string g_package_dir;
 
 std::vector<webxfer_storage_volume> g_external_volumes;
+uint64_t g_volume_revision = 0;
 std::mutex g_usb_broker_mu;
 std::map<std::string, winrt::Windows::Storage::StorageFolder> g_usb_broker_folders;
 std::map<std::string, winrt::Windows::Storage::StorageFile> g_usb_broker_files;
@@ -1044,6 +1045,7 @@ bool poll(bool force) {
         g_usb_broker_files = std::move(files);
       }
       g_external_volumes = std::move(vols);
+      ++g_volume_revision;
       g_usb_broker_status = broker_status;
       webxfer_set_external_storage(g_external_volumes, broker_status);
       if (first_broker_settle) {
@@ -1072,6 +1074,7 @@ bool poll(bool force) {
           g_usb_broker_files = std::move(files);
         }
         g_external_volumes = std::move(vols);
+        ++g_volume_revision;
         g_usb_broker_status = broker_status;
         webxfer_set_external_storage(g_external_volumes, broker_status);
         log_line(("storage: USB/external discovery (" + broker_status +
@@ -1209,6 +1212,7 @@ void get_copy_progress(bool* out_active, uint64_t* out_done,
 }
 
 const std::vector<webxfer_storage_volume>& volumes() { return g_external_volumes; }
+uint64_t volume_revision() { return g_volume_revision; }
 
 bool find_item_at_index(int index, std::string* out_id, std::string* out_name) {
   int i = 0;

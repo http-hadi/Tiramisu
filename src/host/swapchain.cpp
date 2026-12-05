@@ -107,7 +107,10 @@ std::atomic<bool> g_guest_cursor_visible{false};
 std::atomic<uint64_t> g_guest_cursor_present_ms{0};
 unsigned g_w = 1280, g_h = 720;
 unsigned g_backbuffer_width = 1280, g_backbuffer_height = 720;
+DXGI_FORMAT g_backbuffer_format = DXGI_FORMAT_UNKNOWN;
 unsigned g_fl = D3D_FEATURE_LEVEL_11_0;
+xbox_console_generation g_console_generation = xbox_console_generation::unknown;
+bool g_last_gen_dashboard = false;
 
 const char* k_vs = R"(struct VSOut { float4 p : SV_POSITION; float2 uv : UV; };
 VSOut main(uint id : SV_VertexID) {
@@ -120,7 +123,7 @@ VSOut main(uint id : SV_VertexID) {
   return o;
 })";
 
-// Ultra-Crisp 60 FPS Sony PSP / PS3 XMB Silk Wave Shader.
+// Classic dashboard silk-wave shader.
 // Lifted neutral studio matte-black canvas (#0F1013 -> #191B1F — true neutral
 // black, NOT crushed pitch-black, ZERO pink/purple/navy) with 5 high-definition
 // layered translucent silver-white silk ribbons, crisp luminous crests, caustic
@@ -339,6 +342,148 @@ float4 main(VSOut i) : SV_Target {
   return float4(saturate(col), 1.0);
 })";
 
+struct classic_background {
+  winrt::com_ptr<ID3D11VertexShader> vertex;
+  winrt::com_ptr<ID3D11PixelShader> pixel, composite;
+  winrt::com_ptr<ID3D11Buffer> constants;
+  winrt::com_ptr<ID3D11SamplerState> sampler;
+  winrt::com_ptr<ID3D11RenderTargetView> target;
+  winrt::com_ptr<ID3D11ShaderResourceView> image;
+  dashboard_extent extent{};
+  dashboard_background_clock cadence;
+  std::array<int, 3> previous_settings{};
+  bool initialized = false;
+  bool cache_supported = false;
+
+  bool init(bool use_cache) {
+    if (!initialized) {
+      initialized = true;
+      winrt::com_ptr<ID3DBlob> vs, ps, errors;
+      if (SUCCEEDED(D3DCompile(k_vs, strlen(k_vs), nullptr, nullptr, nullptr,
+                               "main", "vs_5_0", 0, 0, vs.put(), nullptr)))
+        g_device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(),
+                                     nullptr, vertex.put());
+      if (SUCCEEDED(D3DCompile(k_ps, strlen(k_ps), nullptr, nullptr, nullptr,
+                               "main", "ps_5_0", 0, 0, ps.put(), errors.put())))
+        g_device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(),
+                                    nullptr, pixel.put());
+      else if (errors)
+        log_line(static_cast<const char*>(errors->GetBufferPointer()));
+      D3D11_BUFFER_DESC buffer{};
+      buffer.ByteWidth = 48;
+      buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+      g_device->CreateBuffer(&buffer, nullptr, constants.put());
+      if (use_cache) {
+        constexpr char copy[] = R"(
+Texture2D backdrop : register(t0);
+SamplerState linearClamp : register(s0);
+float4 main(float4 position : SV_POSITION, float2 uv : UV) : SV_Target {
+  return backdrop.Sample(linearClamp, uv);
+})";
+        winrt::com_ptr<ID3DBlob> code;
+        D3D11_SAMPLER_DESC description{};
+        description.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        description.AddressU = description.AddressV = description.AddressW =
+            D3D11_TEXTURE_ADDRESS_CLAMP;
+        description.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        description.MaxAnisotropy = 1;
+        description.MaxLOD = D3D11_FLOAT32_MAX;
+        cache_supported =
+            SUCCEEDED(D3DCompile(copy, sizeof(copy) - 1, nullptr, nullptr, nullptr,
+                                 "main", "ps_5_0", 0, 0, code.put(), nullptr)) &&
+            SUCCEEDED(g_device->CreatePixelShader(code->GetBufferPointer(),
+                      code->GetBufferSize(), nullptr, composite.put())) &&
+            SUCCEEDED(g_device->CreateSamplerState(&description, sampler.put()));
+      }
+    }
+    return vertex && pixel && constants;
+  }
+
+  void discard_surface() {
+    target = nullptr;
+    image = nullptr;
+    cadence = {};
+  }
+
+  bool ensure_surface(dashboard_extent size) {
+    if (extent == size && image) return true;
+    discard_surface();
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = size.width;
+    desc.Height = size.height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    winrt::com_ptr<ID3D11Texture2D> texture;
+    if (FAILED(g_device->CreateTexture2D(&desc, nullptr, texture.put())) ||
+        FAILED(g_device->CreateRenderTargetView(texture.get(), nullptr, target.put())) ||
+        FAILED(g_device->CreateShaderResourceView(texture.get(), nullptr, image.put()))) {
+      discard_surface();
+      // Keep the inexpensive solid fallback until the next device creation.
+      cache_supported = false;
+      return false;
+    }
+    extent = size;
+    return true;
+  }
+
+  void draw(double now, int preset, int style, int brightness, bool animate) {
+    const dashboard_extent bounds{g_w, g_h};
+    const auto budget = dashboard_background_extent(g_console_generation, g_w, g_h);
+    const bool use_cache = g_last_gen_dashboard;
+    if (!init(use_cache) || (use_cache && (!cache_supported || !ensure_surface(budget)))) {
+      const float clear[4] = {0.026f, 0.023f, 0.034f, 1.0f};
+      g_ctx->ClearRenderTargetView(g_rtv.get(), clear);
+      return;
+    }
+
+    const auto bind_target = [](ID3D11RenderTargetView* rtv, dashboard_extent size) {
+      const D3D11_VIEWPORT viewport{0, 0, float(size.width), float(size.height), 0, 1};
+      g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+      g_ctx->RSSetViewports(1, &viewport);
+    };
+    g_ctx->RSSetState(nullptr);
+    g_ctx->OMSetDepthStencilState(nullptr, 0);
+    g_ctx->OMSetBlendState(nullptr, nullptr, ~0u);
+    g_ctx->IASetInputLayout(nullptr);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_ctx->GSSetShader(nullptr, nullptr, 0);
+    g_ctx->HSSetShader(nullptr, nullptr, 0);
+    g_ctx->DSSetShader(nullptr, nullptr, 0);
+    g_ctx->VSSetShader(vertex.get(), nullptr, 0);
+
+    const std::array<int, 3> settings{preset, style, brightness};
+    // Gradient and Solid have no time-dependent terms in the shader.
+    const unsigned fps = animate && style != 1 && style != 2
+        ? dashboard_background_fps(g_console_generation, 60, motion::focused) : 0;
+    if (!use_cache || cadence.refresh(now, fps, previous_settings != settings)) {
+      const auto size = use_cache ? budget : bounds;
+      const auto& tint = trt_theme_at(preset).tint;
+      const float params[] = {animate ? float(now) : 8.0f, float(size.width),
+          float(size.height), 0, tint[0], tint[1], tint[2], float(style),
+          brightness / 100.0f, 0, 0, 0};
+      g_ctx->UpdateSubresource(constants.get(), 0, nullptr, params, 0, 0);
+      auto buffer = constants.get();
+      g_ctx->PSSetConstantBuffers(0, 1, &buffer);
+      bind_target(use_cache ? target.get() : g_rtv.get(), size);
+      g_ctx->PSSetShader(pixel.get(), nullptr, 0);
+      g_ctx->Draw(3, 0);
+      previous_settings = settings;
+    }
+    if (use_cache) {
+      bind_target(g_rtv.get(), bounds);
+      auto resource = image.get();
+      auto linear = sampler.get();
+      g_ctx->PSSetShaderResources(0, 1, &resource);
+      g_ctx->PSSetSamplers(0, 1, &linear);
+      g_ctx->PSSetShader(composite.get(), nullptr, 0);
+      g_ctx->Draw(3, 0);
+      resource = nullptr;
+      g_ctx->PSSetShaderResources(0, 1, &resource);
+    }
+  }
+} g_classic_background;
+
 int TRT_GUEST_ABI host_d3d12_create_device(void* adapter, u32 min_fl,
                                            const void* riid, void** out_dev) {
   static const IID k_dev_iid = __uuidof(ID3D12Device);
@@ -463,6 +608,7 @@ HRESULT resize_d3d11_backbuffers(u32 width, u32 height, u32 format) {
   if (SUCCEEDED(hr)) {
     g_backbuffer_width = width;
     g_backbuffer_height = height;
+    g_backbuffer_format = wanted;
   }
   winrt::com_ptr<ID3D11Texture2D> back;
   const HRESULT buffer_hr = g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), back.put_void());
@@ -1355,6 +1501,7 @@ HRESULT create_d3d11_corewindow_swapchain() {
   if (FAILED(hr)) return hr;
   g_backbuffer_width = sc.Width;
   g_backbuffer_height = sc.Height;
+  g_backbuffer_format = sc.Format;
   g_swap3 = g_swap.try_as<IDXGISwapChain3>();
   winrt::com_ptr<ID3D11Texture2D> back;
   HRESULT buffer_hr = g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), back.put_void());
@@ -1504,6 +1651,9 @@ swapchain_result swapchain_create(winrt::Windows::UI::Core::CoreWindow const& w)
   // requested). console_feature_levels is offline-tested.
   const longan::console_hardware_info cons_info =
       longan::get_detected_console_info();
+  g_console_generation = cons_info.generation;
+  g_last_gen_dashboard = cons_info.is_last_gen;
+  g_classic_background = {};
   unsigned level_values[6] = {};
   const int level_count =
       longan::console_feature_levels(cons_info.generation, level_values, 6);
@@ -1670,89 +1820,44 @@ void swapchain_restore_d3d11() {
 
 void swapchain_restore_launcher_format() {
   if (!g_swap) return;
-  release_guest_backbuffer();
+  if (g_guest_backbuffer) release_guest_backbuffer();
+  if (g_rtv && g_backbuffer_width == g_w && g_backbuffer_height == g_h &&
+      g_backbuffer_format == DXGI_FORMAT_B8G8R8A8_UNORM)
+    return;
   const HRESULT hr = resize_d3d11_backbuffers(g_w, g_h, DXGI_FORMAT_B8G8R8A8_UNORM);
   if (FAILED(hr)) log_line("d3d: could not restore launcher backbuffers");
 }
 
-void swapchain_suspend_motion() { motion::gpu.suspend(); }
+void swapchain_suspend_motion() {
+  motion::gpu.suspend();
+  if (g_classic_background.image) g_classic_background.discard_surface();
+}
 
-void swapchain_render_frame(float t) {
+void swapchain_render_frame(double t, bool draw_background) {
   if (!g_ctx || !g_rtv || g_in_d3d12) return;
+  if (!draw_background) {
+    const float clear[4] = {0.026f, 0.023f, 0.034f, 1.0f};
+    g_ctx->ClearRenderTargetView(g_rtv.get(), clear);
+    return;
+  }
+
+  const int preset = motion::theme_index(trt_settings_theme_preset());
+  const auto& theme = trt_theme_at(preset);
+  const bool animate = trt_settings_bg_motion();
+  bool drawn = false;
   if (motion::session.current().effect != motion::classic) {
-    const auto& theme = trt_theme_at(motion::theme_index(trt_settings_theme_preset()));
-    if (motion::gpu.draw(g_device.get(), g_ctx.get(), g_rtv.get(), g_w, g_h, t, theme.tint,
-                         trt_settings_bg_motion())) {
-      motion::gpu.gallery(g_device.get(), g_ctx.get(), g_rtv.get(), g_w, g_h, t, theme.tint,
-                          trt_settings_bg_motion());
-      return;
-    }
+    drawn = motion::gpu.draw(g_device.get(), g_ctx.get(), g_rtv.get(), g_w, g_h, t,
+                             theme.tint, animate, g_console_generation);
   } else if (motion::gallery_page < 1) {
     motion::gpu.suspend();
   }
-  static winrt::com_ptr<ID3D11VertexShader> vs;
-  static winrt::com_ptr<ID3D11PixelShader> ps;
-  static winrt::com_ptr<ID3D11Buffer> cb;
-  static bool compiled = false;
-  if (!compiled) {
-    compiled = true;
-    winrt::com_ptr<ID3DBlob> vb, pb, err;
-    if (SUCCEEDED(D3DCompile(k_vs, strlen(k_vs), nullptr, nullptr, nullptr,
-                             "main", "vs_5_0", 0, 0, vb.put(), err.put())))
-      g_device->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(),
-                                   nullptr, vs.put());
-    if (SUCCEEDED(D3DCompile(k_ps, strlen(k_ps), nullptr, nullptr, nullptr,
-                             "main", "ps_5_0", 0, 0, pb.put(), err.put()))) {
-      g_device->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(),
-                                  nullptr, ps.put());
-      log_line("swapchain: liquid-silk background shader compiled OK");
-    } else if (err && err->GetBufferPointer()) {
-      char em[256];
-      snprintf(em, sizeof(em), "swapchain: bg PS compile error: %.200s",
-               (const char*)err->GetBufferPointer());
-      log_line(em);
-    }
-    D3D11_BUFFER_DESC bd{};
-    bd.ByteWidth = 48;
-    bd.Usage = D3D11_USAGE_DEFAULT;
-    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    g_device->CreateBuffer(&bd, nullptr, cb.put());
+  if (!drawn) {
+    g_classic_background.draw(t, preset, std::clamp(trt_settings_bg_style(), 0, 7),
+        std::clamp(trt_settings_bg_brightness(), 50, 100), animate && !motion::reduced());
   }
-  const float clear[4] = {0.026f, 0.023f, 0.034f, 1.0f};
-  g_ctx->ClearRenderTargetView(g_rtv.get(), clear);
-  if (vs && ps) {
-    if (cb) {
-      const int preset = motion::theme_index(trt_settings_theme_preset());
-      const int style = std::clamp(trt_settings_bg_style(), 0, 7);
-      const int bright = std::clamp(trt_settings_bg_brightness(), 50, 100);
-      const float anim_t = trt_settings_bg_motion() && !motion::reduced() ? t : 8.0f;
-      const trt_theme_def& th = trt_theme_at(preset);
-      float params[12] = {
-          anim_t, (float)g_w, (float)g_h, 0.0f,
-          th.tint[0], th.tint[1], th.tint[2], (float)style,
-          (float)bright / 100.0f, 0.0f, 0.0f, 0.0f};
-      g_ctx->UpdateSubresource(cb.get(), 0, nullptr, params, 0, 0);
-      ID3D11Buffer* cbs[1] = {cb.get()};
-      g_ctx->PSSetConstantBuffers(0, 1, cbs);
-    }
-    ID3D11RenderTargetView* rtv = g_rtv.get();
-    D3D11_VIEWPORT vp{0.f, 0.f, (float)g_w, (float)g_h, 0.f, 1.f};
-    g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
-    g_ctx->RSSetViewports(1, &vp);
-    g_ctx->RSSetState(nullptr);
-    g_ctx->OMSetDepthStencilState(nullptr, 0);
-    g_ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
-    g_ctx->IASetInputLayout(nullptr);
-    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    g_ctx->VSSetShader(vs.get(), nullptr, 0);
-    g_ctx->PSSetShader(ps.get(), nullptr, 0);
-    g_ctx->Draw(3, 0);
-  }
-  if (motion::gallery_page >= 1) {
-    auto& theme = trt_theme_at(motion::theme_index(trt_settings_theme_preset()));
-    motion::gpu.gallery(g_device.get(), g_ctx.get(), g_rtv.get(), g_w, g_h, t, theme.tint,
-                        trt_settings_bg_motion());
-  }
+  if (motion::gallery_page >= 1 || drawn)
+    motion::gpu.gallery(g_device.get(), g_ctx.get(), g_rtv.get(), g_w, g_h, float(t),
+                        theme.tint, animate);
 }
 
 void swapchain_bind_d3d9() {
@@ -1802,6 +1907,7 @@ void* swapchain_dxgi() { return g_swap.get(); }
 void* swapchain_d3d() { return g_device.get(); }
 
 void swapchain_shutdown() {
+  g_classic_background = {};
   motion::gpu.reset();
   g_blit_pipe = {};
   d3d9_rt::shutdown();
