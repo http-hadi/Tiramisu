@@ -1680,6 +1680,49 @@ i32 TRT_GUEST_ABI gdiplus_GdipDeleteStringFormat(void* format) {
   return 0;
 }
 
+i32 TRT_GUEST_ABI gdiplus_GdipGetGenericFontFamilySansSerif(void** family) {
+  if (!family) return 2;
+  gp_obj* f = obj_new(GP_FONT);
+  if (!f) return 3;
+  f->width = 13.0f;
+  *family = f;
+  return 0;
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipStringFormatGetGenericTypographic(
+    void** format) {
+  if (!format) return 2;
+  gp_obj* f = obj_new(GP_FORMAT);
+  if (!f) return 3;
+  *format = f;
+  return 0;
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipSetStringFormatLineAlign(void* format,
+                                                       i32 align) {
+  (void)format;
+  (void)align;
+  log_once("GdipSetStringFormatLineAlign: text draws left-aligned");
+  return 0;
+}
+
+extern "C" void* TRT_GUEST_ABI trt_CreateBitmap(int, int, u32, u32,
+                                                const void*);
+i32 TRT_GUEST_ABI gdiplus_GdipCreateHBITMAPFromBitmap(void* image,
+                                                      void** hbitmap,
+                                                      u32 background) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !hbitmap) return 2;
+  *hbitmap = nullptr;
+  if (!b->bits || b->w <= 0 || b->h <= 0) return 7;
+  // The GpBitmap pixel array is 32bpp ARGB values; a 32bpp DIB stores the
+  // same bytes per pixel (B,G,R,A), and a zero background keeps the stored
+  // alpha. Nonzero backgrounds would need a composite pass.
+  (void)background;
+  *hbitmap = trt_CreateBitmap(b->w, b->h, 1, 32, b->bits);
+  return *hbitmap ? 0 : 7;
+}
+
 i32 TRT_GUEST_ABI gdiplus_GdipSetStringFormatAlign(void* format, i32 align) {
   (void)format;
   (void)align;
@@ -1875,6 +1918,14 @@ int trt_bridge_register_gdiplus(void) {
       {"GdipCreateStringFormat", (void*)&gdiplus_GdipCreateStringFormat},
       {"GdipDeleteStringFormat", (void*)&gdiplus_GdipDeleteStringFormat},
       {"GdipSetStringFormatAlign", (void*)&gdiplus_GdipSetStringFormatAlign},
+      {"GdipSetStringFormatLineAlign",
+       (void*)&gdiplus_GdipSetStringFormatLineAlign},
+      {"GdipGetGenericFontFamilySansSerif",
+       (void*)&gdiplus_GdipGetGenericFontFamilySansSerif},
+      {"GdipStringFormatGetGenericTypographic",
+       (void*)&gdiplus_GdipStringFormatGetGenericTypographic},
+      {"GdipCreateHBITMAPFromBitmap",
+       (void*)&gdiplus_GdipCreateHBITMAPFromBitmap},
       {"GdipDrawString", (void*)&gdiplus_GdipDrawString},
       {"GdipMeasureString", (void*)&gdiplus_GdipMeasureString},
   };

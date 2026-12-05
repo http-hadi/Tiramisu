@@ -758,6 +758,55 @@ int TRT_GUEST_ABI trt_D3DStripShader(const void* bytecode, size_t length,
   return *out_stripped ? 0 : k_e_outofmemory;
 }
 
+// ---- D3DX10 matrix helpers: same row-major float[16] convention and exact
+// formulas as the D3DX9 bridge (D3DX10 kept the D3DX9 matrix layout). ----
+static float* TRT_GUEST_ABI dx10_MatrixTranslation(float* out, float x,
+                                                   float y, float z) {
+  for (int i = 0; i < 16; ++i) out[i] = 0.0f;
+  out[0] = out[5] = out[10] = out[15] = 1.0f;
+  out[12] = x; out[13] = y; out[14] = z;
+  return out;
+}
+static float* TRT_GUEST_ABI dx10_MatrixScaling(float* out, float x, float y,
+                                               float z) {
+  for (int i = 0; i < 16; ++i) out[i] = 0.0f;
+  out[0] = x; out[5] = y; out[10] = z; out[15] = 1.0f;
+  return out;
+}
+static float* TRT_GUEST_ABI dx10_MatrixMultiply(float* out, const float* a,
+                                                const float* b) {
+  float r[16];
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j) {
+      float s = 0.0f;
+      for (int k = 0; k < 4; ++k) s += a[i * 4 + k] * b[k * 4 + j];
+      r[i * 4 + j] = s;
+    }
+  for (int i = 0; i < 16; ++i) out[i] = r[i];
+  return out;
+}
+static float* TRT_GUEST_ABI dx10_MatrixOrthoOffCenterLH(float* out, float l,
+                                                        float r, float b,
+                                                        float t, float zn,
+                                                        float zf) {
+  for (int i = 0; i < 16; ++i) out[i] = 0.0f;
+  out[0] = 2.0f / (r - l);
+  out[5] = 2.0f / (t - b);
+  out[10] = 1.0f / (zf - zn);
+  out[12] = (l + r) / (l - r);
+  out[13] = (t + b) / (b - t);
+  out[14] = zn / (zn - zf);
+  out[15] = 1.0f;
+  return out;
+}
+// ID3DX10Font is a full text renderer; creation fails visibly for now so
+// the import resolves and the caller sees a clean D3DERR-style failure.
+static int TRT_GUEST_ABI dx10_CreateFontW(void*, i32, u32, u32, u32, int, u32,
+                                          u32, u32, u32, const u16*, void** out) {
+  if (out) *out = nullptr;
+  return (int)0x80004001;  // E_NOTIMPL
+}
+
 const trt_named_fn k_d3dx_fns[] = {
     {"D3DX11SaveTextureToFileW", (void*)&dx11_SaveTextureToFileW},
     {"D3DX11SaveTextureToFileA", (void*)&dx11_SaveTextureToFileA},
@@ -778,6 +827,11 @@ const trt_named_fn k_d3dx_fns[] = {
     {"D3DX10CreateTextureFromFileW", (void*)&dx10_CreateTextureFromFileW},
     {"D3DX10CreateShaderResourceViewFromMemory",
      (void*)&dx10_CreateSRVFromMemory},
+    {"D3DXMatrixTranslation", (void*)&dx10_MatrixTranslation},
+    {"D3DXMatrixScaling", (void*)&dx10_MatrixScaling},
+    {"D3DXMatrixMultiply", (void*)&dx10_MatrixMultiply},
+    {"D3DXMatrixOrthoOffCenterLH", (void*)&dx10_MatrixOrthoOffCenterLH},
+    {"D3DX10CreateFontW", (void*)&dx10_CreateFontW},
 };
 
 int trt_bridge_register_d3dx(void) {

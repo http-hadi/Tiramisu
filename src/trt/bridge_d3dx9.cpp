@@ -945,6 +945,46 @@ int TRT_GUEST_ABI dx_CreateMatrixStack(u32 /*flags*/, void** pp_stack) {
   return 0;
 }
 
+// ---- Ex / file texture forms (Sonic Adventure DX import set) ----
+// Defined in bridge_d3dx.cpp: reads a guest file through the VFS.
+u8* read_guest_file_utf16(const u16* path, u32* size);
+
+// The Ex form's size/format/filter requests are advisory here: the base
+// path decodes the image and creates the texture at native size, which is
+// what D3DX_DEFAULT asks for; explicit-size resampling is a later batch.
+int TRT_GUEST_ABI dx_CreateTextureFromFileInMemoryEx(
+    void* dev, const void* data, u32 bytes, u32, u32, u32, u32, u32, u32, u32,
+    u32, u32, void*, void*, void** out_tex) {
+  return dx_CreateTextureFromFileInMemory(dev, data, bytes, out_tex);
+}
+
+int TRT_GUEST_ABI dx_CreateTextureFromFileW(void* dev, const u16* path,
+                                            void** out_tex) {
+  if (!path || !out_tex) return E_NOTIMPL_DX;
+  u32 bytes = 0;
+  u8* data = read_guest_file_utf16(path, &bytes);
+  if (!data) return (int)0x80070002;  // ERROR_FILE_NOT_FOUND
+  const int rc = dx_CreateTextureFromFileInMemory(dev, data, bytes, out_tex);
+  free(data);
+  return rc;
+}
+
+int TRT_GUEST_ABI dx_CreateTextureFromFileExW(
+    void* dev, const u16* path, u32, u32, u32, u32, u32, u32, u32, u32, u32,
+    void*, void*, void** out_tex) {
+  return dx_CreateTextureFromFileW(dev, path, out_tex);
+}
+
+// Visible-failure stubs: the import resolves, the call reports E_NOTIMPL
+// instead of failing the whole module load. Cube/volume textures need
+// distinct COM objects the d3d9 hooks do not expose yet; the constant
+// table needs a DXBC CTAB parser; ID3DXFont is a full text renderer.
+static int TRT_GUEST_ABI dx9_stub_e_notimpl() { return E_NOTIMPL_DX; }
+
+// Mip generation is skipped: the texture keeps the levels it was created
+// with. Returns S_OK so loaders that filter after upload proceed.
+static int TRT_GUEST_ABI dx_FilterTexture(void*, void*, u32, u32) { return 0; }
+
 int trt_bridge_register_d3dx9(void) {
   static const trt_named_fn k_fns[] = {
       {"D3DXMatrixIdentity", (void*)&dx_MatrixIdentity},
@@ -986,6 +1026,22 @@ int trt_bridge_register_d3dx9(void) {
       {"D3DXCompileShader", (void*)&dx_CompileShader},
       {"D3DXCreateMatrixStack", (void*)&dx_CreateMatrixStack},
       {"D3DXCreateSprite", (void*)&dx_CreateSprite},
+      {"D3DXCreateTextureFromFileInMemoryEx",
+       (void*)&dx_CreateTextureFromFileInMemoryEx},
+      {"D3DXCreateTextureFromFileW", (void*)&dx_CreateTextureFromFileW},
+      {"D3DXCreateTextureFromFileExW", (void*)&dx_CreateTextureFromFileExW},
+      {"D3DXCreateTextureFromResourceExW", (void*)&dx9_stub_e_notimpl},
+      {"D3DXCreateCubeTexture", (void*)&dx9_stub_e_notimpl},
+      {"D3DXCreateCubeTextureFromFileInMemoryEx", (void*)&dx9_stub_e_notimpl},
+      {"D3DXCreateVolumeTexture", (void*)&dx9_stub_e_notimpl},
+      {"D3DXCreateVolumeTextureFromFileInMemoryEx",
+       (void*)&dx9_stub_e_notimpl},
+      {"D3DXFilterTexture", (void*)&dx_FilterTexture},
+      {"D3DXLoadSurfaceFromSurface", (void*)&dx9_stub_e_notimpl},
+      {"D3DXSaveTextureToFileA", (void*)&dx9_stub_e_notimpl},
+      {"D3DXSaveSurfaceToFileA", (void*)&dx9_stub_e_notimpl},
+      {"D3DXGetShaderConstantTable", (void*)&dx9_stub_e_notimpl},
+      {"D3DXCreateFontW", (void*)&dx9_stub_e_notimpl},
   };
   trt_module_register("d3dx9_43.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

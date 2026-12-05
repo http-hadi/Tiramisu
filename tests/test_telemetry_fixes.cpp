@@ -445,6 +445,42 @@ static void test_game_api_resolutions() {
       {"wintab32.dll", "WTDataGet"},
       {"wintab32.dll", "WTMgrOpen"},
       {"IMM32.dll", "ImmDisableTextFrameService"},
+      {"d3dx10_43.dll", "D3DXMatrixTranslation"},
+      {"d3dx10_43.dll", "D3DXMatrixScaling"},
+      {"d3dx10_43.dll", "D3DXMatrixMultiply"},
+      {"d3dx10_43.dll", "D3DXMatrixOrthoOffCenterLH"},
+      {"d3dx10_43.dll", "D3DX10CreateFontW"},
+      {"d3dx9_43.dll", "D3DXCreateTextureFromFileInMemoryEx"},
+      {"d3dx9_43.dll", "D3DXCreateTextureFromFileW"},
+      {"d3dx9_43.dll", "D3DXCreateTextureFromFileExW"},
+      {"d3dx9_43.dll", "D3DXCreateTextureFromResourceExW"},
+      {"d3dx9_43.dll", "D3DXCreateCubeTexture"},
+      {"d3dx9_43.dll", "D3DXCreateCubeTextureFromFileInMemoryEx"},
+      {"d3dx9_43.dll", "D3DXCreateVolumeTexture"},
+      {"d3dx9_43.dll", "D3DXCreateVolumeTextureFromFileInMemoryEx"},
+      {"d3dx9_43.dll", "D3DXFilterTexture"},
+      {"d3dx9_43.dll", "D3DXLoadSurfaceFromSurface"},
+      {"d3dx9_43.dll", "D3DXSaveTextureToFileA"},
+      {"d3dx9_43.dll", "D3DXSaveSurfaceToFileA"},
+      {"d3dx9_43.dll", "D3DXGetShaderConstantTable"},
+      {"d3dx9_43.dll", "D3DXCreateFontW"},
+      {"gdiplus.dll", "GdipGetGenericFontFamilySansSerif"},
+      {"gdiplus.dll", "GdipStringFormatGetGenericTypographic"},
+      {"gdiplus.dll", "GdipSetStringFormatLineAlign"},
+      {"gdiplus.dll", "GdipCreateHBITMAPFromBitmap"},
+      {"msi.dll", "#8"}, {"msi.dll", "#16"}, {"msi.dll", "#17"},
+      {"msi.dll", "#20"}, {"msi.dll", "#32"}, {"msi.dll", "#37"},
+      {"msi.dll", "#72"}, {"msi.dll", "#78"}, {"msi.dll", "#84"},
+      {"msi.dll", "#88"}, {"msi.dll", "#90"}, {"msi.dll", "#92"},
+      {"msi.dll", "#96"}, {"msi.dll", "#113"}, {"msi.dll", "#121"},
+      {"msi.dll", "#125"}, {"msi.dll", "#137"}, {"msi.dll", "#141"},
+      {"msi.dll", "#151"}, {"msi.dll", "#153"}, {"msi.dll", "#159"},
+      {"msi.dll", "#173"}, {"msi.dll", "#205"},
+      {"dsetup.dll", "DirectXSetupGetVersion"},
+      {"comctl32.dll", "ImageList_GetIconSize"},
+      {"dinput.dll", "DirectInputCreateA"},
+      {"vcruntime140.dll", "__telemetry_main_invoke_trigger"},
+      {"vcruntime140.dll", "__telemetry_main_return_trigger"},
       {"USER32.dll", "IsWindowArranged"},
       {"USER32.dll", "ChangeWindowMessageFilter"},
       {"USER32.dll", "GetPointerFrameTouchInfoHistory"},
@@ -710,6 +746,37 @@ static void test_pe32_launcher(unsigned soak_seconds = 0) {
   }
 }
 
+static void test_d3dx10_matrix_math() {
+  using Mat4 = float*(TRT_GUEST_ABI*)(float*, float, float, float);
+  using MatMul = float*(TRT_GUEST_ABI*)(float*, const float*, const float*);
+  using MatOrtho = float*(TRT_GUEST_ABI*)(float*, float, float, float, float,
+                                          float, float);
+  auto translate = resolve_fn<Mat4>("d3dx10_43.dll", "D3DXMatrixTranslation");
+  auto scale = resolve_fn<Mat4>("d3dx10_43.dll", "D3DXMatrixScaling");
+  auto multiply = resolve_fn<MatMul>("d3dx10_43.dll", "D3DXMatrixMultiply");
+  auto ortho = resolve_fn<MatOrtho>("d3dx10_43.dll",
+                                    "D3DXMatrixOrthoOffCenterLH");
+  check(translate && scale && multiply && ortho, "D3DX10 matrix fns resolve");
+  if (!translate || !scale || !multiply || !ortho) return;
+  float t[16], sc[16], m[16], o[16];
+  translate(t, 1.0f, 2.0f, 3.0f);
+  check(t[0] == 1 && t[5] == 1 && t[10] == 1 && t[15] == 1 && t[12] == 1 &&
+            t[13] == 2 && t[14] == 3 && t[1] == 0 && t[4] == 0,
+        "D3DXMatrixTranslation exact");
+  scale(sc, 2.0f, 3.0f, 4.0f);
+  check(sc[0] == 2 && sc[5] == 3 && sc[10] == 4 && sc[15] == 1 &&
+            sc[12] == 0,
+        "D3DXMatrixScaling exact");
+  multiply(m, t, sc);
+  check(m[0] == 2 && m[5] == 3 && m[10] == 4 && m[12] == 2 && m[13] == 6 &&
+            m[14] == 12 && m[15] == 1,
+        "D3DXMatrixMultiply T*S exact");
+  ortho(o, -1.0f, 1.0f, -1.0f, 1.0f, 0.0f, 1.0f);
+  check(o[0] == 1 && o[5] == 1 && o[10] == 1 && o[12] == 0 && o[13] == 0 &&
+            o[14] == 0 && o[15] == 1,
+        "D3DXMatrixOrthoOffCenterLH exact");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -745,6 +812,7 @@ int main(int argc, char** argv) {
   test_shell_settings();
   test_abi_and_pe32_crt();
   test_game_api_resolutions();
+  test_d3dx10_matrix_math();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

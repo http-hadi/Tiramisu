@@ -300,11 +300,20 @@ void* try_native_override(const char* module, const char* symbol,
       snprintf(host, sizeof(host), "%.*s/%s", (int)dl, dir, module);
       FILE* f = fopen(host, "rb");
       if (!f) {
-        char with_ext[1030];
-        if (snprintf(with_ext, sizeof(with_ext), "%s.dll", host) < (int)sizeof(with_ext)) {
-          f = fopen(with_ext, "rb");
-          if (f) {
-            memcpy(host, with_ext, strlen(with_ext) + 1);
+        // Windows appends ".dll" only when the name has no extension;
+        // appending unconditionally produced "mscorlib.dll.dll" probes
+        // in telemetry failed_loads (The Forest).
+        const char* mb = strrchr(module, '/');
+        const char* mb2 = strrchr(module, '\\');
+        if (mb2 && (!mb || mb2 > mb)) mb = mb2;
+        mb = mb ? mb + 1 : module;
+        if (!strchr(mb, '.')) {
+          char with_ext[1030];
+          if (snprintf(with_ext, sizeof(with_ext), "%s.dll", host) < (int)sizeof(with_ext)) {
+            f = fopen(with_ext, "rb");
+            if (f) {
+              memcpy(host, with_ext, strlen(with_ext) + 1);
+            }
           }
         }
       }

@@ -615,6 +615,13 @@ int dinput8_com_factory(const void* iid, void** out, void* user) {
   return (int)0x80004002;  // E_NOINTERFACE
 }
 
+static int TRT_GUEST_ABI trt_DirectInputCreateLegacy(void*, u32, const void*,
+                                                     void** out, void*) {
+  // Legacy IDirectInput (pre-8) objects are not bridged; fail visibly.
+  if (out) *out = nullptr;
+  return (int)0x80004001;  // E_NOTIMPL
+}
+
 extern "C" int trt_bridge_register_dinput(void) {
   // CLSID_DirectInput8 {25E609E4-B259-11CF-BFC7-444553540000}
   static const u8 k_clsid_dinput8[16] = {0xE4, 0x09, 0xE6, 0x25, 0x59, 0xB2,
@@ -624,6 +631,9 @@ extern "C" int trt_bridge_register_dinput(void) {
 
   static const trt_named_fn k_fns[] = {
       {"DirectInput8Create", (void*)&trt_DirectInput8Create},
+      {"DirectInputCreateA", (void*)&trt_DirectInputCreateLegacy},
+      {"DirectInputCreateW", (void*)&trt_DirectInputCreateLegacy},
+      {"DirectInputCreateEx", (void*)&trt_DirectInputCreateLegacy},
       {"trt_di_feed_move", (void*)&trt_di_feed_move},
       {"trt_di_feed_button", (void*)&trt_di_feed_button},
       {"trt_di_feed_key", (void*)&trt_di_feed_key},

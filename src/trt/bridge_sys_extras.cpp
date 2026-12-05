@@ -2483,6 +2483,48 @@ static u32 TRT_GUEST_ABI bth_BluetoothSdpGetContainerElementData(const void*, u3
   return 259u;  // ERROR_NO_MORE_ITEMS
 }
 
+// ---- msi.dll: Windows Installer, imported BY ORDINAL by Brawlhalla's
+// updater component (telemetry: 23 distinct ordinals). Ordinal->name map
+// from Wine's dlls/msi/msi.spec. No installer database exists on the
+// console, so every entry fails the way an installer call with no
+// applicable product does: ERROR_INSTALL_FAILURE (1603). ----
+static u32 TRT_GUEST_ABI msi_fail() { return 1603; }
+static const trt_named_fn k_msi_fns[] = {
+    {"#8", (void*)&msi_fail},     // MsiCloseHandle
+    {"#16", (void*)&msi_fail},    // MsiConfigureProductW
+    {"#17", (void*)&msi_fail},    // MsiCreateRecord
+    {"#20", (void*)&msi_fail},    // MsiDatabaseCommit
+    {"#32", (void*)&msi_fail},    // MsiDatabaseOpenViewW
+    {"#37", (void*)&msi_fail},    // MsiEnumClientsW
+    {"#72", (void*)&msi_fail},    // MsiGetProductPropertyW
+    {"#78", (void*)&msi_fail},    // MsiGetSummaryInformationW
+    {"#84", (void*)&msi_fail},    // MsiInstallMissingComponentW
+    {"#88", (void*)&msi_fail},    // MsiInstallProductW
+    {"#90", (void*)&msi_fail},    // MsiLocateComponentW
+    {"#92", (void*)&msi_fail},    // MsiOpenDatabaseW
+    {"#96", (void*)&msi_fail},    // MsiOpenProductW
+    {"#113", (void*)&msi_fail},   // MsiQueryProductStateW
+    {"#121", (void*)&msi_fail},   // MsiRecordSetInteger
+    {"#125", (void*)&msi_fail},   // MsiRecordSetStringW
+    {"#137", (void*)&msi_fail},   // MsiSetExternalUIW
+    {"#141", (void*)&msi_fail},   // MsiSetInternalUI
+    {"#151", (void*)&msi_fail},   // MsiSummaryInfoPersist
+    {"#153", (void*)&msi_fail},   // MsiSummaryInfoSetPropertyW
+    {"#159", (void*)&msi_fail},   // MsiViewExecute
+    {"#173", (void*)&msi_fail},   // MsiGetComponentPathW
+    {"#205", (void*)&msi_fail},   // MsiEnumRelatedProductsW
+};
+
+// ---- dsetup.dll: legacy DirectX setup version query (Icy Tower). Reports
+// the DirectX 9.0c version identity (4.09.00.0904). ----
+static void TRT_GUEST_ABI dsetup_get_version(u32* version, u32* release) {
+  if (version) *version = 0x00040009u;
+  if (release) *release = 0x00000904u;
+}
+static const trt_named_fn k_dsetup_fns[] = {
+    {"DirectXSetupGetVersion", (void*)&dsetup_get_version},
+};
+
 // bluetoothapis.dll (Bluetooth LE GATT): no LE radio exists in the sandbox,
 // so every GATT call reports not-implemented and zero objects, which is the
 // same answer a PC with no Bluetooth LE device gives callers that probe.
@@ -3232,6 +3274,9 @@ extern "C" int trt_bridge_register_sys_extras(void) {
   };
   trt_module_register("bluetoothapis.dll", TRT_ROUTE_BUILTIN, k_bluetoothapis,
                       (int)(sizeof(k_bluetoothapis) / sizeof(k_bluetoothapis[0])));
+  trt_module_register("msi.dll", TRT_ROUTE_BUILTIN, k_msi_fns,
+                      (int)(sizeof(k_msi_fns) / sizeof(k_msi_fns[0])));
+  trt_module_register("dsetup.dll", TRT_ROUTE_BUILTIN, k_dsetup_fns, 1);
 
   static const trt_named_fn k_ndfapi[] = {
       {"NdfCloseIncident", (void*)&ndf_NdfCloseIncident},

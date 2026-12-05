@@ -3318,8 +3318,12 @@ static void TRT_GUEST_ABI crt__CxxThrowException(void* obj, const void* info) {
   trt_core_log("vcruntime140: _CxxThrowException fallback reached without host EH");
 }
 
+static void TRT_GUEST_ABI vcrt_telemetry_noop() {}
+
 extern "C" int trt_bridge_register_vcruntime_fallback(void) {
   static const trt_named_fn k_vcr_fns[] = {
+      {"__telemetry_main_invoke_trigger", (void*)&vcrt_telemetry_noop},
+      {"__telemetry_main_return_trigger", (void*)&vcrt_telemetry_noop},
       {"memcpy", (void*)&crt_memcpy},
       {"memmove", (void*)&crt_memmove},
       {"memset", (void*)&crt_memset},

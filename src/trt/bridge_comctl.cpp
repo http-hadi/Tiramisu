@@ -195,8 +195,16 @@ i32 TRT_GUEST_ABI trt_TaskDialogIndirect(const void* task_config, int* pn_button
   return 0;  // S_OK
 }
 
+static int TRT_GUEST_ABI trt_ImageList_GetIconSize(void*, int* cx, int* cy) {
+  // The bridge's image lists use the standard 32x32 icon cell.
+  if (cx) *cx = 32;
+  if (cy) *cy = 32;
+  return 1;
+}
+
 int trt_bridge_register_comctl(void) {
   static const trt_named_fn k_comctl32_fns[] = {
+      {"ImageList_GetIconSize", (void*)&trt_ImageList_GetIconSize},
       {"InitCommonControls", (void*)&trt_InitCommonControls},
       {"InitCommonControlsEx", (void*)&trt_InitCommonControlsEx},
       // OrTMM imports COMCTL32 ordinal 380 = InitCommonControlsEx on x64
