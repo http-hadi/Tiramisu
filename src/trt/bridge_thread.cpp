@@ -6,6 +6,7 @@
 
 #include "trt.h"
 #include "bridge_thread.h"
+#include "bridge_ntdll.h"
 #include "thunk.h"
 #include "images.h"
 
@@ -2462,6 +2463,17 @@ void trt_iocp_notify_io(u64 port_handle, u64 key, u32 bytes, void* overlapped) {
   if (!port || port->kind != OBJ_IOCP || port->iocp_closed) return;
   port->iocp_queue.push_back(iocp_packet{bytes, key, overlapped});
   g_sync_cv.notify_all();
+}
+
+void trt_publish_overlapped_result(void* overlapped, u32 status, u64 bytes) {
+  auto* ov = static_cast<u64*>(overlapped);
+  // Explicit events have their own wakeup. For a wait without an event, pair
+  // the publish with g_obj_mu so the waiter cannot miss the notification.
+  std::unique_lock<std::mutex> lock(g_obj_mu, std::defer_lock);
+  if (!(ov[3] & ~1ull)) lock.lock();
+  ov[1] = bytes;
+  __atomic_store_n(ov, (u64)status, __ATOMIC_RELEASE);
+  if (lock.owns_lock()) g_sync_cv.notify_all();
 }
 
 void trt_queue_io_apc(void* fn, u64 err, u64 bytes, void* overlapped) {
@@ -5233,40 +5245,59 @@ int TRT_STDCALL trt_GetQueuedCompletionStatusEx(u64 port, void* entries,
   }
 }
 
+static constexpr u32 k_overlapped_pending = 0x103u;
+
+static u32 overlapped_status(const u64* ov) {
+  return (u32)__atomic_load_n(ov, __ATOMIC_ACQUIRE);
+}
+
+static u32 wait_overlapped_status(const u64* ov, u32 ms, int alertable) {
+  const bool infinite = ms == 0xFFFFFFFFu;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  std::unique_lock<std::mutex> lock(g_obj_mu);
+  while (overlapped_status(ov) == k_overlapped_pending) {
+    if (alertable && drain_apcs_locked(lock, current_tid())) return 0xC0; // WAIT_IO_COMPLETION
+    if (infinite) g_sync_cv.wait(lock);
+    else if (std::chrono::steady_clock::now() >= deadline) return 258; // WAIT_TIMEOUT
+    else g_sync_cv.wait_until(lock, deadline);
+  }
+  return 0; // WAIT_OBJECT_0
+}
+
 int TRT_STDCALL trt_GetOverlappedResultEx(void* h, void* ovl, u32* bytes,
                                           u32 ms, int alertable) {
   extern int trt_file_is_regular_open(void* h);
-  if (!trt_file_is_regular_open(h) || !ovl) {
+  if (!trt_file_is_regular_open(h)) {
     trt_SetLastError(6);
     return 0;
   }
-  const u64* ov = (const u64*)ovl;
-  if (ov[0] == 0x103u /*STATUS_PENDING*/) {
+  if (!ovl || !bytes) {
+    trt_SetLastError(87);
+    return 0;
+  }
+
+  const auto* ov = static_cast<const u64*>(ovl);
+  u32 status = overlapped_status(ov);
+  if (status == k_overlapped_pending && ms) {
     const u64 event = ov[3] & ~1ull;
-    if (event != 0) {
-      const u32 w = alertable
-                        ? trt_WaitForSingleObjectEx(event, ms, alertable)
-                        : trt_WaitForSingleObject(event, ms);
-      if (w == 0xC0u) {
-        trt_SetLastError(0xC0u);  // WAIT_IO_COMPLETION
-        return 0;
-      }
-      if (w == 0x102u) {
-        trt_SetLastError(996);  // ERROR_IO_INCOMPLETE
-        return 0;
-      }
-    } else if (alertable) {
-      std::unique_lock<std::mutex> lk(g_obj_mu);
-      if (drain_apcs_locked(lk, current_tid())) {
-        trt_SetLastError(0xC0u);
-        return 0;
-      }
-    } else if (ms == 0) {
-      trt_SetLastError(996);
+    const u32 wait = event ? trt_WaitForSingleObjectEx(event, ms, alertable)
+                           : wait_overlapped_status(ov, ms, alertable);
+    if (wait != 0) {
+      if (wait != 0xFFFFFFFFu) trt_SetLastError(wait);
       return 0;
     }
+    status = overlapped_status(ov);
   }
-  if (bytes) *bytes = (u32)ov[1];
+  if (status == k_overlapped_pending) {
+    trt_SetLastError(996); // ERROR_IO_INCOMPLETE
+    return 0;
+  }
+
+  *bytes = (u32)ov[1];
+  if (status != 0) {
+    trt_SetLastError(trt_ntstatus_to_dos_error(status));
+    return 0;
+  }
   return 1;
 }
 

@@ -69,6 +69,32 @@ void* TRT_STDCALL trt_CreateFileW(const u16* name, u32 access, u32 share,
                                   void* sa, u32 disposition, u32 flags,
                                   void* tmpl);
 
+u32 trt_ntstatus_to_dos_error(u32 status) {
+  switch (status) {
+    case 0x00000000u: return 0;     // ERROR_SUCCESS
+    case 0x00000103u: return 997;   // ERROR_IO_PENDING
+    case 0xC0000002u: return 50;    // ERROR_NOT_SUPPORTED
+    case 0xC0000008u: return 6;     // ERROR_INVALID_HANDLE
+    case 0xC000000Du: return 87;    // ERROR_INVALID_PARAMETER
+    case 0xC000000Fu: return 2;     // ERROR_FILE_NOT_FOUND
+    case 0xC0000011u: return 38;    // ERROR_HANDLE_EOF
+    case 0xC0000017u: return 8;     // ERROR_NOT_ENOUGH_MEMORY
+    case 0xC0000022u: return 5;     // ERROR_ACCESS_DENIED
+    case 0xC0000034u: return 2;     // ERROR_FILE_NOT_FOUND
+    case 0xC0000035u: return 80;    // ERROR_FILE_EXISTS
+    case 0xC000009Au: return 8;     // ERROR_NOT_ENOUGH_MEMORY
+    case 0xC00000BAu: return 5;     // ERROR_ACCESS_DENIED (is directory)
+    case 0xC00000BBu: return 50;    // ERROR_NOT_SUPPORTED
+    case 0xC0000120u: return 995;   // ERROR_OPERATION_ABORTED
+    case 0x80000005u: return 234;   // ERROR_MORE_DATA
+    case 0x80000006u: return 18;    // ERROR_NO_MORE_FILES
+    case 0x8000001Au: return 259;   // ERROR_NO_MORE_ITEMS
+    default:
+      if ((status & 0xFFFF0000u) == 0x80070000u) return status & 0xFFFFu;
+      return 317;                   // ERROR_MR_MID_NOT_FOUND
+  }
+}
+
 namespace {
 
 constexpr u32 k_status_ok = 0x00000000u;
@@ -86,26 +112,7 @@ constexpr u32 k_status_write_protect = 0xC00000A2u;
 constexpr u32 k_status_buffer_overflow = 0x80000005u;
 
 u32 TRT_GUEST_ABI nt_RtlNtStatusToDosError(u32 status) {
-  switch (status) {
-    case 0x00000000u: return 0;     // ERROR_SUCCESS
-    case 0xC0000002u: return 50;    // ERROR_NOT_SUPPORTED
-    case 0xC0000008u: return 6;     // ERROR_INVALID_HANDLE
-    case 0xC000000Du: return 87;    // ERROR_INVALID_PARAMETER
-    case 0xC000000Fu: return 2;     // ERROR_FILE_NOT_FOUND
-    case 0xC0000017u: return 8;     // ERROR_NOT_ENOUGH_MEMORY
-    case 0xC0000022u: return 5;     // ERROR_ACCESS_DENIED
-    case 0xC0000034u: return 2;     // ERROR_FILE_NOT_FOUND
-    case 0xC0000035u: return 80;    // ERROR_FILE_EXISTS
-    case 0xC000009Au: return 8;     // ERROR_NOT_ENOUGH_MEMORY
-    case 0xC00000BAu: return 5;     // ERROR_ACCESS_DENIED (is directory)
-    case 0xC00000BBu: return 50;    // ERROR_NOT_SUPPORTED
-    case 0x80000005u: return 234;   // ERROR_MORE_DATA
-    case 0x80000006u: return 18;    // ERROR_NO_MORE_FILES
-    case 0x8000001Au: return 259;   // ERROR_NO_MORE_ITEMS
-    default:
-      if ((status & 0xFFFF0000u) == 0x80070000u) return status & 0xFFFFu;
-      return 317;                   // ERROR_MR_MID_NOT_FOUND
-  }
+  return trt_ntstatus_to_dos_error(status);
 }
 
 u32 TRT_GUEST_ABI nt_RtlGetVersion(void* lpvi) {

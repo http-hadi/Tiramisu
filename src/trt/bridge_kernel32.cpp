@@ -2691,10 +2691,8 @@ static int file_xfer_impl(void* h, void* buf, u32 bytes, int is_write,
 static void signal_file_completion(void* overlapped, const file_completion& completion,
                                   u32 bytes) {
   extern int TRT_STDCALL trt_SetEvent(u64 handle);
-  auto* ov = static_cast<u64*>(overlapped);
-  ov[0] = 0;
-  ov[1] = bytes;
-  const u64 tagged_event = ov[3];
+  const u64 tagged_event = static_cast<const u64*>(overlapped)[3];
+  trt_publish_overlapped_result(overlapped, 0, bytes);
   const u64 event = tagged_event & ~1ull;
   if (event) trt_SetEvent(event);
   if (completion.port && !(completion.modes & 1u) && !(tagged_event & 1u)) {
@@ -2747,39 +2745,38 @@ int TRT_STDCALL trt_WriteFile(void* h, const void* buf, u32 bytes, u32* written,
   return 1;
 }
 
+static bool prepare_file_ex(const void* buf, u32 bytes, void* overlapped,
+                            void* completion_routine) {
+  if (!overlapped || !completion_routine || (!buf && bytes)) {
+    trt_SetLastError(87);
+    return false;
+  }
+  if (bytes && !trt_va_prepare_data_range(buf, bytes)) {
+    trt_SetLastError(998); // ERROR_NOACCESS
+    return false;
+  }
+  return true;
+}
+
 int TRT_STDCALL trt_ReadFileEx(void* h, void* buf, u32 bytes, void* overlapped,
                                void* completion_routine) {
-  if (!overlapped) {
-    trt_SetLastError(87);
-    return 0;
-  }
+  if (!prepare_file_ex(buf, bytes, overlapped, completion_routine)) return 0;
   size_t n = 0;
   u32 io_err = 0;
   if (!file_xfer_impl(h, buf, bytes, 0, overlapped, &n, &io_err)) return 0;
-  u64* ov = (u64*)overlapped;
-  ov[0] = (io_err == 38u) ? 0xC0000011ull /*STATUS_END_OF_FILE*/ : 0ull;
-  ov[1] = (u64)n;
+  trt_publish_overlapped_result(overlapped, io_err == 38u ? 0xC0000011u : 0, n);
   // MSDN: ReadFileEx ignores OVERLAPPED.hEvent; callers store cookies/this there.
-  if (completion_routine) {
-    trt_queue_io_apc(completion_routine, io_err, (u64)n, overlapped);
-  }
+  trt_queue_io_apc(completion_routine, io_err, n, overlapped);
   return 1;
 }
 
 int TRT_STDCALL trt_WriteFileEx(void* h, const void* buf, u32 bytes,
                                 void* overlapped, void* completion_routine) {
-  if (!overlapped) {
-    trt_SetLastError(87);
-    return 0;
-  }
+  if (!prepare_file_ex(buf, bytes, overlapped, completion_routine)) return 0;
   size_t n = 0;
   if (!file_xfer_impl(h, (void*)buf, bytes, 1, overlapped, &n, nullptr)) return 0;
-  u64* ov = (u64*)overlapped;
-  ov[0] = 0;
-  ov[1] = (u64)n;
-  if (completion_routine) {
-    trt_queue_io_apc(completion_routine, 0, (u64)n, overlapped);
-  }
+  trt_publish_overlapped_result(overlapped, 0, n);
+  trt_queue_io_apc(completion_routine, 0, n, overlapped);
   return 1;
 }
 

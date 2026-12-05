@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 int trt_bridge_register_ntdll(void);
+u32 trt_ntstatus_to_dos_error(u32 status);
 
 #ifdef __cplusplus
 }

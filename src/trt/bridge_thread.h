@@ -12,6 +12,7 @@ extern "C" {
 int trt_bridge_register_threads(void);
 u32 trt_file_bind_iocp(void* handle, u64 port, u64 key);
 void trt_iocp_notify_io(u64 port, u64 key, u32 bytes, void* overlapped);
+void trt_publish_overlapped_result(void* overlapped, u32 status, u64 bytes);
 
 #ifdef __cplusplus
 }

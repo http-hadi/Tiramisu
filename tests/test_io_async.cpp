@@ -21,7 +21,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <chrono>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -36,6 +39,10 @@ int TRT_STDCALL trt_DuplicateHandle(void* src_proc, void* src_h, void* dst_proc,
                                    void** out_h, u32 access, int inherit, u32 options);
 int TRT_STDCALL trt_ReadFile(void* h, void* buf, u32 bytes, u32* read,
                              void* overlapped);
+int TRT_STDCALL trt_ReadFileEx(void* h, void* buf, u32 bytes, void* overlapped,
+                               void* completion_routine);
+int TRT_STDCALL trt_GetOverlappedResultEx(void* h, void* overlapped, u32* bytes,
+                                          u32 ms, int alertable);
 u64 TRT_STDCALL trt_CreateIoCompletionPort(void* file_handle, u64 existing,
                                            u64 key, u32 flags);
 int TRT_STDCALL trt_GetQueuedCompletionStatus(u64 port, u32* bytes, u64* key,
@@ -49,15 +56,22 @@ u32 TRT_STDCALL trt_GetLastError(void);
 u64 TRT_STDCALL trt_CreateEventW(void* attrs, u32 manual, u32 initial,
                                  const u16* name);
 int TRT_STDCALL trt_WaitForSingleObject(u64 h, u32 ms);
+u32 TRT_STDCALL trt_QueueUserAPC(void* fn, u64 thread, u64 data);
+u32 TRT_STDCALL trt_SleepEx(u32 ms, int alertable);
 }
 
 namespace {
 
 std::vector<std::string> g_log;
-void log_capture(const char* line) { g_log.emplace_back(line); }
+std::mutex g_log_mutex;
+void log_capture(const char* line) {
+  std::lock_guard<std::mutex> lock(g_log_mutex);
+  g_log.emplace_back(line);
+}
 void log_quiet(const char*) {}
 
 int log_count(const char* substr) {
+  std::lock_guard<std::mutex> lock(g_log_mutex);
   int n = 0;
   for (const std::string& l : g_log) {
     if (l.find(substr) != std::string::npos) ++n;
@@ -112,6 +126,10 @@ struct ov_t {
   u64 offset;
   u64 hevent;
 };
+
+u32 g_apc_status;
+void TRT_STDCALL io_completed(u32 status, u32, void*) { g_apc_status = status; }
+void TRT_STDCALL apc_called(u64 value) { g_apc_status = (u32)value; }
 
 }  // namespace
 
@@ -419,6 +437,62 @@ int main() {
     trt_CloseHandle((void*)(uintptr_t)event);
     trt_CloseHandle((void*)(uintptr_t)other);
     trt_CloseHandle((void*)(uintptr_t)port);
+  }
+
+  printf("block G: overlapped result status and waiting\n");
+  {
+    fh = trt_CreateFileW(fname, 0x80000000u, 1, nullptr, 3, 0x40000080u, nullptr);
+    const u64 event = trt_CreateEventW(nullptr, 1, 0, nullptr);
+    ov_t pending{0x103u, 0, 0, event | 1u};  // STATUS_PENDING
+    u32 bytes = 55;
+    CHECK(!trt_GetOverlappedResultEx(fh, &pending, &bytes, 0, false) &&
+              trt_GetLastError() == 996 && bytes == 55,
+          "polling a pending operation returns ERROR_IO_INCOMPLETE");
+    CHECK(!trt_GetOverlappedResultEx(fh, &pending, &bytes, 2, false) &&
+              trt_GetLastError() == 258 && bytes == 55,
+          "a timed wait on a tagged event returns WAIT_TIMEOUT");
+    trt_CloseHandle((void*)(uintptr_t)event);
+    CHECK(!trt_GetOverlappedResultEx(fh, &pending, &bytes, 5, false) &&
+              trt_GetLastError() == 6 && bytes == 55,
+          "a failed event wait preserves ERROR_INVALID_HANDLE");
+
+    pending.hevent = 0;
+    CHECK(!trt_GetOverlappedResultEx(fh, &pending, &bytes, 2, false) &&
+              trt_GetLastError() == 258 && bytes == 55,
+          "an eventless pending operation with a deadline can time out");
+    g_apc_status = 0;
+    CHECK(trt_QueueUserAPC((void*)apc_called, (u64)(i64)-2, 7) &&
+              !trt_GetOverlappedResultEx(fh, &pending, &bytes, 50, true) &&
+              trt_GetLastError() == 0xC0 && g_apc_status == 7 && bytes == 55,
+          "an alertable result wait delivers an APC and returns WAIT_IO_COMPLETION");
+
+    u8 data[8]{};
+    int read_ok = 0;
+    std::thread read_thread([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      read_ok = trt_ReadFile(fh, data, sizeof(data), nullptr, &pending);
+    });
+    const int complete = trt_GetOverlappedResultEx(fh, &pending, &bytes, 1000, false);
+    read_thread.join();
+    CHECK(read_ok && complete && bytes == sizeof(data) && data[1] == 7,
+          "an eventless pending wait observes a completed transfer and byte count");
+
+    ov_t canceled{0xC0000120u, 0, 0, 0};  // STATUS_CANCELLED
+    CHECK(!trt_GetOverlappedResultEx(fh, &canceled, &bytes, 0, false) &&
+              trt_GetLastError() == 995 && bytes == 0,
+          "a canceled transfer reports ERROR_OPERATION_ABORTED");
+    ov_t eof{};
+    eof.offset = 65536;
+    g_apc_status = 0;
+    CHECK(trt_ReadFileEx(fh, data, sizeof(data), &eof, (void*)io_completed) &&
+              trt_SleepEx(0, true) == 0xC0 && g_apc_status == 38,
+          "ReadFileEx posts ERROR_HANDLE_EOF to the completion routine");
+    CHECK(!trt_GetOverlappedResultEx(fh, &eof, &bytes, 0, false) &&
+              trt_GetLastError() == 38 && bytes == 0,
+          "the result query reports the same EOF status as the callback");
+    CHECK(!trt_ReadFileEx(fh, data, sizeof(data), &eof, nullptr) && trt_GetLastError() == 87,
+          "ReadFileEx requires a completion routine");
+    trt_CloseHandle(fh);
   }
 
   printf("RESULT: %s (%d failures)\n", failures ? "FAILURES" : "ALL PASS",
