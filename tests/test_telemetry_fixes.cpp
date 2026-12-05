@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 
 extern "C" {
 int trt_abi_arg_count(const char* module, const char* symbol);
@@ -348,6 +349,79 @@ static void test_game_api_resolutions() {
   }
 }
 
+
+static int g_init_calls;
+
+static void TRT_GUEST_ABI count_initializer() { ++g_init_calls; }
+static i32 TRT_GUEST_ABI fail_initializer() { ++g_init_calls; return 7; }
+
+static void test_legacy_crt_and_dwm() {
+  const char* crt = "MSVCR100.dll";
+  auto alloc = resolve_fn<void*(TRT_GUEST_ABI*)(u64)>(crt, "malloc");
+  auto release = resolve_fn<void(TRT_GUEST_ABI*)(void*)>(crt, "free");
+  auto copy = resolve_fn<char*(TRT_GUEST_ABI*)(char*, const char*, u64)>(crt, "strncpy");
+  auto find = resolve_fn<char*(TRT_GUEST_ABI*)(const char*, i32)>(crt, "strchr");
+  auto pid = resolve_fn<i32(TRT_GUEST_ABI*)()>(crt, "_getpid");
+  auto init = resolve_fn<void(TRT_GUEST_ABI*)(void**, void**)>(crt, "_initterm");
+  auto init_e = resolve_fn<i32(TRT_GUEST_ABI*)(void**, void**)>(crt, "_initterm_e");
+  auto format = resolve_fn<i32(TRT_GUEST_ABI*)(char*, u64, const char*, const u64*)>(crt, "_vsnprintf");
+  check(alloc && release && copy && find && pid && init && init_e && format,
+        "VC10 reached startup imports have implementations");
+  if (alloc && release && copy && find && pid && init && init_e && format) {
+    auto* memory = static_cast<char*>(alloc(8));
+    check(memory && copy(memory, "abc", 8) == memory &&
+          find(memory, 'b') == memory + 1 && memory[7] == 0,
+          "VC10 allocator and string functions preserve pointers and padding");
+    release(memory);
+    check(pid() > 0, "VC10 guest PID");
+    void* constructors[] = {nullptr, reinterpret_cast<void*>(&count_initializer)};
+    init(constructors, constructors + 2);
+    void* checks[] = {reinterpret_cast<void*>(&fail_initializer),
+                      reinterpret_cast<void*>(&fail_initializer)};
+    check(init_e(checks, checks + 2) == 7 && g_init_calls == 2,
+          "VC10 walks constructors and stops at the first failing initializer");
+    const u64 va[] = {42};
+    char output[4] = {'?', '?', '?', '?'};
+    check(format(output, 2, "%d", va) == 2 && memcmp(output, "42??", 4) == 0,
+          "legacy _vsnprintf does not terminate an exact-fit output");
+    check(format(output, 1, "%d", va) == -1 && output[0] == '4',
+          "legacy _vsnprintf writes count characters on truncation");
+    char padded[145] = {};
+    check(format(padded, sizeof(padded), "%144d", va) == 144 &&
+          padded[0] == ' ' && memcmp(padded + 142, "42", 3) == 0,
+          "VC10 honors numeric width past the formatter scratch buffer");
+  }
+  check(!trt_resolve_export(crt, "UnknownVc10Export", 0) &&
+        !trt_symbol_class(crt, "UnknownVc10Export", nullptr),
+        "unknown VC10 exports stay unresolved");
+  auto dwm = resolve_fn<i32(TRT_GUEST_ABI*)(i32)>("dwmapi.dll", "DwmEnableMMCSS");
+  check(dwm && (u32)dwm(1) == 0x80004001u && (u32)dwm(0) == 0x80004001u,
+        "DwmEnableMMCSS returns unsupported for both request values");
+  check(trt_abi_arg_count("dwmapi.dll", "DwmEnableMMCSS") == 1,
+        "DwmEnableMMCSS PE32 ABI");
+}
+
+static void test_volume_space() {
+  auto shell = resolve_fn<int(TRT_STDCALL*)(const u16*, u64*, u64*, u64*)>(
+      "shell32.dll", "SHGetDiskFreeSpaceExW");
+  auto kernel = resolve_fn<int(TRT_STDCALL*)(const u16*, u64*, u64*, u64*)>(
+      "kernel32.dll", "GetDiskFreeSpaceExW");
+  check(shell && shell == kernel, "shell32 forwards disk space to the shared VFS query");
+  if (!shell || !kernel) return;
+  trt_vfs_mount("Z:", ".");
+  trt_vfs_set_cwd("Z:\\");
+  struct statvfs host{};
+  check(statvfs(".", &host) == 0, "read host filesystem reference");
+  u64 free = 0, available = 0, total = 0;
+  check(shell(nullptr, &available, &total, &free) == 1 &&
+        total == (u64)host.f_blocks * host.f_frsize && available <= free && free <= total,
+        "disk space reports statistics on the mounted volume");
+  const u16 absent[] = {'Z', ':', '\\', 'n', 'o', '-', 's', 'u', 'c', 'h', '-', 'd', 'i', 'r', 0};
+  total = 55;
+  check(kernel(absent, nullptr, &total, nullptr) == 0 && total == 55,
+        "missing disk-space path fails without writing outputs");
+}
+
 int main() {
   trt_backend be{};
   be.alloc = test_alloc;
@@ -358,6 +432,8 @@ int main() {
   trt_bridge_register_kernel32();
   trt_bridge_register_user32();
 
+  test_legacy_crt_and_dwm();
+  test_volume_space();
   test_handles_and_sync();
   test_abi_and_pe32_crt();
   test_game_api_resolutions();

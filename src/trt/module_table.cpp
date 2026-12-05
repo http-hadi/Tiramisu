@@ -338,6 +338,11 @@ void* resolve_module_export(const char* module, const char* symbol,
   // modules (dxvk's d3d9.dll, cnc-ddraw, dgVoodoo, ...). Proton's
   // WINEDLLOVERRIDES=native equivalent.
   if (void* fn = try_native_override(module, symbol, ordinal)) return fn;
+  // Keep a guest-supplied VC10 runtime's state and allocator together.
+  // An absent export on an already loaded provider must not bind to a
+  // second provider with independently owned heap and initializer state.
+  const bool vc10 = name_eq(module, "msvcr100.dll") || name_eq(module, "msvcr100");
+  if (vc10 && trt_images_find("msvcr100.dll")) return nullptr;
 
   // Ordinal-only import (hint/name parse produced no symbol, e.g. OrTMM's
   // COMCTL32 bare hint/ord 380): synthesize the "#<ordinal>" name the
@@ -408,8 +413,9 @@ void* resolve_module_export(const char* module, const char* symbol,
               if (strcmp(m.fns[i].name, base) == 0) return (void*)m.fns[i].fn;
           }
         }
-        // builtin module, unknown symbol: fall through to system by alias
-        if (g_system_load) {
+        // A partial CRT must not combine its allocator with a host DLL.
+        // Other builtin bridges may still fall through to the system route.
+        if (g_system_load && !vc10) {
           if (void* fn = g_system_load(target, symbol)) {
             // Log the fall-through (first 32): a symbol reaching the real
             // console DLL means the bridge lacks it — the _fseeki64 class
@@ -937,13 +943,16 @@ int trt_symbol_class(const char* module, const char* symbol, int* cls_out) {
     cls = TRT_IMPL_NAMED_SILENT;
   } else if (m.route == TRT_ROUTE_BUILTIN) {
     cls = module_default_class(m);
+    bool registered = false;
     for (int i = 0; i < m.fn_count; ++i) {
       if (strcmp(m.fns[i].name, symbol) == 0) {
         if (m.fns[i].impl_class != TRT_IMPL_REAL)
           cls = m.fns[i].impl_class;
+        registered = true;
         break;
       }
     }
+    if (!registered && name_eq(m.name, "msvcr100.dll")) return 0;
   }
   // An explicit symbol-level entry is a stronger statement than the module
   // default, and the only way to call one symbol REAL while its module records.

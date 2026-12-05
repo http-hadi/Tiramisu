@@ -53,7 +53,11 @@ extern "C" void trt_mem_budget_discharge_va(u64 bytes);
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <algorithm>
+#include <climits>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
 namespace {
@@ -1936,15 +1940,38 @@ int format_ms_vsnprintf(char* out, size_t cap, const char* fmt, ms_va_list ap) {
 // Careful! On Win64 (and Clang __builtin_ms_va_list), va_list passed to
 // vsnprintf/vfprintf IS literally `char*` pointing to stacked 64-bit arg slots!
 // Reading slots as *(u64*)cur / *(double*)cur matches Win64 va_list 100%!
-int format_ms_va_ptr(char* out, size_t cap, const char* fmt, const u64* va) {
+int format_ms_va_ptr(char* out, size_t cap, const char* fmt, const u64* va,
+                     bool terminate = true) {
   size_t pos = 0, ai = 0;
   auto next_u64 = [&]() -> u64 { return va ? va[ai++] : 0; };
   auto putc_out = [&](char c) {
-    if (out && pos + 1 < cap) out[pos] = c;
+    if (out && pos < cap && (!terminate || pos + 1 < cap)) out[pos] = c;
     ++pos;
   };
-  auto puts_out = [&](const char* s, size_t n) {
-    for (size_t i = 0; i < n; ++i) putc_out(s[i]);
+  const size_t limit = (!terminate || !cap) ? cap : cap - 1;
+  auto puts_out = [&](const char* text, size_t count) {
+    if (out && pos < limit) memcpy(out + pos, text, std::min(count, limit - pos));
+    pos += count;
+  };
+  auto pad_out = [&](int count, char value) {
+    if (count <= 0) return;
+    if (out && pos < limit) memset(out + pos, value, std::min((size_t)count, limit - pos));
+    pos += (size_t)count;
+  };
+  auto format_number = [&](const char* spec, auto value) -> bool {
+    char scratch[128];
+    const int n = snprintf(scratch, sizeof(scratch), spec, value);
+    if (n < 0) return false;
+    const size_t needed = (size_t)n;
+    const size_t copy = out && pos < limit ? std::min(needed, limit - pos) : 0;
+    if (copy >= sizeof(scratch)) {
+      std::unique_ptr<char[]> buffer(new (std::nothrow) char[copy + 1]);
+      if (!buffer || snprintf(buffer.get(), copy + 1, spec, value) != n) return false;
+      puts_out(buffer.get(), needed);
+    } else {
+      puts_out(scratch, needed);
+    }
+    return true;
   };
   for (const char* p = fmt; p && *p; ++p) {
     if (*p != '%') { putc_out(*p); continue; }
@@ -1968,6 +1995,7 @@ int format_ms_va_ptr(char* out, size_t cap, const char* fmt, const u64* va) {
     } else {
       while (isdigit((u8)*p) && si + 1 < sizeof(spec)) {
         if (width < 0) width = 0;
+        if (width > (INT_MAX - (*p - '0')) / 10) return -1;
         width = width * 10 + (*p - '0');
         spec[si++] = *p++;
       }
@@ -1982,6 +2010,7 @@ int format_ms_va_ptr(char* out, size_t cap, const char* fmt, const u64* va) {
       } else {
         prec = 0;
         while (isdigit((u8)*p) && si + 1 < sizeof(spec)) {
+          if (prec > (INT_MAX - (*p - '0')) / 10) return -1;
           prec = prec * 10 + (*p - '0');
           spec[si++] = *p++;
         }
@@ -2007,17 +2036,17 @@ int format_ms_va_ptr(char* out, size_t cap, const char* fmt, const u64* va) {
         else u16_to_ascii(ws, tmp, sizeof(tmp));
         size_t l = strlen(tmp);
         if (prec >= 0 && (size_t)prec < l) l = (size_t)prec;
-        if (!left && width > (int)l) for (int k = 0; k < width - (int)l; ++k) putc_out(zero ? '0' : ' ');
+        if (!left && width > 0 && (size_t)width > l) pad_out(width - (int)l, zero ? '0' : ' ');
         puts_out(tmp, l);
-        if (left && width > (int)l) for (int k = 0; k < width - (int)l; ++k) putc_out(' ');
+        if (left && width > 0 && (size_t)width > l) pad_out(width - (int)l, ' ');
       } else {
         const char* s = (const char*)(uintptr_t)ptrv;
         if (!s) s = "(null)";
         size_t l = strlen(s);
         if (prec >= 0 && (size_t)prec < l) l = (size_t)prec;
-        if (!left && width > (int)l) for (int k = 0; k < width - (int)l; ++k) putc_out(zero ? '0' : ' ');
+        if (!left && width > 0 && (size_t)width > l) pad_out(width - (int)l, zero ? '0' : ' ');
         puts_out(s, l);
-        if (left && width > (int)l) for (int k = 0; k < width - (int)l; ++k) putc_out(' ');
+        if (left && width > 0 && (size_t)width > l) pad_out(width - (int)l, ' ');
       }
       continue;
     }
@@ -2025,37 +2054,36 @@ int format_ms_va_ptr(char* out, size_t cap, const char* fmt, const u64* va) {
       putc_out((char)(u8)next_u64());
       continue;
     }
-    char tmp[128];
     if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
         conv == 'g' || conv == 'G') {
       u64 bits = next_u64();
       double d = 0.0;
       memcpy(&d, &bits, 8);
+      if (si + 1 >= sizeof(spec)) return -1;
       spec[si] = conv; spec[si + 1] = 0;
-      int n = snprintf(tmp, sizeof(tmp), spec, d);
-      if (n > 0) puts_out(tmp, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1);
+      if (!format_number(spec, d)) return -1;
     } else if (conv == 'p') {
       void* vp = (void*)(uintptr_t)next_u64();
-      int n = snprintf(tmp, sizeof(tmp), "%p", vp);
-      if (n > 0) puts_out(tmp, (size_t)n);
+      if (!format_number("%p", vp)) return -1;
     } else if (conv == 'd' || conv == 'i') {
       u64 raw = next_u64();
       i64 v = (len_mod >= 2) ? (i64)raw : (i64)(i32)raw;
-      if (si + 3 < sizeof(spec)) { spec[si++] = 'l'; spec[si++] = 'l'; spec[si++] = conv; spec[si] = 0; }
-      int n = snprintf(tmp, sizeof(tmp), spec, (long long)v);
-      if (n > 0) puts_out(tmp, (size_t)n);
+      if (si + 3 >= sizeof(spec)) return -1;
+      spec[si++] = 'l'; spec[si++] = 'l'; spec[si++] = conv; spec[si] = 0;
+      if (!format_number(spec, (long long)v)) return -1;
     } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
       u64 raw = next_u64();
       u64 v = (len_mod >= 2) ? raw : (u64)(u32)raw;
-      if (si + 3 < sizeof(spec)) { spec[si++] = 'l'; spec[si++] = 'l'; spec[si++] = conv; spec[si] = 0; }
-      int n = snprintf(tmp, sizeof(tmp), spec, (unsigned long long)v);
-      if (n > 0) puts_out(tmp, (size_t)n);
+      if (si + 3 >= sizeof(spec)) return -1;
+      spec[si++] = 'l'; spec[si++] = 'l'; spec[si++] = conv; spec[si] = 0;
+      if (!format_number(spec, (unsigned long long)v)) return -1;
     } else {
       putc_out(conv);
     }
   }
-  if (out && cap > 0) out[(pos < cap) ? pos : (cap - 1)] = 0;
-  return (int)pos;
+  if (out && pos < cap) out[pos] = 0;
+  else if (out && cap && terminate) out[cap - 1] = 0;
+  return pos <= INT_MAX ? (int)pos : -1;
 }
 
 i32 TRT_GUEST_ABI crt__vsnprintf_real(char* buf, u64 cnt, const char* fmt, const u64* va) {
@@ -2063,12 +2091,20 @@ i32 TRT_GUEST_ABI crt__vsnprintf_real(char* buf, u64 cnt, const char* fmt, const
   return (buf && (size_t)n >= (size_t)cnt) ? -1 : n;
 }
 
+// The VC10 spelling predates C99 snprintf. Exact fit has no terminator and
+// returns count. Truncation writes count bytes and returns -1.
+static i32 TRT_GUEST_ABI crt_vc10_vsnprintf(char* buf, u64 count, const char* fmt, const u64* va) {
+  if (!buf || !fmt) return -1;
+  const i32 n = format_ms_va_ptr(buf, (size_t)count, fmt, va, false);
+  return n < 0 || (u64)n > count ? -1 : n;
+}
+
 i32 TRT_GUEST_ABI crt__vsnprintf_s(char* buf, u64 sz, u64 maxcnt,
                                    const char* fmt, const u64* va) {
   if (!buf || sz == 0 || !fmt) return -1;
   size_t lim = (maxcnt == ~(u64)0 || maxcnt + 1 > sz) ? (size_t)sz : (size_t)maxcnt + 1;
   int n = format_ms_va_ptr(buf, lim, fmt, va);
-  return ((size_t)n >= lim && maxcnt != ~(u64)0) ? -1 : n;
+  return (n < 0 || ((size_t)n >= lim && maxcnt != ~(u64)0)) ? -1 : n;
 }
 
 i32 TRT_GUEST_ABI crt__vscprintf(const char* fmt, const u64* va) {
@@ -2078,6 +2114,7 @@ i32 TRT_GUEST_ABI crt__vscprintf(const char* fmt, const u64* va) {
 i32 TRT_GUEST_ABI crt_vfprintf(void* gf, const char* fmt, const u64* va) {
   char buf[1024];
   int n = format_ms_va_ptr(buf, sizeof(buf), fmt, va);
+  if (n < 0) return n;
   crt_fwrite(buf, 1, (u64)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1), gf);
   return n;
 }
@@ -2243,7 +2280,7 @@ i32 TRT_GUEST_ABI crt__snprintf_s(char* buf, u64 sz, u64 maxcnt, const char* fmt
   ms_va_start(ap, fmt);
   int n = format_ms_vsnprintf(buf, lim, fmt, ap);
   ms_va_end(ap);
-  return ((size_t)n >= lim && maxcnt != ~(u64)0) ? -1 : n;
+  return (n < 0 || ((size_t)n >= lim && maxcnt != ~(u64)0)) ? -1 : n;
 }
 i32 TRT_GUEST_ABI crt_vsprintf(char* buf, const char* fmt, const u64* va) {
   return format_ms_va_ptr(buf, buf ? 65536u : 0u, fmt, va);
@@ -2277,7 +2314,7 @@ i32 TRT_GUEST_ABI crt__vsnwprintf_s(u16* buf, u64 sz, u64 maxcnt, const u16* fmt
   size_t lim = (maxcnt == ~(u64)0 || maxcnt + 1 > sz) ? (size_t)sz : (size_t)maxcnt + 1;
   size_t ai = 0;
   int n = format_ms_ws_impl(buf, lim, fmt, [&]() -> u64 { return va ? va[ai++] : 0; });
-  return ((size_t)n >= lim && maxcnt != ~(u64)0) ? -1 : n;
+  return (n < 0 || ((size_t)n >= lim && maxcnt != ~(u64)0)) ? -1 : n;
 }
 i32 TRT_GUEST_ABI crt_vswprintf(u16* buf, u64 cnt, const u16* fmt, const u64* va) {
   size_t ai = 0;
@@ -2301,7 +2338,7 @@ i32 TRT_GUEST_ABI crt__snwprintf_s(u16* buf, u64 sz, u64 maxcnt, const u16* fmt,
   ms_va_start(ap, fmt);
   int n = format_ms_ws_impl(buf, lim, fmt, [&]() -> u64 { return ms_va_arg(ap, u64); });
   ms_va_end(ap);
-  return ((size_t)n >= lim && maxcnt != ~(u64)0) ? -1 : n;
+  return (n < 0 || ((size_t)n >= lim && maxcnt != ~(u64)0)) ? -1 : n;
 }
 i32 TRT_GUEST_ABI crt_swprintf(u16* buf, u64 cnt, const u16* fmt, ...) {
   ms_va_list ap;
@@ -3118,6 +3155,20 @@ extern "C" int trt_bridge_register_msvcrt(void) {
   trt_set_ucrt_open_osfhandle((void*)&trt_ucrt_open_osfhandle);
   trt_module_register("msvcrt.dll", TRT_ROUTE_BUILTIN, k_msvcrt_fns,
                       (int)(sizeof(k_msvcrt_fns) / sizeof(k_msvcrt_fns[0])));
+  // VC10's ABI-independent data and initialization surface for PE64.
+  // Keep the allocator family together. Do not alias FILE, object layout,
+  // C++ exception or exported data symbols to a different CRT generation.
+  static const trt_named_fn k_vc10_fns[] = {
+      {"malloc", (void*)&crt_malloc}, {"_malloc_crt", (void*)&crt_malloc},
+      {"calloc", (void*)&crt_calloc}, {"realloc", (void*)&crt_realloc},
+      {"free", (void*)&crt_free},
+      {"strncpy", (void*)&crt_strncpy}, {"strchr", (void*)&crt_strchr},
+      {"strstr", (void*)&crt_strstr},
+      {"_getpid", (void*)&crt__getpid}, {"_initterm", (void*)&crt__initterm},
+      {"_initterm_e", (void*)&crt__initterm_e}, {"_vsnprintf", (void*)&crt_vc10_vsnprintf},
+  };
+  trt_module_register("msvcr100.dll", TRT_ROUTE_BUILTIN, k_vc10_fns,
+                      (int)(sizeof(k_vc10_fns) / sizeof(k_vc10_fns[0])));
   return 0;
 }
 
