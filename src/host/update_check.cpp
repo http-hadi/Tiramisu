@@ -10,6 +10,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -22,6 +24,7 @@
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.Web.Http.h>
 #include <winrt/windows.web.http.headers.h>
 #endif
@@ -106,10 +109,75 @@ bool json_extract_string(const std::string& json, const char* key,
   return false;  // unterminated string
 }
 
+// Numeric counterpart of json_extract_string for integer fields (asset
+// sizes). Skips whitespace after the colon, then reads a run of digits.
+bool json_extract_u64(const std::string& json, const char* key,
+                      uint64_t& out) {
+  const std::string pat = std::string("\"") + key + "\"";
+  size_t p = json.find(pat);
+  if (p == std::string::npos) return false;
+  p = json.find(':', p + pat.size());
+  if (p == std::string::npos) return false;
+  ++p;
+  while (p < json.size() &&
+         (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n'))
+    ++p;
+  if (p >= json.size() || json[p] < '0' || json[p] > '9') return false;
+  uint64_t v = 0;
+  while (p < json.size() && json[p] >= '0' && json[p] <= '9') {
+    v = v * 10 + (uint64_t)(json[p] - '0');
+    ++p;
+  }
+  out = v;
+  return true;
+}
+
+std::string lower_ascii(const std::string& s) {
+  std::string r = s;
+  for (char& c : r)
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  return r;
+}
+
+bool ends_with_str(const std::string& s, const char* suffix) {
+  const size_t n = std::string(suffix).size();
+  return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+// Index of the bracket matching the '[' or '{' at open_pos, tracking
+// string literals and escapes; npos when the text is unbalanced.
+size_t json_match_close(const std::string& json, size_t open_pos) {
+  int depth = 0;
+  bool in_str = false, esc = false;
+  for (size_t i = open_pos; i < json.size(); ++i) {
+    const char c = json[i];
+    if (in_str) {
+      if (esc) {
+        esc = false;
+      } else if (c == '\\') {
+        esc = true;
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_str = true;
+    } else if (c == '[' || c == '{') {
+      ++depth;
+    } else if (c == ']' || c == '}') {
+      if (--depth == 0) return i;
+    }
+  }
+  return std::string::npos;
+}
+
 std::atomic<bool> g_update_started{false};
 std::mutex g_update_mu;
 release_info g_update_pending;
 bool g_update_pending_valid = false;
+release_info g_update_latest_rel;
+bool g_update_latest_valid = false;
 
 #if defined(_WIN32)
 bool http_get(const std::string& url, std::string& out) {
@@ -188,8 +256,73 @@ bool parse_release_feed(const std::string& json, release_info& out) {
   if (!json_extract_string(json, "html_url", r.html_url)) return false;
   json_extract_string(json, "name", r.name);  // optional
   json_extract_string(json, "body", r.body);  // optional
+  parse_release_assets(json, r.assets);  // optional
   out = r;
   return true;
+}
+
+bool parse_release_assets(const std::string& json,
+                          std::vector<release_asset>& out) {
+  const size_t kp = json.find("\"assets\"");
+  if (kp == std::string::npos) return false;
+  const size_t lb = json.find('[', kp);
+  if (lb == std::string::npos) return false;
+  const size_t rb = json_match_close(json, lb);
+  if (rb == std::string::npos) return false;
+  std::vector<release_asset> assets;
+  size_t p = lb + 1;
+  while (p < rb) {
+    const size_t ob = json.find('{', p);
+    if (ob == std::string::npos || ob >= rb) break;
+    const size_t oe = json_match_close(json, ob);
+    if (oe == std::string::npos || oe > rb) break;
+    const std::string obj = json.substr(ob, oe - ob + 1);
+    release_asset a;
+    if (json_extract_string(obj, "name", a.name) &&
+        json_extract_string(obj, "browser_download_url", a.url)) {
+      uint64_t sz = 0;
+      if (json_extract_u64(obj, "size", sz)) a.size = sz;
+      assets.push_back(a);
+    }
+    p = oe + 1;
+  }
+  out = assets;
+  return true;
+}
+
+bool select_update_assets(const release_info& rel, bool edge_edition,
+                          release_asset& package_out,
+                          release_asset& cert_out) {
+  const char* want_pkg =
+      edge_edition ? "tiramisu-edgespoof.msix" : "tiramisu.msix";
+  const char* want_cer = edge_edition ? "edge-dev.cer" : "dev.cer";
+  bool have_pkg = false, have_cer = false;
+  const release_asset* fb_pkg = nullptr;
+  const release_asset* fb_cer = nullptr;
+  for (const release_asset& a : rel.assets) {
+    const std::string n = lower_ascii(a.name);
+    if (n == want_pkg) {
+      package_out = a;
+      have_pkg = true;
+    } else if (n == want_cer) {
+      cert_out = a;
+      have_cer = true;
+    }
+    const bool edge_named = n.find("edge") != std::string::npos;
+    if (!fb_pkg && ends_with_str(n, ".msix") && edge_named == edge_edition)
+      fb_pkg = &a;
+    if (!fb_cer && ends_with_str(n, ".cer") && edge_named == edge_edition)
+      fb_cer = &a;
+  }
+  if (!have_pkg && fb_pkg) {
+    package_out = *fb_pkg;
+    have_pkg = true;
+  }
+  if (!have_cer && fb_cer) {
+    cert_out = *fb_cer;
+    have_cer = true;
+  }
+  return have_pkg;
 }
 
 const char* update_decision_name(update_decision d) {
@@ -293,6 +426,11 @@ void update_check_start_async() {
     const bool fetched = http_get(s.update_feed_url, feed);
     const bool parsed = fetched && parse_release_feed(feed, rel);
     std::string latest;
+    if (parsed) {
+      std::lock_guard<std::mutex> lk(g_update_mu);
+      g_update_latest_rel = rel;
+      g_update_latest_valid = true;
+    }
     const update_decision d = decide_update(true, parsed, current, rel,
                                             s.update_seen_version, &latest);
     if (d == update_decision::show) {
@@ -311,6 +449,254 @@ bool update_check_take_available(release_info& out) {
   out = g_update_pending;
   g_update_pending_valid = false;
   return true;
+}
+
+bool update_check_latest_release(release_info& out) {
+  std::lock_guard<std::mutex> lk(g_update_mu);
+  if (!g_update_latest_valid) return false;
+  out = g_update_latest_rel;
+  return true;
+}
+
+std::string update_current_version() {
+#if defined(_WIN32)
+  return telemetry_app_version();
+#else
+  return std::string();
+#endif
+}
+
+// ---- on-console update download (see update_check.h) ----
+
+namespace {
+
+std::mutex g_dl_mu;
+update_download_status g_dl_status;
+std::string g_dl_root;
+std::string g_dl_pkg_path;
+std::string g_dl_cer_path;
+std::string g_dl_pkg_name;
+bool g_dl_edge = false;
+std::atomic<bool> g_dl_running{false};
+
+void dl_store(const update_download_status& s) {
+  std::lock_guard<std::mutex> lk(g_dl_mu);
+  g_dl_status = s;
+}
+
+[[maybe_unused]] void dl_progress(uint64_t done, uint64_t total) {
+  std::lock_guard<std::mutex> lk(g_dl_mu);
+  if (g_dl_status.state == update_download_state::downloading) {
+    g_dl_status.done = done;
+    g_dl_status.total = total;
+  }
+}
+
+void dl_fail(const std::string& version, const char* why) {
+  update_download_status s;
+  s.state = update_download_state::error;
+  s.version = version;
+  s.error = why;
+  dl_store(s);
+  g_dl_running = false;
+#if defined(_WIN32)
+  char msg[256];
+  snprintf(msg, sizeof(msg), "update-download: failed version=%s (%s)",
+           version.c_str(), why);
+  log_line(msg);
+#endif
+}
+
+}  // namespace
+
+void update_set_edge_edition(bool edge) {
+  std::lock_guard<std::mutex> lk(g_dl_mu);
+  g_dl_edge = edge;
+}
+
+void update_download_init(const std::string& local_state) {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::path(local_state) / "update";
+  {
+    std::lock_guard<std::mutex> lk(g_dl_mu);
+    g_dl_root = root.string();
+  }
+  std::error_code ec;
+  if (!fs::is_directory(root, ec)) return;
+  // Adopt the newest package a previous run already downloaded, so the
+  // /update page keeps serving it after a relaunch.
+  version_parts best;
+  bool have_best = false;
+  for (const auto& dir : fs::directory_iterator(root, ec)) {
+    if (!dir.is_directory(ec)) continue;
+    const std::string vname = dir.path().filename().string();
+    version_parts vp;
+    if (!parse_version(vname, vp)) continue;
+    if (have_best && compare_versions(vp, best) <= 0) continue;
+    std::string pkg, cer;
+    uint64_t pkg_size = 0;
+    for (const auto& f : fs::directory_iterator(dir.path(), ec)) {
+      if (!f.is_regular_file(ec)) continue;
+      const std::string n = lower_ascii(f.path().filename().string());
+      if (ends_with_str(n, ".msix")) {
+        pkg = f.path().string();
+        pkg_size = (uint64_t)f.file_size(ec);
+      } else if (ends_with_str(n, ".cer")) {
+        cer = f.path().string();
+      }
+    }
+    if (pkg.empty()) continue;
+    best = vp;
+    have_best = true;
+    update_download_status s;
+    s.state = update_download_state::ready;
+    s.version = vname;
+    s.done = s.total = pkg_size;
+    std::lock_guard<std::mutex> lk(g_dl_mu);
+    g_dl_status = s;
+    g_dl_pkg_path = pkg;
+    g_dl_cer_path = cer;
+    g_dl_pkg_name = fs::path(pkg).filename().string();
+  }
+}
+
+update_download_status update_download_get_status() {
+  std::lock_guard<std::mutex> lk(g_dl_mu);
+  return g_dl_status;
+}
+
+std::string update_download_package_path() {
+  std::lock_guard<std::mutex> lk(g_dl_mu);
+  return g_dl_status.state == update_download_state::ready ? g_dl_pkg_path
+                                                           : std::string();
+}
+
+std::string update_download_cert_path() {
+  std::lock_guard<std::mutex> lk(g_dl_mu);
+  return g_dl_status.state == update_download_state::ready ? g_dl_cer_path
+                                                           : std::string();
+}
+
+std::string update_download_package_name() {
+  std::lock_guard<std::mutex> lk(g_dl_mu);
+  return g_dl_status.state == update_download_state::ready ? g_dl_pkg_name
+                                                           : std::string();
+}
+
+bool update_download_start(const release_info& rel) {
+  bool edge;
+  std::string root;
+  {
+    std::lock_guard<std::mutex> lk(g_dl_mu);
+    edge = g_dl_edge;
+    root = g_dl_root;
+  }
+  release_asset pkg, cer;
+  const bool have_pkg = select_update_assets(rel, edge, pkg, cer);
+  const bool have_cer = have_pkg && !cer.url.empty();
+  if (!have_pkg) {
+    dl_fail(rel.version, "release has no package for this edition");
+    return false;
+  }
+  if (root.empty()) {
+    dl_fail(rel.version, "download not initialized");
+    return false;
+  }
+  if (g_dl_running.exchange(true)) return false;
+  {
+    update_download_status s;
+    s.state = update_download_state::downloading;
+    s.version = rel.version;
+    s.total = pkg.size + (have_cer ? cer.size : 0);
+    dl_store(s);
+  }
+#if defined(_WIN32)
+  const uint64_t total = pkg.size + (have_cer ? cer.size : 0);
+  std::thread([rel, pkg, cer, have_cer, root, total]() {
+    try {
+      winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    } catch (...) {
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path dir = fs::path(root) / rel.version;
+    fs::create_directories(dir, ec);
+    auto fetch = [&](const release_asset& a, const fs::path& dest,
+                     uint64_t base) -> bool {
+      try {
+        using namespace winrt::Windows::Web::Http;
+        using namespace winrt::Windows::Storage::Streams;
+        HttpClient http;
+        HttpRequestMessage req(
+            HttpMethod::Get(),
+            winrt::Windows::Foundation::Uri(winrt::to_hstring(a.url)));
+        req.Headers().Append(L"User-Agent", L"Tiramisu-Updater");
+        auto resp = http
+                        .SendRequestAsync(req, HttpCompletionOption::
+                                                   ResponseHeadersRead)
+                        .get();
+        if (!resp.IsSuccessStatusCode()) return false;
+        auto stream = resp.Content().ReadAsInputStreamAsync().get();
+        DataReader reader(stream);
+        reader.InputStreamOptions(InputStreamOptions::Partial);
+        const fs::path part = dest.string() + ".part";
+        std::ofstream out(part, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        uint64_t got = 0;
+        while (true) {
+          const uint32_t loaded = reader.LoadAsync(1u << 20).get();
+          if (loaded == 0) break;
+          std::vector<uint8_t> chunk(loaded);
+          reader.ReadBytes(chunk);
+          out.write(reinterpret_cast<const char*>(chunk.data()), loaded);
+          if (!out) return false;
+          got += loaded;
+          dl_progress(base + got, total);
+        }
+        out.close();
+        std::error_code fec;
+        if (a.size != 0 && got != a.size) {
+          fs::remove(part, fec);
+          return false;
+        }
+        fs::remove(dest, fec);
+        fs::rename(part, dest, fec);
+        return !fec;
+      } catch (...) {
+        return false;
+      }
+    };
+    const fs::path pkg_dest = dir / pkg.name;
+    if (!fetch(pkg, pkg_dest, 0)) {
+      dl_fail(rel.version, "package download failed");
+      return;
+    }
+    std::string cer_path;
+    if (have_cer) {
+      const fs::path cer_dest = dir / cer.name;
+      if (fetch(cer, cer_dest, pkg.size)) cer_path = cer_dest.string();
+    }
+    {
+      std::lock_guard<std::mutex> lk(g_dl_mu);
+      g_dl_pkg_path = pkg_dest.string();
+      g_dl_cer_path = cer_path;
+      g_dl_pkg_name = pkg.name;
+      g_dl_status.state = update_download_state::ready;
+      g_dl_status.done = g_dl_status.total;
+      g_dl_status.error.clear();
+    }
+    g_dl_running = false;
+    char msg[256];
+    snprintf(msg, sizeof(msg),
+             "update-download: ready version=%s package=%s",
+             rel.version.c_str(), pkg.name.c_str());
+    log_line(msg);
+  }).detach();
+  return true;
+#else
+  dl_fail(rel.version, "unsupported on this platform");
+  return false;
+#endif
 }
 
 }  // namespace longan

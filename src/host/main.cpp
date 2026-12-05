@@ -136,6 +136,7 @@ std::string g_guest_status = "idle";
 std::string g_steam_status = "press Y to link Steam (your own account)";
 std::string g_steam_qr;  // URL to render as QR (steam or transfer)
 std::string g_update_latest;  // version shown by the update modal, if any
+longan::release_info g_update_rel;  // release behind the update modal
 std::atomic<bool> g_steam_busy{false};
 std::atomic<bool> g_steam_needs_rescan{false};
 std::atomic<bool> g_shutdown{false};
@@ -3644,6 +3645,9 @@ struct tiramisu_host
       case longan::ui_click_type::update_later:
         finish_update_prompt();
         break;
+      case longan::ui_click_type::update_download:
+        handle_update_download_click();
+        break;
       case longan::ui_click_type::none:
         break;
     }
@@ -3666,6 +3670,16 @@ struct tiramisu_host
     CreateDirectoryW(u82ws(g_portal_games_dir).c_str(), nullptr);
     CreateDirectoryA((g_local_state + "\\incoming").c_str(), nullptr);
     longan::cover_art_init(g_local_state);
+    longan::update_download_init(g_local_state);
+    try {
+      const std::string pfn =
+          ws2u8(winrt::Windows::ApplicationModel::Package::Current()
+                    .Id()
+                    .FamilyName());
+      longan::update_set_edge_edition(pfn.find("MicrosoftEdge") !=
+                                      std::string::npos);
+    } catch (...) {
+    }
     longan::usb_storage::init(g_local_state, g_games_dir, install);
     refresh_storage_stats();
     longan::log_open(install);
@@ -3906,6 +3920,17 @@ struct tiramisu_host
     sync_settings_rows();
     longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
     longan::ui_sfx_confirm();
+  }
+
+  void handle_update_download_click() {
+    const auto st = longan::update_download_get_status();
+    if (st.state == longan::update_download_state::ready &&
+        st.version == g_update_latest) {
+      finish_update_prompt();  // the button reads "Done" once downloaded
+      return;
+    }
+    if (st.state == longan::update_download_state::downloading) return;
+    longan::update_download_start(g_update_rel);
   }
 
   void enable_keyboard_interceptor() {
@@ -4501,6 +4526,7 @@ struct tiramisu_host
           longan::release_info rel;
           if (longan::update_check_take_available(rel)) {
             g_update_latest = rel.version;
+            g_update_rel = rel;
             longan::ui_update_modal_show(rel);
           }
         }
@@ -4554,13 +4580,23 @@ struct tiramisu_host
           x_btn = want_x;
           y_btn = want_st;
         } else if (!g_guest_running.load() && longan::ui_update_modal_visible()) {
-          if ((want_go && !a_btn) || (want_back && !b_btn)) {
+          if (step_lt || step_up) longan::ui_update_modal_select(0);
+          if (step_rt || step_dn) longan::ui_update_modal_select(1);
+          if (want_go && !a_btn) {
             a_btn = true;
+            if (longan::ui_update_modal_selected() == 0) {
+              handle_update_download_click();
+            } else {
+              finish_update_prompt();
+            }
+          } else if (!want_go) {
+            a_btn = false;
+          }
+          if (want_back && !b_btn) {
             b_btn = true;
             finish_update_prompt();
-          } else {
-            if (!want_go) a_btn = false;
-            if (!want_back) b_btn = false;
+          } else if (!want_back) {
+            b_btn = false;
           }
           x_btn = want_x;
           y_btn = want_st;

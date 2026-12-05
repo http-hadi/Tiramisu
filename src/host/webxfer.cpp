@@ -24,6 +24,7 @@
 #include "web_controls_page.h"
 #include "host_log.h"
 #include "settings.h"
+#include "update_check.h"
 #include "mod_manager.h"
 #ifdef TIRAMISU_UWP_HOST
   #include "cover_art.h"
@@ -1173,6 +1174,154 @@ void send_temp_zip_download(sock_t s, const std::string& zip_path,
   }
   fclose(f);
   remove(zip_path.c_str());
+}
+
+std::string json_escape(const std::string& s);  // defined just below
+void respond(sock_t s, const char* code, const char* ctype,
+             const std::string& body);  // defined below
+
+// Stream an existing file as an attachment WITHOUT deleting it (the
+// downloaded update package must survive for the next phone visit).
+void send_file_download(sock_t s, const std::string& path,
+                        const std::string& dl_name, const char* ctype) {
+  FILE* f = fopen(path.c_str(), "rb");
+  if (!f) {
+    respond(s, "404 Not Found", "text/plain", "file not available");
+    return;
+  }
+  xfer_fseek(f, 0, SEEK_END);
+  const int64_t sz = (int64_t)xfer_ftell(f);
+  xfer_fseek(f, 0, SEEK_SET);
+  if (sz < 0) {
+    fclose(f);
+    respond(s, "404 Not Found", "text/plain", "file not available");
+    return;
+  }
+  char hdr[640];
+  int hl = snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: %s\r\n"
+                    "Content-Disposition: attachment; filename=\"%s\"\r\n"
+                    "Content-Length: %lld\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Connection: close\r\n\r\n",
+                    ctype, dl_name.c_str(), (long long)sz);
+  if (hl > 0) send_all(s, hdr, (size_t)hl);
+  char buf[65536];
+  size_t n = 0;
+  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+    send_all(s, buf, n);
+  }
+  fclose(f);
+}
+
+// JSON view of the on-console update download, shared by the /update
+// page poll and the download trigger response.
+std::string update_status_json() {
+  const update_download_status st = update_download_get_status();
+  release_info rel;
+  const bool have_rel = update_check_latest_release(rel);
+  const std::string current = update_current_version();
+  bool newer = false;
+  if (have_rel && !current.empty()) {
+    version_parts cv, lv;
+    if (parse_version(current, cv) && parse_version(rel.version, lv))
+      newer = compare_versions(lv, cv) > 0;
+  }
+  const char* state = "idle";
+  switch (st.state) {
+    case update_download_state::downloading: state = "downloading"; break;
+    case update_download_state::ready: state = "ready"; break;
+    case update_download_state::error: state = "error"; break;
+    case update_download_state::idle: state = "idle"; break;
+  }
+  char buf[1024];
+  snprintf(buf, sizeof(buf),
+           "{\"current\":\"%s\",\"latest\":\"%s\",\"newer\":%s,"
+           "\"state\":\"%s\",\"done\":%llu,\"total\":%llu,"
+           "\"version\":\"%s\",\"error\":\"%s\",\"package\":\"%s\","
+           "\"has_cert\":%s}",
+           json_escape(current).c_str(),
+           json_escape(have_rel ? rel.version : "").c_str(),
+           newer ? "true" : "false", state,
+           (unsigned long long)st.done, (unsigned long long)st.total,
+           json_escape(st.version).c_str(), json_escape(st.error).c_str(),
+           json_escape(update_download_package_name()).c_str(),
+           update_download_cert_path().empty() ? "false" : "true");
+  return buf;
+}
+
+// The phone page the update popup's QR points at: status, the
+// download-on-console trigger, the package/cert downloads, and the
+// Device Portal install steps.
+std::string update_page_html() {
+  std::string h = R"HTML(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tiramisu Update</title>
+<style>
+body{font-family:-apple-system,system-ui,sans-serif;background:#14100c;color:#f3e9d2;margin:0;padding:20px}
+h1{font-size:22px;margin:0 0 4px}
+.sub{color:#b8a888;margin:0 0 18px}
+.card{background:#221b13;border:1px solid #4a3a22;border-radius:14px;padding:16px;margin:0 0 14px}
+button,a.btn{display:block;width:100%;box-sizing:border-box;text-align:center;background:#e8c87a;color:#221a0c;border:0;border-radius:10px;padding:14px;font-size:16px;font-weight:600;text-decoration:none;margin:8px 0}
+a.btn.ghost{background:#33291a;color:#f3e9d2;border:1px solid #4a3a22}
+.bar{height:10px;background:#33291a;border-radius:5px;overflow:hidden;margin:10px 0 4px}
+.bar>div{height:100%;background:#e8c87a;width:0%}
+ol{margin:8px 0 0;padding-left:20px;line-height:1.55}
+.dim{color:#b8a888;font-size:14px}
+.err{color:#ff9a8a}
+</style></head><body>
+<h1>Tiramisu Update</h1>
+<p class="sub">Installed: <b id="cur">?</b> &middot; Latest: <b id="lat">?</b></p>
+<div class="card" id="main"><p>Checking update status&hellip;</p></div>
+<div class="card"><b>How to install</b>
+<ol>
+<li>Download the update package (and the certificate, if shown) to this phone.</li>
+<li>Open the Xbox Device Portal: <a id="portal" href="#">this console's portal page</a> and sign in.</li>
+<li>Go to <b>Apps</b>, choose <b>Install app</b>, and pick the .msix file you downloaded.</li>
+<li>If the portal asks for a certificate, pick the .cer file too, then press <b>Install</b>.</li>
+<li>Done &mdash; your games, saves and settings carry over.</li>
+</ol></div>
+<p class="dim">The certificate is only needed the first time you install Tiramisu this way. If the portal does not ask for it, skip it.</p>
+<script>
+document.getElementById('portal').href = 'https://' + location.hostname + ':11443/';
+var main = document.getElementById('main');
+function mb(n){ return (n/1048576).toFixed(1) + ' MB'; }
+function render(s){
+  document.getElementById('cur').textContent = s.current || '?';
+  document.getElementById('lat').textContent = s.latest || 'none found yet';
+  var h = '';
+  if (s.state === 'ready') {
+    h = '<p><b>Update ' + s.version + ' is on the console and ready.</b></p>'
+      + '<a class="btn" href="/update/package">Download ' + (s.package || 'the update package') + '</a>'
+      + (s.has_cert ? '<a class="btn ghost" href="/update/cert">Download the certificate (.cer)</a>' : '')
+      + '<p class="dim">Then follow the install steps below.</p>';
+  } else if (s.state === 'downloading') {
+    var pct = s.total > 0 ? Math.floor(100 * s.done / s.total) : 0;
+    h = '<p><b>Downloading update ' + s.version + ' on the console&hellip;</b></p>'
+      + '<div class="bar"><div style="width:' + pct + '%"></div></div>'
+      + '<p class="dim">' + mb(s.done) + (s.total > 0 ? ' of ' + mb(s.total) : '') + ' &middot; ' + pct + '%</p>';
+  } else if (s.state === 'error') {
+    h = '<p class="err"><b>Download failed:</b> ' + (s.error || 'unknown error') + '</p>' + dlBtn(s);
+  } else {
+    h = dlBtn(s);
+  }
+  main.innerHTML = h;
+}
+function dlBtn(s){
+  if (s.newer) return '<p>A new version is available.</p><button onclick="startDl()">Download update on this console</button>';
+  return '<p>No newer version found yet. If Tiramisu just started, give the update check a few seconds and reopen this page.</p>';
+}
+function startDl(){
+  fetch('/api/update/download', {method:'POST'}).then(function(){ poll(); });
+}
+function poll(){
+  fetch('/api/update/status').then(function(r){ return r.json(); }).then(render).catch(function(){});
+}
+poll(); setInterval(poll, 1500);
+</script></body></html>)HTML";
+  return h;
 }
 
 // ---------- JSON + lightweight config parsing ----------
@@ -2806,6 +2955,47 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     const std::string logp =
         g_local_state_dir + std::string(1, XFER_SEP) + "tiramisu.log";
     respond(s, "200 OK", "text/plain; charset=utf-8", read_log_tail(logp));
+    return false;
+  }
+  if (strcmp(method, "GET") == 0 && url_path == "/update") {
+    respond(s, "200 OK", "text/html; charset=utf-8", update_page_html());
+    return false;
+  }
+  if (strcmp(method, "GET") == 0 && url_path == "/api/update/status") {
+    respond(s, "200 OK", "application/json", update_status_json());
+    return false;
+  }
+  if (strcmp(method, "POST") == 0 && url_path == "/api/update/download") {
+    release_info rel;
+    if (!update_check_latest_release(rel)) {
+      respond(s, "409 Conflict", "application/json",
+              "{\"ok\":false,\"error\":\"no update check has run yet\"}");
+      return false;
+    }
+    update_download_start(rel);
+    respond(s, "200 OK", "application/json", update_status_json());
+    return false;
+  }
+  if (strcmp(method, "GET") == 0 && url_path == "/update/package") {
+    const std::string path = update_download_package_path();
+    if (path.empty()) {
+      respond(s, "404 Not Found", "text/plain", "update not downloaded yet");
+      return false;
+    }
+    send_file_download(s, path, update_download_package_name(),
+                       "application/octet-stream");
+    return false;
+  }
+  if (strcmp(method, "GET") == 0 && url_path == "/update/cert") {
+    const std::string path = update_download_cert_path();
+    if (path.empty()) {
+      respond(s, "404 Not Found", "text/plain", "no certificate downloaded");
+      return false;
+    }
+    const size_t slash = path.find_last_of("/\\");
+    const std::string name =
+        slash == std::string::npos ? path : path.substr(slash + 1);
+    send_file_download(s, path, name, "application/pkix-cert");
     return false;
   }
   if (strcmp(method, "GET") == 0 && url_path == "/api/backup-saves") {

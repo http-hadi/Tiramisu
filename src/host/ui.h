@@ -190,6 +190,8 @@ int ui_telemetry_modal_selected();
 void ui_update_modal_show(const release_info& info);
 void ui_update_modal_hide();
 bool ui_update_modal_visible();
+void ui_update_modal_select(int index);
+int ui_update_modal_selected();
 
 enum class ui_click_type {
   none,
@@ -220,7 +222,8 @@ enum class ui_click_type {
   cycle_mods,
   telemetry_opt_in,
   telemetry_opt_out,
-  update_later
+  update_later,
+  update_download
 };
 struct ui_click {
   ui_click_type type;

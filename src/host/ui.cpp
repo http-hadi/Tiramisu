@@ -11,6 +11,7 @@
 #include "cover_art.h"
 #include "settings.h"
 #include "steam_client.h"
+#include "webxfer.h"
 #include "tiramisu_mascot.h"
 #include "ui_sfx.h"
 
@@ -254,6 +255,7 @@ int g_delete_confirm_idx = -1;
 bool g_telemetry_modal = false;
 int g_telemetry_modal_sel = 0;  // 0 = Opt in, 1 = No thanks
 bool g_update_modal = false;
+int g_update_modal_sel = 0;
 release_info g_update_info;
 
 // Adaptive input mode (Controller vs KBM)
@@ -3770,6 +3772,7 @@ void draw_telemetry_modal() {
 struct update_modal_layout {
   float px, py, pw, ph;
   float btn_x, btn_y, btn_w, btn_h;
+  float dl_x, dl_w;
   float qr_x, qr_y, qr_size;
 };
 
@@ -3781,7 +3784,10 @@ update_modal_layout get_update_modal_layout() {
   l.py = (g_h - l.ph) * 0.5f;
   l.btn_w = sx(220.0f);
   l.btn_h = sy(48.0f);
-  l.btn_x = l.px + (l.pw - l.btn_w) * 0.5f;
+  l.dl_w = sx(340.0f);
+  const float row_w = l.dl_w + sx(16.0f) + l.btn_w;
+  l.dl_x = l.px + (l.pw - row_w) * 0.5f;
+  l.btn_x = l.dl_x + l.dl_w + sx(16.0f);
   l.btn_y = l.py + l.ph - l.btn_h - sy(44.0f);
   l.qr_size = sy(250.0f);
   l.qr_x = l.px + l.pw - sx(36.0f) - l.qr_size;
@@ -3798,6 +3804,12 @@ void draw_update_modal() {
   }
 
   const update_modal_layout l = get_update_modal_layout();
+  // On-console download state for THIS release (a state left over from
+  // an older version does not apply to this popup).
+  const update_download_status dst = update_download_get_status();
+  const update_download_state dstate =
+      (dst.version == g_update_info.version) ? dst.state
+                                             : update_download_state::idle;
   draw_glass_card(l.px, l.py, l.pw, l.ph, 26.0f, false);
   stroke_rrect(l.px, l.py, l.pw, l.ph, sc(26.0f), g_br_accent, sc(1.6f));
 
@@ -3833,24 +3845,77 @@ void draw_update_modal() {
              g_br_sub);
   }
 
-  if (!g_update_info.html_url.empty()) {
-    draw_qr_for_text(g_update_info.html_url, l.qr_x, l.qr_y, l.qr_size);
+  const bool dl_ready = dstate == update_download_state::ready;
+  const std::string qr_target =
+      dl_ready ? (webxfer_url() + "/update") : g_update_info.html_url;
+  if (!qr_target.empty()) {
+    draw_qr_for_text(qr_target, l.qr_x, l.qr_y, l.qr_size);
     text_out(g_f_body, l.qr_x, l.qr_y + l.qr_size + sy(10.0f), l.qr_size,
-             sy(26.0f), L"Get the update", g_br_accent,
-             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+             sy(26.0f),
+             dl_ready ? L"Install from your phone" : L"Get the update",
+             g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
+             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     text_out(g_f_small, l.qr_x, l.qr_y + l.qr_size + sy(38.0f), l.qr_size,
-             sy(22.0f), L"Scan to open the release page", g_br_dim,
-             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+             sy(22.0f),
+             dl_ready ? L"Scan to download the update file"
+                      : L"Scan to open the release page",
+             g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER,
+             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   }
 
-  draw_champagne_pill(l.btn_x, l.btn_y, l.btn_w, l.btn_h);
-  text_out_line(g_f_body, l.btn_x + sx(10.0f), l.btn_y, l.btn_w - sx(20.0f),
-                l.btn_h, L"Later", g_br_ink, DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  // Download status line, above the buttons.
+  if (dstate == update_download_state::downloading) {
+    const int pct = dst.total > 0 ? (int)(100 * dst.done / dst.total) : 0;
+    wchar_t sbuf[96];
+    swprintf(sbuf, 96, L"Downloading the update on this console... %d%%",
+             pct);
+    text_out(g_f_small, text_x, l.btn_y - sy(32.0f), text_w, sy(22.0f),
+             sbuf, g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
+             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  } else if (dl_ready) {
+    text_out(g_f_small, text_x, l.btn_y - sy(32.0f), text_w, sy(22.0f),
+             L"Update downloaded to this console. Scan the code to "
+             L"install it.",
+             g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
+             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  } else if (dstate == update_download_state::error) {
+    text_out(g_f_small, text_x, l.btn_y - sy(32.0f), text_w, sy(22.0f),
+             L"Download failed. Check the connection and try again.",
+             g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER,
+             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
+
+  const wchar_t* dl_label = L"Download on this console";
+  if (dstate == update_download_state::downloading)
+    dl_label = L"Downloading...";
+  if (dl_ready) dl_label = L"Done";
+  auto draw_btn = [&](float bx, float bw, const wchar_t* label, int idx) {
+    const bool hov = ptr_in(bx, l.btn_y, bw, l.btn_h);
+    const bool sel = (g_update_modal_sel == idx) || hov;
+    if (sel) {
+      draw_champagne_pill(bx, l.btn_y, bw, l.btn_h);
+      text_out_line(g_f_body, bx + sx(10.0f), l.btn_y, bw - sx(20.0f),
+                    l.btn_h, label, g_br_ink, DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+      fill_rrect(bx, l.btn_y, bw, l.btn_h, l.btn_h * 0.5f, g_br_glass2);
+      stroke_rrect(bx, l.btn_y, bw, l.btn_h, l.btn_h * 0.5f,
+                   g_br_border_hi, sc(1.2f));
+      text_out_line(g_f_body, bx + sx(10.0f), l.btn_y, bw - sx(20.0f),
+                    l.btn_h, label, g_br_white,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+  };
+  draw_btn(l.dl_x, l.dl_w, dl_label, 0);
+  draw_btn(l.btn_x, l.btn_w, L"Later", 1);
 
   text_out(g_f_small, text_x, l.py + l.ph - sy(34.0f), text_w, sy(24.0f),
-           g_controller_active ? L"(A) Confirm   \u00b7   (B) Back"
-                               : L"Enter / Esc: Later",
+           g_controller_active
+               ? L"Left/Right: Choose   \u00b7   (A) Confirm   \u00b7   "
+                 L"(B) Back"
+               : L"Left/Right: Choose   \u00b7   Enter: Confirm   \u00b7   "
+                 L"Esc: Later",
            g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER,
            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
@@ -4500,9 +4565,12 @@ int ui_telemetry_modal_selected() { return g_telemetry_modal_sel; }
 void ui_update_modal_show(const release_info& info) {
   g_update_info = info;
   g_update_modal = true;
+  g_update_modal_sel = 0;
 }
 void ui_update_modal_hide() { g_update_modal = false; }
 bool ui_update_modal_visible() { return g_update_modal; }
+void ui_update_modal_select(int index) { g_update_modal_sel = index; }
+int ui_update_modal_selected() { return g_update_modal_sel; }
 
 int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
              void* dwrite_factory_v, void* d2d_device_v, void* swapchain_v) {
@@ -4785,7 +4853,12 @@ ui_click ui_hit_test(int x, int y) {
   }
   if (g_update_modal) {
     const update_modal_layout l = get_update_modal_layout();
+    if (hits(l.dl_x, l.btn_y, l.dl_w, l.btn_h)) {
+      g_update_modal_sel = 0;
+      return {ui_click_type::update_download, 0};
+    }
     if (hits(l.btn_x, l.btn_y, l.btn_w, l.btn_h)) {
+      g_update_modal_sel = 1;
       return {ui_click_type::update_later, 0};
     }
     return {ui_click_type::none, 0};

@@ -11,7 +11,9 @@
 #define TIRAMISU_UPDATE_CHECK_H
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace longan {
 
@@ -29,6 +31,14 @@ bool parse_version(const std::string& text, version_parts& out);
 // -1 / 0 / +1 lexicographic compare over the 4 components.
 int compare_versions(const version_parts& a, const version_parts& b);
 
+// One downloadable file attached to a GitHub release (an .msix package
+// or its signing certificate).
+struct release_asset {
+  std::string name;  // e.g. "Tiramisu.msix"
+  std::string url;   // browser_download_url
+  uint64_t size = 0;
+};
+
 // The fields of a GitHub "latest release" response the notification needs.
 struct release_info {
   std::string tag;       // raw tag_name, e.g. "v0.2.27.0"
@@ -36,12 +46,28 @@ struct release_info {
   std::string name;      // release title (may be empty)
   std::string html_url;  // release page URL (the QR target)
   std::string body;      // release notes, markdown source
+  std::vector<release_asset> assets;  // release attachments (may be empty)
 };
 
 // Extracts tag / name / html_url / body from a GitHub releases JSON body.
 // Returns false (leaving `out` untouched) when the body is not a JSON
 // object carrying a parseable tag_name and an html_url.
 bool parse_release_feed(const std::string& json, release_info& out);
+
+// Extracts the assets array of a GitHub release payload. Returns false
+// when the payload carries no assets array; individual entries lacking a
+// name or a download URL are skipped.
+bool parse_release_assets(const std::string& json,
+                          std::vector<release_asset>& out);
+
+// Picks the install package + certificate assets for one edition of the
+// app from a parsed release. The main edition ships "Tiramisu.msix" +
+// "dev.cer"; the Edge-spoof edition ships "Tiramisu-EdgeSpoof.msix" +
+// "edge-dev.cer". Matching is case-insensitive, with a suffix fallback
+// that still keeps the two editions apart. Returns true when a package
+// asset was found (the cert is optional and may come back empty).
+bool select_update_assets(const release_info& rel, bool edge_edition,
+                          release_asset& package_out, release_asset& cert_out);
 
 enum class update_decision { show, current, disabled, error };
 const char* update_decision_name(update_decision d);
@@ -71,6 +97,53 @@ void update_check_start_async();
 // When the worker decided "show", hands the release to the caller exactly
 // once (later calls return false). Polled from the launcher loop.
 bool update_check_take_available(release_info& out);
+
+// The newest release the background check has seen this run, whether or
+// not the popup was shown for it. False when no check has settled yet.
+bool update_check_latest_release(release_info& out);
+
+// The running build's version string ("" off-Windows).
+std::string update_current_version();
+
+// ---- On-console update download --------------------------------------
+// The popup's "Download on this console" path: the app fetches the new
+// release's package (+ cert) itself into LocalState\update\<version>\,
+// and the LAN web server (webxfer) serves those files back out at
+// /update so the user can pull them onto a phone and install them
+// through the Device Portal. An Xbox app cannot install a package
+// itself; this removes every other step of the manual flow.
+
+enum class update_download_state { idle, downloading, ready, error };
+
+struct update_download_status {
+  update_download_state state = update_download_state::idle;
+  uint64_t done = 0;    // bytes fetched so far (package first, then cert)
+  uint64_t total = 0;   // bytes expected (0 when unknown)
+  std::string version;  // release version being fetched / ready
+  std::string error;    // short failure note when state == error
+};
+
+// Records which edition is running (Edge-spoof package identity) so the
+// downloader and the web routes pick the matching release assets.
+void update_set_edge_edition(bool edge);
+
+// Sets the download root (<local_state>\update) and adopts any package
+// a previous run already downloaded, so /update keeps working across
+// relaunches. Call once at boot.
+void update_download_init(const std::string& local_state);
+
+// Starts fetching the given release's package + cert in the background.
+// Returns false when a download is already running, the download root
+// was never set, or the release has no package asset for this edition.
+bool update_download_start(const release_info& rel);
+
+update_download_status update_download_get_status();
+
+// Paths of the downloaded files (empty unless the state is ready; the
+// cert path stays empty when the release carried no cert asset).
+std::string update_download_package_path();
+std::string update_download_cert_path();
+std::string update_download_package_name();
 
 }  // namespace longan
 

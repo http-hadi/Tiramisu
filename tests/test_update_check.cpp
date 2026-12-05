@@ -56,6 +56,80 @@ static const char* k_feed = R"JSON({
   "body": "## What's new in v0.2.27.0\n\n- The **in-game menu** now renders over games.\n- Fixed a crash in \"Fart Together Demo\".\n\n> Full notes on the release page."
 })JSON";
 
+static const char* k_feed_full = R"JSON({
+  "url": "https://api.github.com/repos/xanstomper/Tiramisu/releases/223344",
+  "assets_url": "https://api.github.com/repos/xanstomper/Tiramisu/releases/223344/assets",
+  "html_url": "https://github.com/xanstomper/Tiramisu/releases/tag/v0.2.28.0",
+  "id": 223344,
+  "tag_name": "v0.2.28.0",
+  "name": "Tiramisu v0.2.28.0",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {
+      "url": "https://api.github.com/repos/xanstomper/Tiramisu/releases/assets/1",
+      "id": 1,
+      "node_id": "RA_1",
+      "name": "Tiramisu.msix",
+      "label": null,
+      "uploader": { "login": "xanstomper", "id": 42, "type": "User" },
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "size": 31457280,
+      "download_count": 3,
+      "created_at": "2026-12-05T10:00:00Z",
+      "updated_at": "2026-12-05T10:01:00Z",
+      "browser_download_url": "https://github.com/xanstomper/Tiramisu/releases/download/v0.2.28.0/Tiramisu.msix"
+    },
+    {
+      "url": "https://api.github.com/repos/xanstomper/Tiramisu/releases/assets/2",
+      "id": 2,
+      "node_id": "RA_2",
+      "name": "dev.cer",
+      "label": null,
+      "uploader": { "login": "xanstomper", "id": 42, "type": "User" },
+      "content_type": "application/pkix-cert",
+      "state": "uploaded",
+      "size": 1552,
+      "download_count": 1,
+      "created_at": "2026-12-05T10:00:00Z",
+      "updated_at": "2026-12-05T10:01:00Z",
+      "browser_download_url": "https://github.com/xanstomper/Tiramisu/releases/download/v0.2.28.0/dev.cer"
+    },
+    {
+      "url": "https://api.github.com/repos/xanstomper/Tiramisu/releases/assets/3",
+      "id": 3,
+      "node_id": "RA_3",
+      "name": "Tiramisu-EdgeSpoof.msix",
+      "label": null,
+      "uploader": { "login": "xanstomper", "id": 42, "type": "User" },
+      "content_type": "application/octet-stream",
+      "state": "uploaded",
+      "size": 31461376,
+      "download_count": 2,
+      "created_at": "2026-12-05T10:00:00Z",
+      "updated_at": "2026-12-05T10:01:00Z",
+      "browser_download_url": "https://github.com/xanstomper/Tiramisu/releases/download/v0.2.28.0/Tiramisu-EdgeSpoof.msix"
+    },
+    {
+      "url": "https://api.github.com/repos/xanstomper/Tiramisu/releases/assets/4",
+      "id": 4,
+      "node_id": "RA_4",
+      "name": "edge-dev.cer",
+      "label": null,
+      "uploader": { "login": "xanstomper", "id": 42, "type": "User" },
+      "content_type": "application/pkix-cert",
+      "state": "uploaded",
+      "size": 1560,
+      "download_count": 1,
+      "created_at": "2026-12-05T10:00:00Z",
+      "updated_at": "2026-12-05T10:01:00Z",
+      "browser_download_url": "https://github.com/xanstomper/Tiramisu/releases/download/v0.2.28.0/edge-dev.cer"
+    }
+  ],
+  "body": "## What's new\n\n- On-console update downloads."
+})JSON";
+
 int main() {
   // ---- version parse + compare ----
   {
@@ -182,6 +256,67 @@ int main() {
     const std::string cut = longan::update_notes_plain(big, 100);
     CHECK(cut.size() <= 100, "truncation honors the cap");
     CHECK(cut.empty() || cut.back() != '\n', "truncation trims the tail");
+  }
+
+  // ---- release assets: parse + per-edition selection ----
+  {
+    release_info r;
+    CHECK(longan::parse_release_feed(k_feed_full, r),
+          "full feed with assets parses");
+    CHECK(r.assets.size() == 4, "feed parse fills all four assets");
+    CHECK(r.assets.size() == 4 && r.assets[0].name == "Tiramisu.msix" &&
+              r.assets[0].size == 31457280 &&
+              r.assets[0].url.find("Tiramisu.msix") != std::string::npos,
+          "asset name/size/url extracted past the nested uploader");
+    std::vector<longan::release_asset> assets;
+    CHECK(longan::parse_release_assets(k_feed_full, assets) &&
+              assets.size() == 4,
+          "standalone asset parse finds four");
+    CHECK(!longan::parse_release_assets("{\"tag_name\": \"v1\"}", assets),
+          "payload without assets array rejected");
+    longan::release_asset pkg, cer;
+    CHECK(longan::select_update_assets(r, false, pkg, cer) &&
+              pkg.name == "Tiramisu.msix" && cer.name == "dev.cer",
+          "main edition selects Tiramisu.msix + dev.cer");
+    CHECK(longan::select_update_assets(r, true, pkg, cer) &&
+              pkg.name == "Tiramisu-EdgeSpoof.msix" &&
+              cer.name == "edge-dev.cer",
+          "edge edition selects EdgeSpoof package + edge cert");
+    release_info bare;
+    bare.tag = "v0.2.28.0";
+    bare.version = "0.2.28.0";
+    CHECK(!longan::select_update_assets(bare, false, pkg, cer),
+          "release without assets selects nothing");
+    release_info old_feed;
+    CHECK(longan::parse_release_feed(k_feed, old_feed) &&
+              old_feed.assets.empty(),
+          "url-only asset entries are skipped, feed still parses");
+  }
+
+  // ---- download state machine (offline surface) ----
+  {
+    CHECK(longan::update_download_get_status().state ==
+              longan::update_download_state::idle,
+          "download starts idle");
+    longan::update_download_init("/nonexistent-tiramisu-test-root");
+    CHECK(longan::update_download_get_status().state !=
+              longan::update_download_state::ready,
+          "init on an empty root adopts nothing");
+    release_info rel;
+    rel.tag = "v0.2.28.0";
+    rel.version = "0.2.28.0";
+    CHECK(!longan::update_download_start(rel),
+          "start without a package asset fails");
+    CHECK(longan::update_download_get_status().state ==
+              longan::update_download_state::error,
+          "failed start lands in the error state");
+    release_info full;
+    CHECK(longan::parse_release_feed(k_feed_full, full),
+          "full feed re-parses for the start test");
+    CHECK(!longan::update_download_start(full),
+          "off-Windows start reports failure instead of faking success");
+    CHECK(longan::update_download_package_path().empty(),
+          "no package path while not ready");
   }
 
   printf("RESULT: %s (%d passed, %d failed)\n", g_fail ? "FAIL" : "ALL PASS",
