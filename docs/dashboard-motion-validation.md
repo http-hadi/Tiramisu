@@ -81,6 +81,27 @@ console profile suite passed 93 checks covering all five retail models,
 and the telemetry regression fixture passed 174 checks. This verifies the
 scheduler, profile selection, and bounded log tail in the test harness.
 
+### Series S stability preview
+
+The signed `0.2.30.0` preview built from `9a4688e` ran with its own app storage
+on a retail Series S in Dev Mode. The host selected the `series_s` profile,
+reported its 5,120 MB app budget, and created a 1920 × 1080 swapchain. VSync
+was enabled. The run included paired LAN keyboard navigation across dashboard
+tabs and a live Steam Store search while signed out.
+
+The harness ran for 300 seconds and sent 15 Tab inputs. The preview recorded
+25 one-second sample windows through its 240-second heartbeat, then logged a
+UWP suspension. Across all 25 windows, successful presents ranged from 59.6
+to 60.0 per second, with a median of 59.9. The highest window p95 was 22 ms.
+The initial window recorded a 65 ms interval, the only sampled interval over
+50 ms. In the 18 windows collected by the navigation harness after startup,
+the maximum p95 and worst interval were both 18 ms. The console returned to
+the previously installed standard app after the run.
+
+These samples measure host presentation. A matched baseline, a longer
+uninterrupted run, gameplay and signed-in downloads are pending. The physical
+Xbox One, One S, One X and Series X runs still require access to those consoles.
+
 ## Series S verification
 
 The 0.0.5.0 Motion Preview MSIX was built and signed from the resumed source,

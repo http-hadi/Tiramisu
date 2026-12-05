@@ -46,8 +46,11 @@ The dashboard keeps its last snapshot while the worker is busy.
 
 The Steamworks guest fixture passed the existing startup checks and the new
 library deduplication and account reset checks. The Steam authentication and
-metadata suite passed again. A signed-in download and reconnect test remains
-part of the console run.
+metadata suite passed again. On Series S, the signed `0.2.30.0` stability
+preview returned Celeste (`504230`) from the live Steam Store in 0.68 seconds.
+The response identified a Windows title and correctly reported that the
+signed-out session had no entitlement or installation. A signed-in download,
+cancel/retry, and reconnect remain open console checks.
 
 ## December 3 audit
 
