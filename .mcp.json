@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "tiramisu": {
+      "command": "/home/jewboy420/.local/share/tiramisu-agent/venv/bin/tiramisu",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}
