@@ -148,6 +148,17 @@ int main(int argc, char** argv) {
   CHECK(ret & 0x20u, "RunCallbacks dispatched");
   CHECK(ret & 0x40u, "Shutdown clean");
 
+  const u32 library[]{50, 0, 10, 50, 25, 10};
+  trt_steam_set_owned_appids(library, 6);
+  CHECK(trt_steam_owned_app_count() == 3 && trt_steam_is_owned(10) &&
+        trt_steam_is_owned(25) && trt_steam_is_owned(50),
+        "Unsorted library is deduplicated and remains searchable");
+  CHECK(!trt_steam_is_owned(0) && !trt_steam_is_owned(49),
+        "Empty entries and unlisted titles remain absent");
+  trt_steam_set_owned_appids(nullptr, 0);
+  CHECK(trt_steam_owned_app_count() == 0 && !trt_steam_is_owned(10),
+        "Account changes clear the previous library");
+
   printf("\nRESULT: %s\n", failures ? "FAILURES" : "ALL PASS");
   return failures ? 1 : 0;
 }

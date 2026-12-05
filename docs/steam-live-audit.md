@@ -28,6 +28,27 @@ download in the game's Steam detail, and confirm `Ready to Play` after
 installation. If it stops, the detail message and corresponding
 `steam_dl[<appid>]` line identify the failing stage.
 
+### Download worker and dashboard follow-up
+
+Each installation reuses one WinRT HTTP client for Steam CDN manifests and
+chunks. Headers and body reads have separate 30-second bounds. A stalled
+request checks for cancellation every 100 ms and the worker stops before the
+next retry. Byte progress is published at most ten times per second. The
+installation still verifies depot permissions and validates file contents
+before publishing the game. Switching Steam accounts drops the former
+account's queued work and prevents it from marking an install complete for
+the new account.
+
+Local installation scans enumerate files off the Steam account lock. A scan
+checks the account generation and local install revision before it publishes
+results. A failed remote library refresh retains the last known library.
+The dashboard keeps its last snapshot while the worker is busy.
+
+The Steamworks guest fixture passed the existing startup checks and the new
+library deduplication and account reset checks. The Steam authentication and
+metadata suite passed again. A signed-in download and reconnect test remains
+part of the console run.
+
 ## December 3 audit
 
 Legend:

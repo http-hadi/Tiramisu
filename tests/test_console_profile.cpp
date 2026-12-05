@@ -61,6 +61,27 @@ int main() {
         "desktop product name is not treated as an Xbox One");
   CHECK(parse_console_generation_string("Phone") == xbox_console_generation::unknown,
         "unrelated model containing one does not select the Xbox One profile");
+  using console = xbox_console_generation;
+  CHECK(identify_xbox_model("Xbox One", "Xbox_1681") == console::xbox_one_s,
+        "specific Xbox One S SKU overrides the generic product name");
+  CHECK(identify_xbox_model("Xbox One", "model-1787") == console::xbox_one_x,
+        "specific Xbox One X SKU overrides the generic product name");
+  CHECK(identify_xbox_model("Xbox One", "1540") == console::xbox_one,
+        "1540 keeps the original console profile");
+  CHECK(identify_xbox_model("Xbox", "1883") == console::xbox_series_s &&
+        identify_xbox_model("Xbox", "1882") == console::xbox_series_x,
+        "Series SKUs choose the correct console");
+  CHECK(identify_xbox_model("Xbox One X", "LOT-11681") == console::xbox_one_x,
+        "digits embedded in an unrelated SKU do not override the product");
+  CHECK(xbox_hardware_profile(true, 0x16, false, 8192) == console::xbox_one,
+        "ambiguous Jaguar hardware uses the original Xbox One budget");
+  CHECK(xbox_hardware_profile(true, 0x16, false, 12288) == console::xbox_one_x,
+        "12 GB Jaguar device uses the One X profile");
+  CHECK(xbox_hardware_profile(true, 0x17, true, 10240) == console::xbox_series_s &&
+        xbox_hardware_profile(true, 0x17, true, 16384) == console::xbox_series_x,
+        "Zen 2 console profiles distinguish Series RAM tiers");
+  CHECK(xbox_hardware_profile(false, 0x16, false, 8192) == console::pc_desktop,
+        "desktop CPUID and RAM cannot select an Xbox budget");
   CHECK(console_guest_memory_budget_mb(5120, 240 * mib, 1024 * mib) == 784,
         "restricted Dev Mode budget subtracts the host working set");
   CHECK(console_guest_memory_budget_mb(5120, 1024 * mib, 1024 * mib) == 1,

@@ -72,7 +72,7 @@ guest_shader_input_probe swapchain_guest_shader_input_probe();
 void swapchain_reset_guest_draw_probe();
 guest_draw_probe swapchain_guest_draw_probe();
 
-void swapchain_present();
+bool swapchain_present();
 void swapchain_shutdown();
 
 } // namespace longan

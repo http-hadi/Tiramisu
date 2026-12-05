@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace longan {
 
@@ -58,6 +59,13 @@ console_hardware_info get_console_info_for_generation(xbox_console_generation ge
 
 // Parses human or model string to generation enum
 xbox_console_generation parse_console_generation_string(const char* str);
+
+// Windows can return the generic "Xbox One" product name for an identifiable
+// model. An exact SKU number takes precedence over the friendly product name.
+xbox_console_generation identify_xbox_model(const char* product, std::string_view sku);
+
+xbox_console_generation xbox_hardware_profile(bool on_xbox, int amd_family,
+                                              bool has_avx2, uint64_t ram_mb);
 
 // D3D11 feature levels to request for a generation, highest first and capped by
 // that console's ceiling (D3D_FEATURE_LEVEL_* values, 0xb000 == 11_0). The

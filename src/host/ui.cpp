@@ -4363,17 +4363,17 @@ void ui_set_steam_account(bool signed_in, uint64_t steamid64,
   if (!signed_in && g_steam_sidebar_idx >= steam_relink_row) g_steam_sidebar_idx = 0;
 }
 
-void ui_set_steam_items(const std::vector<ui_steam_item>& items) {
+void ui_set_steam_items(std::vector<ui_steam_item> items) {
   const unsigned selected_app =
       (g_steam_selected >= 0 &&
        g_steam_selected < static_cast<int>(g_steam_library.size()))
           ? g_steam_library[g_steam_selected].app_id
           : 0;
-  g_steam_library = items;
   g_steam_installed = std::count_if(items.begin(), items.end(),
       [](const auto& item) { return item.installed; });
   g_steam_downloading = std::count_if(items.begin(), items.end(),
       [](const auto& item) { return item.downloading || item.queued; });
+  g_steam_library = std::move(items);
   const auto selected = std::find_if(g_steam_library.begin(), g_steam_library.end(),
       [selected_app](const auto& item) { return item.app_id == selected_app; });
   if (selected != g_steam_library.end()) {

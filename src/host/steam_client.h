@@ -108,6 +108,11 @@ struct steam_store_item {
 
 // Snapshot current account + library items for UI/main loop (thread-safe).
 steam_account_snapshot steam_client_account();
+// The render loop can keep its last snapshot when a Steam worker owns the lock.
+bool steam_client_try_dashboard_snapshot(steam_account_snapshot* account,
+                                         steam_social_snapshot* social,
+                                         uint64_t* library_revision,
+                                         std::vector<steam_library_item>* changed_library);
 std::vector<steam_library_item> steam_client_items();
 
 // Public Steam Store catalog search (no account required). Matches are tagged

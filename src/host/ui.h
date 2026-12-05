@@ -83,7 +83,7 @@ unsigned ui_steam_selected_app();
 void ui_steam_cycle_filter(int direction);
 void ui_set_steam_account(bool signed_in, uint64_t steamid64,
                           std::wstring persona, std::wstring status_line);
-void ui_set_steam_items(const std::vector<ui_steam_item>& items);
+void ui_set_steam_items(std::vector<ui_steam_item> items);
 void ui_set_steam_friends(const std::vector<ui_steam_friend>& friends);
 void ui_set_steam_social(std::wstring status, bool friends_loaded, bool needs_relink,
                          std::vector<std::wstring> notifications);

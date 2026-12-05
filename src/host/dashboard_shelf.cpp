@@ -1,0 +1,136 @@
+#include "dashboard_shelf.h"
+
+#include "mod_manager.h"
+#include "settings.h"
+#include "ui.h"
+#include "usb_storage.h"
+
+#include <chrono>
+#include <cstdio>
+#include <thread>
+
+namespace longan {
+
+void dashboard_shelf::refresh_usb() {
+  const uint64_t current = usb_storage::volume_revision();
+  if (current == volume_revision_) return;
+  volume_revision_ = current;
+  std::vector<std::wstring> usb_vols;
+  std::vector<ui_usb_item> usb_items;
+  for (const auto& vol : usb_storage::volumes()) {
+    std::string sum = vol.name;
+    if (!vol.fs.empty()) sum += " [" + vol.fs + "]";
+    if (vol.free_bytes > 0) {
+      char fb[32];
+      snprintf(fb, sizeof(fb), " · %.0f GB free",
+               (double)vol.free_bytes / (1024.0 * 1024.0 * 1024.0));
+      sum += fb;
+    }
+    usb_vols.push_back(host_u82ws(sum));
+    const std::string drv = vol.path.size() >= 2 && vol.path[1] == ':'
+                                ? vol.path.substr(0, 2)
+                                : vol.name;
+    const std::string db = drv + (vol.fs.empty() ? "" : (" · " + vol.fs));
+    for (const auto& it : vol.items) {
+      std::string sz;
+      if (it.size_bytes > 0) {
+        char sb[32];
+        if (it.size_bytes >= (1ULL << 30))
+          snprintf(sb, sizeof(sb), "%.1f GB", (double)it.size_bytes / (1ULL << 30));
+        else
+          snprintf(sb, sizeof(sb), "%.1f MB", (double)it.size_bytes / (1ULL << 20));
+        sz = sb;
+      }
+      const std::string kind_disp =
+          it.kind == "zip" ? "ZIP Archive"
+                           : (it.kind == "iso" ? "Disc Image" : "Game Folder");
+      usb_items.push_back({host_u82ws(it.id), host_u82ws(it.name), host_u82ws(db),
+                           host_u82ws(kind_disp), host_u82ws(sz),
+                           it.win32_readable, it.installed_internal});
+    }
+  }
+  ui_set_usb_devices(std::move(usb_vols), std::move(usb_items));
+}
+
+void dashboard_shelf::refresh_badge(const std::string& state_dir, const game_entry& game,
+                                   uint64_t now_ms, bool changed, bool dirty) {
+  if (changed || dirty) {
+    ++badge_request_;
+    next_badge_ms_ = now_ms + (changed ? 150 : 0);
+  }
+  if (badge_job_.valid() &&
+      badge_job_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+    try {
+      auto result = badge_job_.get();
+      if (result.request == badge_request_)
+        ui_set_selected_mod_badge(std::move(result.text));
+    } catch (...) {
+      // A failed optional badge refresh can be retried on the next interval.
+    }
+  }
+  if (badge_job_.valid() || now_ms < next_badge_ms_) return;
+  next_badge_ms_ = now_ms + 2000;
+  const bool mods_enabled = trt_settings_mods_enabled();
+  try {
+    // A future from packaged_task can be discarded on shutdown without waiting
+    // for storage. The task owns all paths it uses off the UI thread.
+    std::packaged_task<badge_result()> work(
+        [state_dir, folder = game.dir, title = game.name, request = badge_request_, mods_enabled] {
+          mod_game_state state;
+          mod_mgr_load_state(state_dir, folder, title, &state);
+          std::wstring text = L"Mods: none";
+          if (!state.mods.empty()) {
+            if (!mods_enabled)
+              text = L"Mods: disabled";
+            else if (_stricmp(state.active_profile.c_str(), "vanilla") == 0 || !state.mods_enabled)
+              text = L"Mods: vanilla";
+            else
+              text = L"Mods: " + std::to_wstring(state.enabled_count()) + L"/" +
+                     std::to_wstring(state.mods.size()) + L" (" +
+                     host_u82ws(state.active_profile) + L")";
+          }
+          return badge_result{request, std::move(text)};
+        });
+    auto result = work.get_future();
+    std::thread(std::move(work)).detach();
+    badge_job_ = std::move(result);
+  } catch (...) {
+    // The next interval also retries a failed worker start.
+  }
+}
+
+void dashboard_shelf::update(const std::vector<game_entry>& games, uint64_t games_revision,
+                             int selected, const std::string& state_dir, bool show_inspector,
+                             bool badge_dirty, uint64_t now_ms) {
+  refresh_usb();
+  const bool games_changed = games_revision != games_revision_;
+  const bool selection_changed = selected != selected_;
+  if (games_changed) {
+    games_revision_ = games_revision;
+    std::vector<ui_game> rows;
+    rows.reserve(games.size());
+    for (const auto& entry : games) {
+      std::wstring display = host_u82ws(entry.exe);
+      if (!entry.image.empty()) display = L"[disc] " + display;
+      if (entry.exes.size() > 1) {
+        display = L"[" + std::to_wstring(entry.exe_idx + 1) + L"/" +
+                  std::to_wstring(entry.exes.size()) + L"] " + display;
+      }
+      rows.push_back({host_u82ws(entry.name), std::move(display), host_u82ws(entry.input_mode),
+                       infer_engine_label(entry), entry.name, entry.is_external,
+                       entry.win32_readable, host_u82ws(entry.source_label), {}});
+    }
+    ui_set_games(std::move(rows), selected);
+  } else if (selection_changed) {
+    ui_set_game_selection(selected);
+  }
+  selected_ = selected;
+
+  if (show_inspector && selected >= 0 && selected < static_cast<int>(games.size())) {
+    refresh_badge(state_dir, games[selected], now_ms,
+                  games_changed || selection_changed || !inspector_open_, badge_dirty);
+  }
+  inspector_open_ = show_inspector;
+}
+
+} // namespace longan

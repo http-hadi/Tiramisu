@@ -13,6 +13,8 @@
 #include "swapchain.h"
 #include "ui.h"
 #include "dashboard_motion_editor.h"
+#include "dashboard_presentation.h"
+#include "dashboard_shelf.h"
 #include "ui_sfx.h"
 #include "cover_art.h"
 #include "game_library.h"
@@ -50,6 +52,7 @@
 #include "../trt/bridge_fmod_studio.h"
 #include "../trt/bridge_steam.h"
 #include "steam_client.h"
+#include "steam_dashboard.h"
 #include "steam_install.h"
 #include "../trt/spirv_hlsl.h"
 #include "console_detect.h"
@@ -133,11 +136,8 @@ std::string g_package_games_dir;
 std::string g_network_games_dir;
 std::mutex g_status_mu;
 std::string g_guest_status = "idle";
-std::string g_steam_status = "press Y to link Steam (your own account)";
-std::string g_steam_qr;  // URL to render as QR (steam or transfer)
 std::string g_update_latest;  // version shown by the update modal, if any
 longan::release_info g_update_rel;  // release behind the update modal
-std::atomic<bool> g_steam_busy{false};
 std::atomic<bool> g_steam_needs_rescan{false};
 std::atomic<bool> g_shutdown{false};
 std::atomic<bool> g_guest_running{false};
@@ -675,7 +675,6 @@ using longan::game_entry;
 using longan::lower_ascii;
 using longan::scan_compat;
 using longan::scan_compat_iso;
-using longan::infer_engine_label;
 std::vector<game_entry> g_games;
 int g_selected = 0;
 uint64_t g_games_revision = 0;
@@ -2328,92 +2327,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   return r;
 }
 
-// ---------------- Steam account sync & overlay bridge ----------------
-void rescan_games(const char* reason);
-
-void sync_steam_to_ui() {
-  static ULONGLONG next_refresh = 0;
-  const ULONGLONG now = GetTickCount64();
-  if (now < next_refresh) return;
-  next_refresh = now + 250;
-
-  const auto acct = longan::steam_client_account();
-  g_steam_status = acct.status_line;
-  g_steam_qr = acct.qr_url;
-  g_steam_busy = acct.busy;
-
-  longan::ui_set_steam_account(
-      acct.signed_in, acct.steamid64,
-      u82ws(acct.persona.empty() ? acct.account_name : acct.persona),
-      u82ws(acct.status_line));
-
-  const auto raw_items = longan::steam_client_items();
-  std::vector<longan::ui_steam_item> ui_items;
-  ui_items.reserve(raw_items.size());
-  for (const auto& r : raw_items) {
-    longan::ui_steam_item u;
-    u.title = u82ws(r.title);
-    u.app_id = r.app_id;
-    u.size_str = u82ws(r.size_str);
-    u.installed = r.installed;
-    u.downloading = r.downloading;
-    u.queued = r.queued;
-    u.download_pct = r.download_pct;
-    u.status_str = u82ws(r.status_text);
-    u.install_dir = u82ws(r.install_dir);
-    ui_items.push_back(std::move(u));
-  }
-  longan::ui_set_steam_items(ui_items);
-
-  longan::steam_client_tick_social();
-  const auto social=longan::steam_client_social();
-  std::vector<longan::ui_steam_friend> ui_friends;
-  if (social.friends_loaded) {
-    ui_friends.reserve(social.friends.size());
-    for (const auto& friend_info : social.friends) {
-      const auto name=friend_info.name.empty() ?
-          L"Steam friend" : u82ws(friend_info.name);
-      ui_friends.push_back({name, friend_info.state, u82ws(friend_info.game)});
-    }
-  } else if (acct.signed_in) {
-    const int nf=trt_steam_get_friend_count();
-    for (int i=0; i<nf; ++i) {
-      trt_steam_friend_info fi{};
-      if (trt_steam_get_friend_at(i,&fi)==0)
-        ui_friends.push_back({u82ws(fi.persona),fi.state,u82ws(fi.game_name)});
-    }
-  }
-  longan::ui_set_steam_friends(ui_friends);
-  static uint64_t last_social_notification=0;
-  std::vector<std::wstring> notifications;
-  notifications.reserve(social.notifications.size());
-  for (const auto& event : social.notifications) {
-    const auto person=std::find_if(social.friends.begin(),social.friends.end(),
-                                 [&](const auto& f){return f.id==event.friend_id;});
-    auto notice=u82ws(event.text);
-    if (person!=social.friends.end() && !person->name.empty())
-      notice+=L" from "+u82ws(person->name);
-    if (event.id>last_social_notification) {
-      last_social_notification=event.id;
-      longan::ui_toast(notice,4.5f);
-    }
-    notifications.push_back(std::move(notice));
-  }
-  longan::ui_set_steam_social(u82ws(social.status), social.friends_loaded, social.needs_relink,
-                             std::move(notifications));
-
-  std::vector<longan::ui_steam_ach> ui_achs;
-  const int na = trt_steam_get_achievement_count();
-  for (int i = 0; i < na; ++i) {
-    trt_steam_achievement_info ai{};
-    if (trt_steam_get_achievement_at(i, &ai) == 0) {
-      ui_achs.push_back(
-          {u82ws(ai.name), ai.achieved, ai.cur_progress, ai.max_progress});
-    }
-  }
-  longan::ui_set_steam_achievements(ui_achs);
-}
-
+// ---------------- Steam actions ----------------
 void steam_begin() {
   longan::steam_client_begin_qr([]() { g_steam_needs_rescan.store(true); });
 }
@@ -2750,7 +2664,8 @@ static unsigned TRT_GUEST_ABI host_builtin_query_build(void) {
 struct tiramisu_host
     : implements<tiramisu_host, IFrameworkViewSource, IFrameworkView> {
   CoreWindow m_window{nullptr};
-  unsigned m_frames = 0;
+  longan::dashboard_shelf m_dashboard_shelf;
+  longan::steam_dashboard m_steam_dashboard;
   // Rescan debounce (item 4): upload-driven rescans arrive in bursts (one
   // per file); the pending rescan fires at most once per 2 s, scoped to
   // the changed game when every pending change is for the same game.
@@ -4080,13 +3995,13 @@ struct tiramisu_host
 
     const auto launcher_start = std::chrono::steady_clock::now();
     auto next_heartbeat = launcher_start;
+    longan::dashboard_present_meter dashboard_presents;
+    ULONGLONG next_dashboard_report = 0;
     g_boot_ms = (ULONGLONG)GetTickCount64();
     while (!g_shutdown.load()) {
       // Heartbeat (item 10): a line every 60 s so a wedged app is
       // distinguishable from a quiet one in tiramisu.log. Wall clock, not
-      // frame count — m_frames freezes while a guest runs (Sleep(4) +
-      // continue skips the increment), which is exactly when the
-      // heartbeat matters most.
+      // frame count, so it continues while a guest owns presentation.
       {
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_heartbeat) {
@@ -5165,13 +5080,15 @@ struct tiramisu_host
       }
 
       trt_openal_pump(8);
-      longan::steam_client_tick_social();
+      m_steam_dashboard.tick_connection(GetTickCount64());
 
       // While a guest owns the host swapchain, do not touch D3D11/DXGI from the UI
       // loop; keep pumping CoreWindow events, XInput, virtual mouse, and OpenAL.
       // EXCEPTION: if the quick menu is open, render it on top of the game.
-      if (g_guest_running.load())
+      if (g_guest_running.load()) {
+        dashboard_presents.pause();
         longan::swapchain_suspend_motion();
+      }
       if (g_guest_running.load() && g_overlay_open) {
         // Overlay navigation: D-Pad + left stick + keyboard (host-side
         // reads -- the guest is input-starved) + kbm cursor click. The
@@ -5281,7 +5198,7 @@ struct tiramisu_host
           qm_toggle = false;
         }
         // sync live Steam persona, friends & unlocked achievements + render overlay
-        sync_steam_to_ui();
+        m_steam_dashboard.update(GetTickCount64(), true);
       if (!g_guest_running.load()) longan::ui_set_running_game(false, {});
         longan::swapchain_restore_d3d11();
         longan::ui_set_screen(longan::UI_QUICKMENU);
@@ -5297,21 +5214,11 @@ struct tiramisu_host
         rescan_games("steam");
         longan::steam_client_rescan_local();
       }
-      sync_steam_to_ui();
+      m_steam_dashboard.update(GetTickCount64(), false);
       if (!g_guest_running.load()) longan::ui_set_running_game(false, {});
 
       // ---- UI ----
-      // FPS tracking for overlay
-      static auto fps_last = std::chrono::steady_clock::now();
-      static int fps_frames = 0;
-      fps_frames++;
-      auto now = std::chrono::steady_clock::now();
-      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - fps_last).count();
-      if (elapsed >= 1000) {
-        longan::ui_set_fps(fps_frames * 1000.0f / elapsed);
-        fps_frames = 0;
-        fps_last = now;
-      }
+      const auto now = std::chrono::steady_clock::now();
       static ULONGLONG next_transfer_update = 0;
       static auto last_dashboard_tab = longan::UI_QUICKMENU;
       const ULONGLONG dashboard_now_ms = GetTickCount64();
@@ -5326,8 +5233,9 @@ struct tiramisu_host
         std::string up_label;
         longan::webxfer_upload_progress(&up_done, &up_total, &up_label);
         longan::ui_set_upload_progress(up_done, up_total, u82ws(up_label));
-        longan::ui_set_qr(g_screen == longan::UI_STEAM && g_steam_busy && !g_steam_qr.empty()
-                              ? g_steam_qr : transfer_url);
+        const auto& steam_qr = m_steam_dashboard.sign_in_qr();
+        longan::ui_set_qr(g_screen == longan::UI_STEAM && !steam_qr.empty()
+                              ? steam_qr : transfer_url);
         if (!g_setup_active) {
           bool copying = false;
           uint64_t copied = 0, total = 0;
@@ -5338,101 +5246,10 @@ struct tiramisu_host
         }
       }
       if (!g_setup_active) {
-        static uint64_t last_volume_revision = UINT64_MAX;
-        const uint64_t volume_revision = longan::usb_storage::volume_revision();
-        if (volume_revision != last_volume_revision) {
-          last_volume_revision = volume_revision;
-          std::vector<std::wstring> usb_vols;
-          std::vector<longan::ui_usb_item> usb_items;
-          for (const auto& vol : longan::usb_storage::volumes()) {
-            std::string sum = vol.name;
-            if (!vol.fs.empty()) sum += " [" + vol.fs + "]";
-            if (vol.free_bytes > 0) {
-              char fb[32];
-              snprintf(fb, sizeof(fb), " · %.0f GB free",
-                       (double)vol.free_bytes / (1024.0 * 1024.0 * 1024.0));
-              sum += fb;
-            }
-            usb_vols.push_back(u82ws(sum));
-            const std::string drv = vol.path.size() >= 2 && vol.path[1] == ':'
-                                        ? vol.path.substr(0, 2)
-                                        : vol.name;
-            const std::string db = drv + (vol.fs.empty() ? "" : (" · " + vol.fs));
-            for (const auto& it : vol.items) {
-              std::string sz;
-              if (it.size_bytes > 0) {
-                char sb[32];
-                if (it.size_bytes >= (1ULL << 30))
-                  snprintf(sb, sizeof(sb), "%.1f GB", (double)it.size_bytes / (1ULL << 30));
-                else
-                  snprintf(sb, sizeof(sb), "%.1f MB", (double)it.size_bytes / (1ULL << 20));
-                sz = sb;
-              }
-              const std::string kind_disp =
-                  it.kind == "zip" ? "ZIP Archive"
-                                   : (it.kind == "iso" ? "Disc Image" : "Game Folder");
-              usb_items.push_back({u82ws(it.id), u82ws(it.name), u82ws(db),
-                                   u82ws(kind_disp), u82ws(sz),
-                                   it.win32_readable, it.installed_internal});
-            }
-          }
-          longan::ui_set_usb_devices(std::move(usb_vols), std::move(usb_items));
-        }
-
-        static uint64_t last_games_revision = UINT64_MAX;
-        static int last_selected = -1;
-        const bool games_changed = g_games_revision != last_games_revision;
-        const bool selection_changed = g_selected != last_selected;
-        if (games_changed) {
-          last_games_revision = g_games_revision;
-          std::vector<longan::ui_game> games;
-          games.reserve(g_games.size());
-          for (const auto& entry : g_games) {
-            std::wstring display = u82ws(entry.exe);
-            if (!entry.image.empty()) display = L"[disc] " + display;
-            if (entry.exes.size() > 1) {
-              display = L"[" + std::to_wstring(entry.exe_idx + 1) + L"/" +
-                        std::to_wstring(entry.exes.size()) + L"] " + display;
-            }
-            games.push_back({u82ws(entry.name), std::move(display), u82ws(entry.input_mode),
-                             infer_engine_label(entry), entry.name, entry.is_external,
-                             entry.win32_readable, u82ws(entry.source_label), {}});
-          }
-          longan::ui_set_games(std::move(games), g_selected);
-        } else if (selection_changed) {
-          longan::ui_set_game_selection(g_selected);
-        }
-        last_selected = g_selected;
-
-        // The mod badge is only drawn by the library inspector. Avoid disk
-        // reads while the user is scrolling or on another tab.
-        static ULONGLONG next_mod_badge = 0;
-        if (g_screen == longan::UI_LIBRARY && longan::ui_library_filter() == 0 &&
-            g_selected >= 0 && g_selected < static_cast<int>(g_games.size())) {
-          if (selection_changed || tab_changed)
-            next_mod_badge = dashboard_now_ms + 150;
-          else if (games_changed || g_mod_badge_dirty.load())
-            next_mod_badge = dashboard_now_ms;
-          if (dashboard_now_ms >= next_mod_badge) {
-            next_mod_badge = dashboard_now_ms + 2000;
-            g_mod_badge_dirty.exchange(false);
-            const auto& entry = g_games[g_selected];
-            longan::mod_game_state state;
-            longan::mod_mgr_load_state(g_local_state, entry.dir, entry.name, &state);
-            std::wstring badge = L"Mods: none";
-            if (!state.mods.empty()) {
-              if (!longan::trt_settings_mods_enabled())
-                badge = L"Mods: disabled";
-              else if (_stricmp(state.active_profile.c_str(), "vanilla") == 0 || !state.mods_enabled)
-                badge = L"Mods: vanilla";
-              else
-                badge = L"Mods: " + std::to_wstring(state.enabled_count()) + L"/" +
-                        std::to_wstring(state.mods.size()) + L" (" +
-                        u82ws(state.active_profile) + L")";
-            }
-            longan::ui_set_selected_mod_badge(std::move(badge));
-          }
-        }
+        const bool inspect = g_screen == longan::UI_LIBRARY && longan::ui_library_filter() == 0;
+        m_dashboard_shelf.update(g_games, g_games_revision, g_selected, g_local_state,
+                                 inspect, inspect && g_mod_badge_dirty.exchange(false),
+                                 dashboard_now_ms);
       }
       if (g_screen == longan::UI_TOOLS && !g_setup_active) {
         if (g_tools_view != tools_view::root) {
@@ -5443,20 +5260,22 @@ struct tiramisu_host
             sync_tools_list();
           }
         }
-        // live log tail on the Tools/Transfer screen: pull the in-memory ring
-        static char logbuf[16384];
-        logbuf[0] = 0;
-        longan::log_get_recent(logbuf, sizeof(logbuf));
-        std::vector<std::wstring> tail;
-        const char* p = logbuf;
-        while (*p && tail.size() < 60) {
-          const char* nl = strchr(p, '\n');
-          std::string one = nl ? std::string(p, nl - p) : std::string(p);
-          if (!one.empty()) tail.push_back(u82ws(one));
-          if (!nl) break;
-          p = nl + 1;
+        static ULONGLONG next_tools_log_update = 0;
+        if (tab_changed || dashboard_now_ms >= next_tools_log_update) {
+          next_tools_log_update = dashboard_now_ms + 250;
+          char logbuf[16384];
+          longan::log_get_recent(logbuf, sizeof(logbuf), 60);
+          std::vector<std::wstring> tail;
+          const char* entry = logbuf;
+          while (*entry) {
+            const char* end = strchr(entry, '\n');
+            std::string one = end ? std::string(entry, end - entry) : std::string(entry);
+            if (!one.empty()) tail.push_back(u82ws(one));
+            if (!end) break;
+            entry = end + 1;
+          }
+          longan::ui_set_log_tail(tail);
         }
-        longan::ui_set_log_tail(tail);
       }
       const double t_sec = std::chrono::duration<double>(now - launcher_start).count();
       static ULONGLONG accessibility_poll = 0;
@@ -5471,8 +5290,20 @@ struct tiramisu_host
       longan::motion::focused = g_input_focused;
       longan::swapchain_render_frame(t_sec, g_screen != longan::UI_STEAM);
       longan::ui_render();
-      longan::swapchain_present();
-      ++m_frames;
+      if (longan::swapchain_present()) {
+        const auto sample = dashboard_presents.record(std::chrono::steady_clock::now());
+        if (sample) {
+          longan::ui_set_fps(static_cast<float>(sample->fps));
+          if (dashboard_now_ms >= next_dashboard_report && longan::trt_settings_show_sysinfo()) {
+            next_dashboard_report = dashboard_now_ms + 10000;
+            char line[160];
+            snprintf(line, sizeof(line),
+                     "dashboard: present calls/s=%.1f p95=%ums worst=%.1fms over_50ms=%u",
+                     sample->fps, sample->p95_ms, sample->worst_ms, sample->over_50ms);
+            longan::log_line(line);
+          }
+        }
+      }
     }
   }
 

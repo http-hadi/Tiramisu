@@ -27,6 +27,13 @@ Aliases live in `tools/console_type.py::MODEL_ALIASES`:
 
 Unknown models are reported honestly (`family: null`), not guessed.
 
+The native host gives an exact WinRT model SKU priority over a generic product
+name. This distinguishes One S and One X when the product name is simply
+`Xbox One`. If WinRT cannot identify a model, an Xbox Jaguar device with 8 GB
+or unavailable RAM information uses the original One profile. The One X and
+Series RAM tiers remain distinguishable in the CPU and memory fallback.
+An explicit console profile override still takes precedence.
+
 ## Tweaks (Host Settings Defaults)
 
 ```json

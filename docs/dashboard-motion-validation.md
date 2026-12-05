@@ -47,6 +47,40 @@ switches. Include a large library, a USB install in progress, and a return
 from gameplay. Repeat on Xbox One, One S and One X. Offline shader and cadence
 checks do not establish on-console frame rates.
 
+## Dashboard presentation and Steam under load
+
+With VSync on, DXGI paces the dashboard. With VSync off and a frame cap
+configured, the launcher waits for a monotonic frame deadline without spinning
+the CPU. If a frame misses a whole interval, the scheduler starts a fresh
+interval instead of submitting a backlog. The FPS overlay counts successful
+host presents and resets its measurement when a game takes over.
+
+Enable **Show system specs overlay** to record a one-second dashboard sample about
+every ten seconds in `tiramisu.log`. The sample includes present calls per
+second, the approximate 95th percentile and worst interval in milliseconds,
+and the number of intervals above 50 ms. These are host timings. Capture
+hardware output separately when measuring display pacing or latency.
+
+The shelf presenter reads mod metadata on a single background worker. It drops
+a completed badge when the user has changed selection. Steam uses its own
+presenter and keeps its last snapshot when a worker holds the account lock.
+Steam rows are rebuilt when the library or download queue changes. Tools
+refreshes the log tail four times per second and shows the newest 60 lines.
+The same log serialization preserves recent lines in local crash reports.
+
+For each Xbox model, measure the same five-minute idle and navigation workloads
+on the original and patched builds. Include Home, Library, Steam and Tools,
+with a signed-in owned-game download and a cancel/retry in the Steam pass.
+Check that controller and mouse navigation remain responsive, verify that a
+game opens and returns to the shelf, and record the profile, display mode,
+VSync and frame cap used. Compare worst and 95th-percentile host intervals as
+well as average frame rates.
+
+The offline dashboard suite passed 77,437 runs in a five-minute soak. The
+console profile suite passed 93 checks covering all five retail models,
+and the telemetry regression fixture passed 174 checks. This verifies the
+scheduler, profile selection, and bounded log tail in the test harness.
+
 ## Series S verification
 
 The 0.0.5.0 Motion Preview MSIX was built and signed from the resumed source,

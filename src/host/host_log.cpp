@@ -4,6 +4,7 @@
 // Also keeps an in-memory ring so the TV dashboard and the web dashboard can
 // show the live log without re-reading the file.
 #include "host_log.h"
+#include "host_log_tail.h"
 
 #include <winrt/base.h>
 #include <winrt/Windows.Storage.h>
@@ -115,17 +116,9 @@ void log_line(const char* line) {
   if (g_bytes_written >= k_log_max_bytes) rotate_locked();
 }
 
-void log_get_recent(char* out, size_t cap) {
-  if (!out || !cap) return;
-  out[0] = 0;
+void log_get_recent(char* out, size_t cap, size_t max_lines) {
   std::lock_guard<std::mutex> lk(g_ring_mu);
-  size_t used = 0;
-  for (const auto& s : g_ring) {
-    const size_t need = s.size() + 1;
-    if (used + need >= cap) break;
-    memcpy(out + used, s.c_str(), need);
-    used += need;
-  }
+  copy_recent_log(g_ring, out, cap, max_lines);
 }
 
 unsigned log_recent_count() {

@@ -15,6 +15,7 @@
 #include <mutex>
 #include <sstream>
 #include <string_view>
+#include <utility>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #ifdef _WIN32
@@ -202,6 +203,37 @@ xbox_console_generation parse_console_generation_string(const char* str) {
     return xbox_console_generation::pc_desktop;
   }
   return xbox_console_generation::unknown;
+}
+
+xbox_console_generation identify_xbox_model(const char* product, std::string_view sku) {
+  using generation = xbox_console_generation;
+  static constexpr std::pair<std::string_view, generation> models[] = {
+      {"1540", generation::xbox_one}, {"1681", generation::xbox_one_s},
+      {"1787", generation::xbox_one_x}, {"1882", generation::xbox_series_x},
+      {"1883", generation::xbox_series_s},
+  };
+  const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+  for (const auto& [number, model] : models) {
+    for (size_t pos = sku.find(number); pos != sku.npos; pos = sku.find(number, pos + 1)) {
+      const size_t end = pos + number.size();
+      if ((!pos || !digit(sku[pos - 1])) && (end == sku.size() || !digit(sku[end])))
+        return model;
+    }
+  }
+  return parse_console_generation_string(product);
+}
+
+xbox_console_generation xbox_hardware_profile(bool on_xbox, int amd_family,
+                                              bool has_avx2, uint64_t ram_mb) {
+  using generation = xbox_console_generation;
+  if (!on_xbox) return generation::pc_desktop;
+  if (amd_family == 0x16 || !has_avx2) {
+    // RAM and the baseline instruction set cannot distinguish One from One S.
+    return ram_mb > 10500 ? generation::xbox_one_x : generation::xbox_one;
+  }
+  if (amd_family == 0x17 || amd_family == 0x19)
+    return ram_mb > 13000 ? generation::xbox_series_x : generation::xbox_series_s;
+  return generation::pc_desktop;
 }
 
 console_hardware_info get_console_info_for_generation(xbox_console_generation gen) {
@@ -397,42 +429,18 @@ xbox_console_generation detect_console_generation_impl() {
     EasClientDeviceInformation devInfo;
     std::wstring prod_ws = devInfo.SystemProductName().c_str();
     std::string prod_str(prod_ws.begin(), prod_ws.end());
-    xbox_console_generation g = parse_console_generation_string(prod_str.c_str());
-    if (g != xbox_console_generation::unknown) return g;
-
-    std::wstring sku_ws = devInfo.SystemSku().c_str();
-    std::string sku_str(sku_ws.begin(), sku_ws.end());
-    if (sku_str.find("1681") != std::string::npos) return xbox_console_generation::xbox_one_s;
-    if (sku_str.find("1787") != std::string::npos) return xbox_console_generation::xbox_one_x;
-    if (sku_str.find("1540") != std::string::npos) return xbox_console_generation::xbox_one;
-    if (sku_str.find("1882") != std::string::npos) return xbox_console_generation::xbox_series_x;
-    if (sku_str.find("1883") != std::string::npos) return xbox_console_generation::xbox_series_s;
+    std::string sku_str;
+    try {
+      const std::wstring sku_ws = devInfo.SystemSku().c_str();
+      sku_str.assign(sku_ws.begin(), sku_ws.end());
+    } catch (...) {
+    }
+    const auto model = identify_xbox_model(prod_str.c_str(), sku_str);
+    if (model != xbox_console_generation::unknown) return model;
   } catch (...) {}
 #endif
 
-  // CPUID/RAM fingerprinting is only meaningful inside the Xbox device family.
-  // Without this gate, a non-AVX2 desktop/laptop would look like an Xbox One S.
-  if (!running_on_xbox()) return xbox_console_generation::pc_desktop;
-
-  // Best-effort heuristic: AMD Jaguar (Family 0x16 or no AVX2) -> One family.
-  if (amd_fam == 0x16 || !has_avx2) {
-    if (ram_mb > 10500) {
-      return xbox_console_generation::xbox_one_x; // 12 GB GDDR5
-    }
-    // Differentiate Xbox One S vs Original Xbox One (Durango)
-    // One S typically has slightly higher clock or reports HDR capability
-    return xbox_console_generation::xbox_one_s;
-  }
-
-  // If CPU is AMD Zen 2 (Family 0x17 with AVX2) -> Xbox Series family!
-  if (has_avx2 && (amd_fam == 0x17 || amd_fam == 0x19)) {
-    if (ram_mb > 13000) {
-      return xbox_console_generation::xbox_series_x; // 16 GB GDDR6
-    }
-    return xbox_console_generation::xbox_series_s;   // 10 GB GDDR6
-  }
-
-  return xbox_console_generation::pc_desktop;
+  return xbox_hardware_profile(running_on_xbox(), amd_fam, has_avx2, ram_mb);
 }
 
 } // namespace

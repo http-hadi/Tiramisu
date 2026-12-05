@@ -441,14 +441,13 @@ void trt_steam_clear_identity(void) { trt_steam_set_identity(nullptr, nullptr); 
 void trt_steam_set_owned_appids(const u32* appids, int count) {
   std::lock_guard<std::mutex> lk(g_owned_mu);
   g_owned_apps.clear();
+  if (!appids || count <= 0) return;
+  g_owned_apps.reserve(static_cast<size_t>(count));
   for (int i = 0; i < count; ++i) {
-    if (!appids || !appids[i]) continue;
-    if (std::find(g_owned_apps.begin(), g_owned_apps.end(), appids[i]) !=
-        g_owned_apps.end())
-      continue;
-    g_owned_apps.push_back(appids[i]);
+    if (appids[i]) g_owned_apps.push_back(appids[i]);
   }
   std::sort(g_owned_apps.begin(), g_owned_apps.end());
+  g_owned_apps.erase(std::unique(g_owned_apps.begin(), g_owned_apps.end()), g_owned_apps.end());
 }
 
 int trt_steam_owned_app_count(void) {

@@ -27,6 +27,7 @@
 
 #include "settings.h"
 #include "dashboard_motion_gpu.h"
+#include "dashboard_presentation.h"
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -1869,38 +1870,17 @@ void swapchain_bind_d3d9() {
               g_w, g_h);
 }
 
-void swapchain_present() {
-  if (!g_swap || g_in_d3d12) return;
-  // Frame pacing: with vsync on, Present(1) alone paces the loop at the
-  // display rate -- never sleep on top of it. The old code slept until the
-  // frame-rate cap had elapsed since the previous present call and then
-  // presented with vsync on top; the two pacers beat against each other
-  // (a 60Hz display settling at ~56Hz in the editor, far worse under load)
-  // and the uneven frame times read as lag. The cap now applies only when
-  // vsync is off, as a coarse sleep plus a short spin for accuracy.
+bool swapchain_present() {
+  if (!g_swap || g_in_d3d12) return false;
+  // Present(1) owns VSync pacing. The deadline only applies with VSync off.
+  static dashboard_present_pacer pacer;
   const bool vsync = trt_settings_vsync();
-  const int cap = trt_settings_frame_rate_cap();
-  if (!vsync && cap > 0) {
-    static std::chrono::steady_clock::time_point last_present{};
-    const auto now = std::chrono::steady_clock::now();
-    if (last_present.time_since_epoch().count() != 0) {
-      const auto target =
-          last_present + std::chrono::microseconds(1000000 / cap);
-      if (now < target) {
-        const auto remain = target - now;
-        if (remain > std::chrono::milliseconds(2)) {
-          Sleep((unsigned)std::chrono::duration_cast<
-                    std::chrono::milliseconds>(remain)
-                    .count() -
-                1);
-        }
-        while (std::chrono::steady_clock::now() < target) {
-        }
-      }
-    }
-    last_present = std::chrono::steady_clock::now();
-  }
-  g_swap->Present(vsync ? 1 : 0, 0);
+  const auto now = std::chrono::steady_clock::now();
+  const auto target = pacer.deadline(now, vsync ? 0 : trt_settings_frame_rate_cap());
+  const auto remaining = target - std::chrono::steady_clock::now();
+  if (remaining > std::chrono::steady_clock::duration::zero())
+    Sleep(static_cast<unsigned>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count()));
+  return g_swap->Present(vsync ? 1 : 0, 0) == S_OK;
 }
 
 void* swapchain_dxgi() { return g_swap.get(); }

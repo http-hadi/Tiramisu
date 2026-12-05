@@ -79,11 +79,11 @@ UWP_OBJ_DIR="$out/obj" "$CB/scripts/build.sh" --uwp \
   -I third_party/mono/usr/include/mono-2.0 \
   -I third_party/faudio-src/include \
   -I third_party/faudio-src/src \
-  src/host/main.cpp src/host/game_library.cpp src/host/usb_storage.cpp src/host/portal_drop.cpp \
+  src/host/main.cpp src/host/dashboard_shelf.cpp src/host/game_library.cpp src/host/usb_storage.cpp src/host/portal_drop.cpp \
   src/host/host_log.cpp src/host/swapchain.cpp \
   src/host/ui.cpp src/host/webxfer.cpp src/host/audio.cpp src/host/settings.cpp \
   src/host/mod_manager.cpp src/host/mod_manager_vfs.cpp \
-  src/host/crash_report.cpp src/host/telemetry.cpp src/host/update_check.cpp src/host/steam_client.cpp src/host/steam_install.cpp src/host/cover_art.cpp \
+  src/host/crash_report.cpp src/host/telemetry.cpp src/host/update_check.cpp src/host/steam_client.cpp src/host/steam_dashboard.cpp src/host/steam_install.cpp src/host/cover_art.cpp \
   src/host/boot_anim.cpp src/host/console_detect.cpp \
   src/trt/pe_loader.cpp src/trt/module_table.cpp src/trt/vfs.cpp src/trt/vfs_remote.cpp src/trt/iso.cpp \
   src/trt/dynamic_api.cpp src/trt/engine_synthesizer.cpp \

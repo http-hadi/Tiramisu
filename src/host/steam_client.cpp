@@ -3,6 +3,7 @@
 #include "steam_client.h"
 #include "steam_protocol.h"
 #include "steam_install.h"
+#include "steam_download_http.h"
 #include "host_log.h"
 #include "../trt/bridge_steam.h"
 #include "../trt/steam_auth.h"
@@ -53,13 +54,18 @@ steam_account_snapshot g_acct;
 std::string g_refresh_token;
 std::string g_access_token;
 std::vector<steam_library_item> g_items;
+uint64_t g_library_revision = 0;  // guarded by g_mu
+uint64_t g_install_revision = 0;  // guarded by g_mu
+std::atomic<bool> g_local_scan_running{false}, g_local_scan_requested{false};
 uint64_t g_account_generation = 0;  // guarded by g_mu
 struct steam_download_job {
   uint32_t app_id;
+  uint64_t steamid;
   std::function<void()> complete;
 };
 std::deque<steam_download_job> g_download_queue;
 uint32_t g_active_download = 0;  // guarded by g_mu
+uint64_t g_active_download_account = 0;
 bool g_cancel_download = false;
 bool g_install_committed = false;
 constexpr size_t k_max_queued_downloads = 32;
@@ -215,35 +221,6 @@ bool http_get_text(const std::string& url, std::string* out, std::string* err) {
     return false;
   } catch (...) {
     if (err) *err = "HTTP GET failed";
-    return false;
-  }
-}
-
-bool http_get_bytes(const std::string& url, std::vector<uint8_t>* out,
-                    std::string* err) {
-  try {
-    using namespace winrt::Windows::Web::Http;
-    using namespace winrt::Windows::Storage::Streams;
-    HttpClient http;
-    auto resp = http.GetAsync(winrt::Windows::Foundation::Uri(u8to16(url))).get();
-    if (!resp.IsSuccessStatusCode()) {
-      if (err) {
-        char b[64];
-        snprintf(b, sizeof(b), "HTTP %d", (int)resp.StatusCode());
-        *err = b;
-      }
-      return false;
-    }
-    IBuffer buf = resp.Content().ReadAsBufferAsync().get();
-    DataReader dr = DataReader::FromBuffer(buf);
-    out->resize(buf.Length());
-    if (!out->empty()) dr.ReadBytes(*out);
-    return true;
-  } catch (winrt::hresult_error const& e) {
-    if (err) *err = u16to8(std::wstring(e.message().c_str()));
-    return false;
-  } catch (...) {
-    if (err) *err = "HTTP download failed";
     return false;
   }
 }
@@ -776,13 +753,14 @@ bool parse_manifest_blob(const std::vector<uint8_t>& blob,
   return parse_manifest_blob_core(blob, depot_key, dec, unzip, files, err);
 }
 
-void scan_installed_into_items(const std::string& games_dir,
-                               std::vector<steam_library_item>* items) {
-  struct local_entry {
-    std::string dir;
-    steam_local_install install;
-  };
-  std::unordered_map<uint32_t, local_entry> local_dirs;
+struct local_steam_entry {
+  std::string dir;
+  steam_local_install install;
+};
+using local_steam_index = std::unordered_map<uint32_t, local_steam_entry>;
+
+local_steam_index read_local_steam_installs(const std::string& games_dir) {
+  local_steam_index local_dirs;
   WIN32_FIND_DATAA fd{};
   HANDLE h = FindFirstFileA((games_dir + "\\*").c_str(), &fd);
   if (h != INVALID_HANDLE_VALUE) {
@@ -803,7 +781,11 @@ void scan_installed_into_items(const std::string& games_dir,
     FindClose(h);
   }
 
-  auto assign_install = [](steam_library_item& item, const local_entry& entry) {
+  return local_dirs;
+}
+
+void merge_local_steam_installs(local_steam_index local_dirs, std::vector<steam_library_item>* items) {
+  auto assign_install = [](steam_library_item& item, const local_steam_entry& entry) {
     item.installed = entry.install.state == steam_install_state::ready;
     item.install_dir = entry.dir;
     if (item.downloading) return;
@@ -847,6 +829,27 @@ void scan_installed_into_items(const std::string& games_dir,
   trt_steam_set_owned_appids(owned_ids.data(), (int)owned_ids.size());
 }
 
+// Enumerate off the account lock and publish only for the same session and
+// install revision. A concurrent depot commit invalidates the disk snapshot.
+template <class Apply>
+bool with_current_local_steam_installs(const std::string& directory, uint64_t generation,
+                                       Apply apply) {
+  for (;;) {
+    uint64_t revision;
+    {
+      std::lock_guard<std::mutex> lock(g_mu);
+      if (generation != g_account_generation) return false;
+      revision = g_install_revision;
+    }
+    auto local = read_local_steam_installs(directory);
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (generation != g_account_generation) return false;
+    if (revision != g_install_revision) continue;
+    apply(std::move(local));
+    return true;
+  }
+}
+
 void fetch_remote_account_data(std::function<void()> on_library_updated) {
   ensure_winrt_mta();
   std::string refresh_tok, access_tok, games_dir, state_dir;
@@ -863,13 +866,14 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
     state_dir = g_state_dir;
   }
   if (sid == 0 || refresh_tok.empty()) {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (generation != g_account_generation) return;
-    scan_installed_into_items(games_dir, &g_items);
-    if (sid != 0 && refresh_tok.empty()) {
-      g_acct.signed_in = false;
-      g_acct.status_line = "Steam session expired — press Y to sign in with QR";
-    }
+    with_current_local_steam_installs(games_dir, generation, [&](local_steam_index local) {
+      merge_local_steam_installs(std::move(local), &g_items);
+      ++g_library_revision;
+      if (sid != 0 && refresh_tok.empty()) {
+        g_acct.signed_in = false;
+        g_acct.status_line = "Steam session expired — press Y to sign in with QR";
+      }
+    });
     return;
   }
 
@@ -1192,12 +1196,11 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
     }
   }
 
-  {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (generation != g_account_generation) return;
-    scan_installed_into_items(games_dir, &fetched_items);
+  if (!with_current_local_steam_installs(games_dir, generation, [&](local_steam_index local) {
     if (!fetched_items.empty() || owned_ok) {
-      if (g_active_download) {
+      merge_local_steam_installs(std::move(local), &fetched_items);
+      if (g_active_download && !g_install_committed &&
+          g_active_download_account == g_acct.steamid64) {
         const auto active = std::find_if(g_items.begin(), g_items.end(),
             [](const auto& item) { return item.app_id == g_active_download; });
         const auto fresh = std::find_if(fetched_items.begin(), fetched_items.end(),
@@ -1210,8 +1213,9 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
       }
       g_items = std::move(fetched_items);
     } else {
-      scan_installed_into_items(games_dir, &g_items);
+      merge_local_steam_installs(std::move(local), &g_items);
     }
+    ++g_library_revision;
     if (!owned_ok && !owned_err.empty()) {
       if (refresh_eresult == 5 || refresh_eresult == 15 || refresh_eresult == 17 ||
           refresh_eresult == 42 || owned_err.find("HTTP 401") != std::string::npos) {
@@ -1225,7 +1229,7 @@ void fetch_remote_account_data(std::function<void()> on_library_updated) {
                                                    : g_acct.persona) +
                            " (" + std::to_string(g_items.size()) + " titles)";
     }
-  }
+  })) return;
   if (on_library_updated) on_library_updated();
 }
 
@@ -1295,7 +1299,8 @@ void steam_client_init(const std::string& state_dir,
   bool do_refresh = false;
   {
     std::lock_guard<std::mutex> lk(g_mu);
-    scan_installed_into_items(games_dir, &g_items);
+    merge_local_steam_installs(read_local_steam_installs(games_dir), &g_items);
+    ++g_library_revision;
     if (g_acct.steamid64 != 0 || !g_refresh_token.empty()) {
       if (g_acct.steamid64 == 0)
         g_acct.steamid64 = extract_steamid_from_jwt(g_refresh_token);
@@ -1320,34 +1325,64 @@ void steam_client_init(const std::string& state_dir,
 }
 
 void steam_client_sign_out() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  ++g_account_generation;
-  g_social = {};
-  g_download_queue.clear();
-  if (g_active_download && !g_install_committed) g_cancel_download = true;
-  DeleteFileA(token_file_path(g_state_dir).c_str());
-  trt_steam_auth_sign_out(g_state_dir);
-  trt_steam_set_identity(nullptr, nullptr);
-  trt_steam_set_friends(nullptr, 0);
-  g_refresh_token.clear();
-  g_access_token.clear();
-  g_acct = {};
-  g_acct.status_line = "steam: signed out — press Y to sign in";
-  g_items.clear();
-  scan_installed_into_items(g_games_dir, &g_items);
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    ++g_account_generation;
+    g_social = {};
+    g_download_queue.clear();
+    if (g_active_download && !g_install_committed) g_cancel_download = true;
+    DeleteFileA(token_file_path(g_state_dir).c_str());
+    trt_steam_auth_sign_out(g_state_dir);
+    trt_steam_set_identity(nullptr, nullptr);
+    trt_steam_set_friends(nullptr, 0);
+    trt_steam_set_owned_appids(nullptr, 0);
+    g_refresh_token.clear();
+    g_access_token.clear();
+    g_acct = {};
+    g_acct.status_line = "steam: signed out — press Y to sign in";
+    g_items.clear();
+    ++g_library_revision;
+  }
+  steam_client_rescan_local();
 }
 
 void steam_client_rescan_local() {
-  std::lock_guard<std::mutex> lk(g_mu);
-  scan_installed_into_items(g_games_dir, &g_items);
+  g_local_scan_requested.store(true);
+  if (g_local_scan_running.exchange(true)) return;
+  try {
+    std::thread([] {
+      do {
+        g_local_scan_requested.store(false);
+        try {
+          uint64_t generation;
+          std::string directory;
+          {
+            std::lock_guard<std::mutex> lock(g_mu);
+            generation = g_account_generation;
+            directory = g_games_dir;
+          }
+          with_current_local_steam_installs(directory, generation, [](local_steam_index local) {
+            merge_local_steam_installs(std::move(local), &g_items);
+            ++g_library_revision;
+          });
+        } catch (...) {
+          log_line("steam: local install scan failed");
+        }
+        g_local_scan_running.store(false);
+      } while (g_local_scan_requested.load() && !g_local_scan_running.exchange(true));
+    }).detach();
+  } catch (...) {
+    g_local_scan_running.store(false);
+    log_line("steam: could not start local install scan");
+  }
 }
 
 void steam_client_tick_social() {
   uint64_t generation, account_id;
   std::string account, token;
   {
-    std::lock_guard<std::mutex> lock(g_mu);
-    if (!g_acct.signed_in || g_acct.busy || g_acct.account_name.empty() ||
+    std::unique_lock<std::mutex> lock(g_mu, std::try_to_lock);
+    if (!lock.owns_lock() || !g_acct.signed_in || g_acct.busy || g_acct.account_name.empty() ||
         g_refresh_token.empty() || g_social_running ||
         (g_social_generation == g_account_generation &&
          (g_social.needs_relink || GetTickCount64() < g_social_retry_after)))
@@ -1382,17 +1417,14 @@ void steam_client_refresh_remote(std::function<void()> on_library_updated) {
     {
       std::lock_guard<std::mutex> lk(g_mu);
       signed_in = g_acct.signed_in && g_acct.steamid64 != 0 && !g_refresh_token.empty();
-      if (!signed_in) {
-        scan_installed_into_items(g_games_dir, &g_items);
-        if (!g_acct.busy) {
-          g_acct.status_line = "Sign in with Steam QR (press Y) to load your library";
-        }
-      }
+      if (!signed_in && !g_acct.busy)
+        g_acct.status_line = "Sign in with Steam QR (press Y) to load your library";
     }
     if (signed_in) {
       fetch_remote_account_data(cb);
-    } else if (cb) {
-      cb();
+    } else {
+      steam_client_rescan_local();
+      if (cb) cb();
     }
   }).detach();
 }
@@ -1470,9 +1502,7 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
         return;
       }
       {
-        char msg[192];
-        snprintf(msg, sizeof(msg), "steam: QR ready (%s)", challenge.c_str());
-        log_line(msg);
+        log_line("steam: QR ready");
         std::lock_guard<std::mutex> lk(g_mu);
         if (generation != g_account_generation) return;
         g_acct.qr_url = challenge;
@@ -1569,6 +1599,14 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
           {
             std::lock_guard<std::mutex> lk(g_mu);
             if (generation != g_account_generation) return;
+            if (g_acct.steamid64 && g_acct.steamid64 != sid) {
+              g_download_queue.clear();
+              if (g_active_download && !g_install_committed) g_cancel_download = true;
+              g_items.clear();
+              ++g_library_revision;
+              trt_steam_set_owned_appids(nullptr, 0);
+              trt_steam_set_friends(nullptr, 0);
+            }
             g_refresh_token = ref;
             g_access_token = acc;
             g_acct.steamid64 = sid;
@@ -1608,7 +1646,7 @@ void steam_client_begin_qr(std::function<void()> on_library_updated) {
   }).detach();
 }
 
-static void start_steam_download(uint32_t app_id, std::function<void()> on_complete);
+static void start_steam_download(steam_download_job job);
 
 static void start_next_steam_download() {
   steam_download_job job{};
@@ -1618,10 +1656,12 @@ static void start_next_steam_download() {
     job = std::move(g_download_queue.front());
     g_download_queue.pop_front();
     g_active_download = job.app_id;
+    g_active_download_account = job.steamid;
+    ++g_library_revision;
     g_cancel_download = false;
     g_install_committed = false;
   }
-  start_steam_download(job.app_id, std::move(job.complete));
+  start_steam_download(std::move(job));
 }
 
 static bool steam_download_cancelled() {
@@ -1633,6 +1673,8 @@ static void finish_steam_download() {
   {
     std::lock_guard<std::mutex> lock(g_mu);
     g_active_download = 0;
+    g_active_download_account = 0;
+    ++g_library_revision;
     g_cancel_download = false;
     g_install_committed = false;
   }
@@ -1647,7 +1689,8 @@ bool steam_client_download_app(uint32_t app_id, std::function<void()> on_complet
       g_acct.status_line = "Sign in with Steam QR (press Y) to install games";
       return false;
     }
-    if (app_id == g_active_download || std::any_of(g_download_queue.begin(),
+    if ((app_id == g_active_download && g_acct.steamid64 == g_active_download_account) ||
+        std::any_of(g_download_queue.begin(),
         g_download_queue.end(), [app_id](const auto& job) { return job.app_id == app_id; }))
       return true;  // repeat requests are idempotent
     const auto item = std::find_if(g_items.begin(), g_items.end(),
@@ -1655,9 +1698,11 @@ bool steam_client_download_app(uint32_t app_id, std::function<void()> on_complet
     if (item == g_items.end() || item->installed) return false;
     if (g_download_queue.size() >= k_max_queued_downloads) {
       item->status_text = "Download queue full (32 max)";
+      ++g_library_revision;
       return false;
     }
-    g_download_queue.push_back({app_id, std::move(on_complete)});
+    g_download_queue.push_back({app_id, g_acct.steamid64, std::move(on_complete)});
+    ++g_library_revision;
   }
   start_next_steam_download();
   return true;
@@ -1665,24 +1710,32 @@ bool steam_client_download_app(uint32_t app_id, std::function<void()> on_complet
 
 bool steam_client_cancel_download(uint32_t app_id) {
   std::lock_guard<std::mutex> lock(g_mu);
-  if (app_id && app_id == g_active_download && !g_install_committed) {
+  if (app_id && app_id == g_active_download && !g_install_committed &&
+      g_acct.steamid64 == g_active_download_account) {
     g_cancel_download = true;
+    ++g_library_revision;
     return true;
   }
   const auto job = std::find_if(g_download_queue.begin(), g_download_queue.end(),
       [app_id](const auto& entry) { return entry.app_id == app_id; });
   if (job == g_download_queue.end()) return false;
   g_download_queue.erase(job);
+  ++g_library_revision;
   for (auto& item : g_items)
     if (item.app_id == app_id) item.status_text = "Download cancelled";
   return true;
 }
 
-static void start_steam_download(uint32_t app_id, std::function<void()> on_complete) {
-  auto set_item_state = [app_id](bool downloading, float pct,
+static void start_steam_download(steam_download_job job) {
+  const uint32_t app_id = job.app_id;
+  const uint64_t sid = job.steamid;
+  auto on_complete = std::move(job.complete);
+  auto set_item_state = [app_id, sid](bool downloading, float pct,
                                  const std::string& st, bool installed = false,
                                  const std::string& idir = "") {
     std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_acct.signed_in || g_acct.steamid64 != sid) return;
+    ++g_library_revision;
     for (auto& it : g_items) {
       if (it.app_id == app_id) {
         it.downloading = downloading;
@@ -1698,14 +1751,11 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
     if (g_acct.signed_in) g_acct.status_line = st;
   };
 
-  std::string ref_tok, acc_tok, acct_name, games_dir, title;
-  uint64_t sid = 0;
+  std::string ref_tok, acct_name, games_dir, title;
   {
     std::lock_guard<std::mutex> lk(g_mu);
-    ref_tok = g_refresh_token;
-    acc_tok = g_access_token;
+    if (g_acct.signed_in && g_acct.steamid64 == sid) ref_tok = g_refresh_token;
     acct_name = g_acct.account_name;
-    sid = g_acct.steamid64;
     games_dir = g_games_dir;
     for (const auto& it : g_items) {
       if (it.app_id == app_id) title = it.title;
@@ -1808,6 +1858,7 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         return fail("no supported public Windows depots found in Steam appinfo");
       const auto& main_exe_rel = content.executable;
 
+      steam_download_http depot_http;
       // CDN hosts are shared. License keys, request codes and tokens are
       // resolved for each depot before committing the combined install.
       std::vector<std::string> cdn_hosts;
@@ -2045,7 +2096,8 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
             url += "?token=" +
                    u16to8(uri_escape(u8to16(cdn_tokens[hi])));
           }
-          if (http_get_bytes(url, &manifest_blob, &dl_err)) break;
+          if (depot_http.get(u8to16(url), &manifest_blob, &dl_err, steam_download_cancelled)) break;
+          if (steam_download_cancelled()) return fail("Download cancelled");
           log_line(("steam_dl[" + std::to_string(app_id) + "]: manifest CDN try " +
                     cdn_hosts[hi] + " -> " + dl_err).c_str());
         }
@@ -2127,6 +2179,7 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
 
       size_t preferred_cdn = 0;
       uint64_t done_bytes = 0;
+      auto next_progress_update = std::chrono::steady_clock::now();
       for (size_t depot_idx = 0; depot_idx < downloads.size(); ++depot_idx) {
         const auto& download = downloads[depot_idx];
         const uint32_t depot_id = download.id;
@@ -2169,11 +2222,12 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
                 url += "?token=" +
                        u16to8(uri_escape(u8to16(cdn_tokens[hi])));
               }
-              if (http_get_bytes(url, &enc_chunk, &cerr)) {
+              if (depot_http.get(u8to16(url), &enc_chunk, &cerr, steam_download_cancelled)) {
                 preferred_cdn = hi;
                 got = true;
                 break;
               }
+              if (steam_download_cancelled()) return fail("Download cancelled");
               if (off + 1 == nhosts) Sleep(250);
             }
             if (!got) {
@@ -2223,12 +2277,13 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
               }
               done_bytes += plain_chunk.size();
             }
-            float pct = 0.15f + 0.82f * ((float)done_bytes / (float)total_bytes);
-            if (pct > 0.97f) pct = 0.97f;
-            set_item_state(true, pct,
-                           "downloading " + title + ": " +
-                               format_bytes(done_bytes) + " / " +
-                               format_bytes(total_bytes));
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_progress_update) {
+              next_progress_update = now + std::chrono::milliseconds(100);
+              const float pct = std::min(0.97f, 0.15f + 0.82f * (float(done_bytes) / total_bytes));
+              set_item_state(true, pct, "downloading " + title + ": " +
+                             format_bytes(done_bytes) + " / " + format_bytes(total_bytes));
+            }
           }
           if (fclose(file.release()) != 0) return fail_depot("could not finish depot file: " + f.filename);
         }
@@ -2277,10 +2332,11 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       bool committed;
       {
         std::lock_guard<std::mutex> lock(g_mu);
-        committed = !g_cancel_download &&
+        committed = !g_cancel_download && g_acct.signed_in && g_acct.steamid64 == sid &&
                     (DeleteFileA(pending_path.c_str()) != 0 ||
                      GetLastError() == ERROR_FILE_NOT_FOUND);
         g_install_committed = committed;
+        if (committed) ++g_install_revision;
       }
       if (!committed) return fail("could not finalize the Steam install");
       set_item_state(false, 1.0f, "Ready to Play", true, install_dir);
@@ -2304,11 +2360,11 @@ steam_account_snapshot steam_client_account() {
   return g_acct;
 }
 
-std::vector<steam_library_item> steam_client_items() {
-  std::lock_guard<std::mutex> lock(g_mu);
+static std::vector<steam_library_item> steam_items_locked() {
   auto items = g_items;
   for (auto& item : items) {
-    if (item.app_id == g_active_download && !g_install_committed) {
+    if (item.app_id == g_active_download && !g_install_committed &&
+        g_acct.steamid64 == g_active_download_account) {
       item.downloading = true;
       if (g_cancel_download) item.status_text = "Cancelling download";
     }
@@ -2322,6 +2378,27 @@ std::vector<steam_library_item> steam_client_items() {
     }
   }
   return items;
+}
+
+std::vector<steam_library_item> steam_client_items() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  return steam_items_locked();
+}
+
+bool steam_client_try_dashboard_snapshot(steam_account_snapshot* account,
+                                         steam_social_snapshot* social,
+                                         uint64_t* library_revision,
+                                         std::vector<steam_library_item>* changed_library) {
+  std::unique_lock<std::mutex> lock(g_mu, std::try_to_lock);
+  if (!lock.owns_lock()) return false;
+  *account = g_acct;
+  *social = g_acct.signed_in && g_social_generation == g_account_generation
+      ? g_social : steam_social_snapshot{};
+  if (*library_revision != g_library_revision) {
+    *changed_library = steam_items_locked();
+    *library_revision = g_library_revision;
+  }
+  return true;
 }
 
 namespace {

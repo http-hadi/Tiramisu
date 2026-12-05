@@ -1,6 +1,8 @@
 #include "../src/host/dashboard_motion_editor.h"
 #include "../src/host/dashboard_motion_flow.h"
 #include "../src/host/dashboard_frame.h"
+#include "../src/host/dashboard_presentation.h"
+#include "../src/host/host_log_tail.h"
 #include <cassert>
 #include <filesystem>
 #include <chrono>
@@ -44,6 +46,38 @@ int main() {
   assert(cadence.refresh(1201, 5, false)); // focus change
   assert(!cadence.refresh(1201.10, 5, false));
   assert(cadence.refresh(1201.20, 5, false));
+
+  using clock = std::chrono::steady_clock;
+  using namespace std::chrono_literals;
+  dashboard_present_pacer pacer;
+  const clock::time_point zero{};
+  assert(pacer.deadline(zero, 60) == zero);
+  assert(pacer.deadline(zero + 8ms, 60) == zero + 16'666'666ns);
+  assert(pacer.deadline(zero + 20ms, 60) == zero + 33'333'332ns);
+  assert(pacer.deadline(zero + 80ms, 60) == zero + 80ms);
+  assert(pacer.deadline(zero + 81ms, 60) == zero + 96'666'666ns);
+  assert(pacer.deadline(zero + 90ms, 0) == zero + 90ms);
+  assert(pacer.deadline(zero + 94ms, 30) == zero + 94ms);
+  assert(pacer.deadline(zero + 95ms, 30) == zero + 127'333'333ns);
+
+  dashboard_present_meter meter;
+  assert(!meter.record(zero));
+  for (int i = 1; i <= 58; ++i) assert(!meter.record(zero + 16ms * i));
+  const auto frame_sample = meter.record(zero + 1s);
+  assert(frame_sample && frame_sample->fps == 59 && frame_sample->p95_ms == 16);
+  assert(frame_sample->worst_ms == 72 && frame_sample->over_50ms == 1);
+  meter.pause();
+  assert(!meter.record(zero + 5min));
+  assert(!meter.record(zero + 5min + 16ms));
+
+  const std::deque<std::string> log_lines{"oldest", "middle", "newest"};
+  char tail[80];
+  copy_recent_log(log_lines, tail, sizeof(tail), 2);
+  assert(std::string(tail) == "middle\nnewest\n");
+  copy_recent_log(log_lines, tail, 8, log_lines.size());
+  assert(std::string(tail) == "newest\n");
+  copy_recent_log(log_lines, tail, 5, log_lines.size());
+  assert(std::string(tail) == "newe");
 
   auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
   auto temp =
@@ -109,5 +143,5 @@ int main() {
            std::abs(cell.y) < 4);
   std::filesystem::remove_all(temp);
   std::cout << "20 backgrounds, 20 flags, draft/cancel/apply, preset persistence, invalid file, "
-               "reduced motion, spring, fluid, Xbox background budgets and cadence passed\n";
+               "reduced motion, spring, fluid, Xbox background budgets, present pacing and log tail passed\n";
 }
