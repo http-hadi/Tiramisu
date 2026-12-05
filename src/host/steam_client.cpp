@@ -1743,103 +1743,66 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
       set_item_state(true, 0.06f, "steam: fetching Windows depot list…");
 
       auto fetch_appinfo_once = [&](uint32_t info_app, uint64_t pics_token,
-                                    bool* out_missing_token) -> std::string {
-        if (out_missing_token) *out_missing_token = false;
-        std::string appinfo_vdf;
+                                    pics_app_info_reply* out) {
         pb_writer app_msg;
         app_msg.write_uint32(1, info_app);
         if (pics_token != 0) app_msg.write_uint64(2, pics_token);
         pb_writer req;
-        // ClientPICSProductInfoRequest: field 2 is `apps` (field 1 is
-        // `packages` per SteamKit's CMsgClientPICSProductInfoRequest).
         req.write_bytes(2, app_msg.buf.data(), app_msg.buf.size());
-        // SteamKit sets SourceJobID on PICS requests; without it the CM
-        // answers with the appid in unknown_appids instead of appinfo.
-        const uint64_t pjob = cm->job_seq++;
-        cm->send_proto(8903 /* ClientPICSProductInfoRequest */, {}, req, pjob);
+        req.write_uint32(7, 1);  // single_response
+        const uint64_t job = cm->job_seq++;
+        if (!cm->send_proto(8903 /* ClientPICSProductInfoRequest */, {}, req, job))
+          return false;
 
-        std::vector<uint8_t> resp;
-        if (!cm->recv_emsg(8904 /* ClientPICSProductInfoResponse */, &resp, 12000, pjob)) {
-          return {};
-        }
-        pb_reader rr{resp.data(), resp.size()};
-        uint32_t f, wt;
-        while (rr.next(&f, &wt)) {
-          if (f == 1 && wt == 2) {
-            const uint8_t* ap = nullptr;
-            size_t al = 0;
-            rr.read_bytes(&ap, &al);
-            pb_reader ar{ap, al};
-            uint32_t af, awt;
-            while (ar.next(&af, &awt)) {
-              if (af == 3 && awt == 0) {
-                uint64_t mt = 0;
-                if (ar.read_varint(&mt) && mt != 0 && out_missing_token)
-                  *out_missing_token = true;
-              } else if ((af == 5 || af == 6) && awt == 2) {
-                const uint8_t* bv = nullptr;
-                size_t bl = 0;
-                ar.read_bytes(&bv, &bl);
-                appinfo_vdf.assign((const char*)bv, bl);
-              } else {
-                ar.skip(awt);
-              }
-            }
-          } else {
-            rr.skip(wt);
-          }
-        }
-        return appinfo_vdf;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+        do {
+          const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+              deadline - std::chrono::steady_clock::now()).count();
+          if (remaining <= 0 || steam_download_cancelled()) return false;
+          std::vector<uint8_t> response;
+          if (!cm->recv_emsg(8904 /* ClientPICSProductInfoResponse */, &response,
+                             static_cast<int>(remaining), job) ||
+              !parse_pics_app_info(response, info_app, out)) return false;
+        } while (out->response_pending && out->buffer.empty() && !out->missing_token);
+        return true;
       };
 
-      auto fetch_appinfo = [&](uint32_t info_app) -> std::string {
-        bool missing_tok = false;
-        std::string vdf = fetch_appinfo_once(info_app, 0, &missing_tok);
-        if (missing_tok) {
-          pb_writer treq;
-          treq.write_uint32(2, info_app);  // appids
-          const uint64_t tjob = cm->job_seq++;
-          cm->send_proto(8905 /* ClientPICSAccessTokenRequest */, {}, treq, tjob);
-          std::vector<uint8_t> tresp;
-          if (cm->recv_emsg(8906 /* ClientPICSAccessTokenResponse */, &tresp, 12000, tjob)) {
-            uint64_t tok = 0;
-            pb_reader tr{tresp.data(), tresp.size()};
-            uint32_t tf = 0, twt = 0;
-            while (tr.next(&tf, &twt)) {
-              if (tf == 2 && twt == 2) {  // app_access_tokens
-                const uint8_t* ep = nullptr;
-                size_t el = 0;
-                tr.read_bytes(&ep, &el);
-                pb_reader er{ep, el};
-                uint32_t ef = 0, ewt = 0;
-                uint32_t aid = 0;
-                uint64_t atok = 0;
-                while (er.next(&ef, &ewt)) {
-                  if (ef == 1 && ewt == 0) {
-                    uint64_t v = 0;
-                    if (er.read_varint(&v)) aid = (uint32_t)v;
-                  } else if (ef == 2 && ewt == 0) {
-                    er.read_varint(&atok);
-                  } else {
-                    er.skip(ewt);
-                  }
-                }
-                if (aid == info_app && atok != 0) tok = atok;
-              } else {
-                tr.skip(twt);
-              }
-            }
-            if (tok != 0) {
-              std::string tvdf = fetch_appinfo_once(info_app, tok, nullptr);
-              if (!tvdf.empty()) vdf = std::move(tvdf);
-            }
+      auto fetch_appinfo = [&](uint32_t info_app, std::string* error) -> std::string {
+        pics_app_info_reply info;
+        if (!fetch_appinfo_once(info_app, 0, &info)) {
+          *error = "could not read Steam app information for app " + std::to_string(info_app);
+          return {};
+        }
+        if (info.missing_token) {
+          pb_writer request;
+          request.write_uint32(2, info_app);  // appids
+          const uint64_t job = cm->job_seq++;
+          std::vector<uint8_t> response;
+          if (!cm->send_proto(8905 /* ClientPICSAccessTokenRequest */, {}, request, job) ||
+              !cm->recv_emsg(8906 /* ClientPICSAccessTokenResponse */, &response, 12000, job)) {
+            *error = "Steam app token request failed for app " + std::to_string(info_app);
+            return {};
+          }
+          const uint64_t token = parse_pics_app_access_token(response, info_app);
+          if (!token) {
+            *error = "Steam did not grant app metadata access for app " + std::to_string(info_app);
+            return {};
+          }
+          if (!fetch_appinfo_once(info_app, token, &info) || info.missing_token) {
+            *error = "Steam app information retry failed for app " + std::to_string(info_app);
+            return {};
           }
         }
-        return vdf;
+        if (info.buffer.empty())
+          *error = "Steam returned no app information for app " + std::to_string(info_app);
+        return std::move(info.buffer);
       };
 
       std::unordered_map<uint32_t, std::string> appinfo;
-      appinfo.emplace(app_id, fetch_appinfo(app_id));
+      std::string appinfo_error;
+      auto base_appinfo = fetch_appinfo(app_id, &appinfo_error);
+      if (base_appinfo.empty()) return fail(appinfo_error);
+      appinfo.emplace(app_id, std::move(base_appinfo));
       trt_steam_app_content content;
       if (!trt_steam_parse_app_content(appinfo.at(app_id), &content))
         return fail("no supported public Windows depots found in Steam appinfo");
@@ -1978,8 +1941,11 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
           manifest_app = source;
           if (depot.manifest) break;
           auto cached = appinfo.find(source);
-          if (cached == appinfo.end())
-            cached = appinfo.emplace(source, fetch_appinfo(source)).first;
+          if (cached == appinfo.end()) {
+            auto shared_appinfo = fetch_appinfo(source, &appinfo_error);
+            if (shared_appinfo.empty()) return fail_depot(appinfo_error);
+            cached = appinfo.emplace(source, std::move(shared_appinfo)).first;
+          }
           trt_steam_depot resolved;
           if (!trt_steam_find_public_depot(cached->second, depot_id, &resolved))
             return fail_depot("shared depot public manifest not found");
@@ -2058,7 +2024,7 @@ static void start_steam_download(uint32_t app_id, std::function<void()> on_compl
         }
 
         log_line(("steam_dl[" + std::to_string(app_id) +
-                  "]: manifest_code=" + std::to_string(manifest_code) +
+                  "]: manifest code " + (manifest_code ? "received" : "unavailable") +
                   " cdn=" + (cdn_hosts.empty() ? "none" : cdn_hosts[0])).c_str());
 
         log_line(("steam_dl[" + std::to_string(app_id) +

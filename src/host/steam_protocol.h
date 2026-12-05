@@ -424,6 +424,85 @@ struct pb_reader {
   }
 };
 
+// CMsgClientPICSAccessTokenResponse exposes app tokens in field 3. Fields
+// 1 and 2 are reserved for package results, which are a different namespace.
+inline uint64_t parse_pics_app_access_token(const std::vector<uint8_t>& body,
+                                           uint32_t requested_app) {
+  pb_reader response{body.data(), body.size()};
+  uint64_t result = 0;
+  while (response.pos < response.len) {
+    uint32_t field, wire;
+    if (!response.next(&field, &wire)) return 0;
+    if (field != 3 || wire != 2) {
+      if (!response.skip(wire)) return 0;
+      continue;
+    }
+    const uint8_t* data;
+    size_t size;
+    if (!response.read_bytes(&data, &size)) return 0;
+    pb_reader app{data, size};
+    uint64_t id = 0, token = 0;
+    while (app.pos < app.len) {
+      if (!app.next(&field, &wire)) return 0;
+      if (wire == 0 && (field == 1 || field == 2)) {
+        if (!app.read_varint(field == 1 ? &id : &token)) return 0;
+      } else if (!app.skip(wire)) {
+        return 0;
+      }
+    }
+    if (id == requested_app) result = token;
+  }
+  return result;
+}
+
+struct pics_app_info_reply {
+  std::string buffer;
+  bool missing_token = false;
+  bool response_pending = false;
+};
+
+inline bool parse_pics_app_info(const std::vector<uint8_t>& body,
+                               uint32_t requested_app, pics_app_info_reply* out) {
+  *out = {};
+  pb_reader response{body.data(), body.size()};
+  while (response.pos < response.len) {
+    uint32_t field, wire;
+    if (!response.next(&field, &wire)) return false;
+    if (field == 6 && wire == 0) {
+      uint64_t pending;
+      if (!response.read_varint(&pending)) return false;
+      out->response_pending = pending != 0;
+      continue;
+    }
+    if (field != 1 || wire != 2) {
+      if (!response.skip(wire)) return false;
+      continue;
+    }
+    const uint8_t* data;
+    size_t size;
+    if (!response.read_bytes(&data, &size)) return false;
+    pb_reader app{data, size};
+    uint64_t id = 0, missing_token = 0;
+    const uint8_t* buffer = nullptr;
+    size_t buffer_size = 0;
+    while (app.pos < app.len) {
+      if (!app.next(&field, &wire)) return false;
+      if (wire == 0 && (field == 1 || field == 3)) {
+        if (!app.read_varint(field == 1 ? &id : &missing_token)) return false;
+      } else if (field == 5 && wire == 2) {
+        if (!app.read_bytes(&buffer, &buffer_size)) return false;
+      } else if (!app.skip(wire)) {
+        return false;
+      }
+    }
+    if (id == requested_app) {
+      out->missing_token = missing_token != 0;
+      if (buffer_size) out->buffer.assign(reinterpret_cast<const char*>(buffer), buffer_size);
+    }
+  }
+  return true;
+}
+
 // ---- CM Packet Framing & Service Response Unwrapping ----
 struct cm_packet_view {
   uint32_t emsg = 0;

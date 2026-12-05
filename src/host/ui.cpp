@@ -3071,7 +3071,9 @@ void draw_steam_screen() {
         const int pct_int = (int)std::lround(dl_pct * 100.0f);
         const std::wstring ptxt =
             is_queued ? L"Queued"
-                      : (L"Downloading " + std::to_wstring(pct_int) + L"%");
+                      : (dl_status_w.empty()
+                             ? L"Downloading " + std::to_wstring(pct_int) + L"%"
+                             : dl_status_w);
         text_out_line(g_f_small, ix, bar_y - sy(24.0f), iw, sy(20.0f),
                       ptxt.c_str(), g_br_stm_blue_hi);
         fill_rrect(ix, bar_y, iw, bar_h, bar_h * 0.5f, g_br_stm_track);
@@ -3079,6 +3081,9 @@ void draw_steam_screen() {
           fill_rrect(ix, bar_y, iw * std::clamp(dl_pct, 0.02f, 1.0f), bar_h,
                      bar_h * 0.5f, g_br_stm_blue);
         }
+      } else if (is_owned && !is_installed && !dl_status_w.empty()) {
+        text_out(g_f_small, ix, l.det_act_y - sy(48.0f), iw, sy(40.0f),
+                 dl_status_w.c_str(), g_br_stm_blue_hi);
       } else if (!is_owned) {
         // Unowned store price line above "Buy on Steam"
         float px_cur = ix;

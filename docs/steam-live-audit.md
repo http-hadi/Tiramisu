@@ -3,6 +3,33 @@
 Date: 2026-12-03
 Scope: End-to-end static + protocol-level audit of Tiramisu's native Xbox UWP Steam stack (`src/host/steam_client.*`, `src/host/steam_install.*`, `src/trt/steam_library.*`, `src/trt/steam_auth.*`, `src/host/ui.cpp`, `src/host/main.cpp`, `src/host/webxfer.cpp`, `src/host/web_upload_page.h`, `src/trt/bridge_steam.cpp`).
 
+## December 5 download follow-up
+
+The downloader already requested a PICS access token when Steam marked an
+app's metadata as protected. It read the response from field 2, which carries
+denied package IDs. App access tokens arrive in field 3. Tiramisu now selects
+the token for the requested App ID, keeps the full 64-bit value and retries
+the app metadata request with it. Product-info parsing checks the App ID and
+uses the documented VDF buffer field before selecting Windows depots.
+[Steam protobuf schema](https://github.com/SteamDatabase/Protobufs/blob/master/steam/steammessages_clientserver_appinfo.proto)
+
+The TV game detail now shows the download stage and leaves the last error
+visible when the job ends. Expected failure messages distinguish an
+unavailable response, an app metadata access denial and a failed retry from
+an app whose metadata has no supported Windows depots.
+
+The offline Steam suite passed all 95 checks across 10,661 runs in 30 seconds.
+The new fixtures cover protected metadata, token selection, denied replies
+and the handoff to the Windows depot planner. The UWP host linked and passed
+its subsystem and export checks.
+
+The signed-in console check is to retry the affected App ID, follow the
+download in the game's Steam detail, and confirm `Ready to Play` after
+installation. If it stops, the detail message and corresponding
+`steam_dl[<appid>]` line identify the failing stage.
+
+## December 3 audit
+
 Legend:
 - **REAL**: Verified sound against Steam wire/protocol behavior, UWP AppContainer constraints, and error-surfacing rules.
 - **SUSPECT**: Works in the happy path or cannot be fully proven without a signed-in console, or contains edge-case / error-reporting gaps.

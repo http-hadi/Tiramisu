@@ -553,6 +553,62 @@ int main() {
           "JWT sub/exp extraction and expiry check");
   }
 
+  printf("steam_protocol: PICS app metadata and access token\n");
+  {
+    using namespace longan;
+    constexpr uint32_t game = 504230;
+    constexpr uint64_t app_token = 0x123456789ABCDEF0ull;
+    pb_writer granted_app, unrelated_app, same_number_package, tokens;
+    granted_app.write_uint32(1, game);
+    granted_app.write_uint64(2, app_token);
+    unrelated_app.write_uint32(1, game + 1);
+    unrelated_app.write_uint64(2, 77);
+    same_number_package.write_uint32(1, game);
+    same_number_package.write_uint64(2, 99);
+    tokens.write_bytes(1, same_number_package.buf.data(), same_number_package.buf.size());
+    tokens.write_uint32(2, game); // denied package IDs
+    tokens.write_bytes(3, unrelated_app.buf.data(), unrelated_app.buf.size());
+    tokens.write_bytes(3, granted_app.buf.data(), granted_app.buf.size());
+    tokens.write_uint32(4, game + 2); // denied app IDs
+    CHECK(parse_pics_app_access_token(tokens.buf, game) == app_token,
+          "protected app uses its field-3 64-bit app token, not a package token");
+    CHECK(parse_pics_app_access_token(tokens.buf, game + 2) == 0,
+          "denied app gets no access token");
+    auto truncated = tokens.buf;
+    truncated.pop_back();
+    CHECK(parse_pics_app_access_token(truncated, game) == 0,
+          "incomplete token reply is rejected");
+
+    pb_writer waiting, protected_info, first_page;
+    waiting.write_uint32(6, 1); // response_pending
+    protected_info.write_uint32(1, game);
+    protected_info.write_uint32(3, 1); // missing_token
+    first_page.write_bytes(1, protected_info.buf.data(), protected_info.buf.size());
+    pics_app_info_reply info;
+    CHECK(parse_pics_app_info(waiting.buf, game, &info) &&
+              info.response_pending && !info.missing_token && info.buffer.empty(),
+          "PICS transport can tell a pending reply from missing metadata");
+    CHECK(parse_pics_app_info(first_page.buf, game, &info) &&
+              info.missing_token && !info.response_pending && info.buffer.empty(),
+          "launcher requests a token only for the matching protected app");
+
+    const std::string vdf = "\"appinfo\"{ \"depots\" { \"504231\" { "
+                            "\"manifests\" { \"public\" { \"gid\" \"42\" } } } } }";
+    pb_writer info_entry, unrelated_info, final_page;
+    info_entry.write_uint32(1, game);
+    info_entry.write_string(5, vdf);  // AppInfo.buffer
+    info_entry.write_uint32(6, 0);   // AppInfo.only_public
+    unrelated_info.write_uint32(1, game + 1);
+    unrelated_info.write_string(5, "wrong app");
+    final_page.write_bytes(1, info_entry.buf.data(), info_entry.buf.size());
+    final_page.write_bytes(1, unrelated_info.buf.data(), unrelated_info.buf.size());
+    trt_steam_app_content depot_plan;
+    CHECK(parse_pics_app_info(final_page.buf, game, &info) && !info.missing_token &&
+              info.buffer == vdf && trt_steam_parse_app_content(info.buffer, &depot_plan) &&
+              depot_plan.depots.size() == 1 && depot_plan.depots[0].manifest == 42,
+          "protected app metadata reaches the Windows depot planner");
+  }
+
   printf("steam_protocol: manifest parsing, adler32, CDN selection\n");
   {
     using namespace longan;
