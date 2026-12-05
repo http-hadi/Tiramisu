@@ -756,6 +756,18 @@ i32 TRT_GUEST_ABI uxt_GetThemePartSize(void*, void*, int, int, const void*, int,
   return E_NOTIMPL_;
 }
 u32 TRT_GUEST_ABI uxt_GetThemeSysColor(void*, int) { return 0; }
+// Immersive color ordinals (#95/#96/#98/#104/#136): shell components built
+// against the undocumented uxtheme exports resolve these by ordinal. No
+// immersive color set exists in the sandbox; report the default set.
+u32 TRT_GUEST_ABI uxt_GetImmersiveColorFromColorSetEx(u32, u32, int, int) {
+  return 0;
+}
+u32 TRT_GUEST_ABI uxt_GetImmersiveColorTypeFromName(const u16*) {
+  return 0xFFFFFFFFu;
+}
+int TRT_GUEST_ABI uxt_GetImmersiveUserColorSetPreference(int, int) { return 0; }
+void TRT_GUEST_ABI uxt_RefreshImmersiveColorPolicyState(void) {}
+void TRT_GUEST_ABI uxt_FlushMenuThemes(void) {}
 int TRT_GUEST_ABI uxt_IsThemePartDefined(void*, int, int) { return 0; }
 int TRT_GUEST_ABI uxt_IsThemeBackgroundPartiallyTransparent(void*, int, int) {
   return 0;
@@ -2471,6 +2483,87 @@ static u32 TRT_GUEST_ABI bth_BluetoothSdpGetContainerElementData(const void*, u3
   return 259u;  // ERROR_NO_MORE_ITEMS
 }
 
+// bluetoothapis.dll (Bluetooth LE GATT): no LE radio exists in the sandbox,
+// so every GATT call reports not-implemented and zero objects, which is the
+// same answer a PC with no Bluetooth LE device gives callers that probe.
+static i32 TRT_GUEST_ABI btle_BluetoothGATTGetServices(void*, u16, void*,
+                                                       u16* count, u32) {
+  if (count) *count = 0;
+  return E_NOTIMPL_;
+}
+static i32 TRT_GUEST_ABI btle_BluetoothGATTGetCharacteristics(void*, void*, u16,
+                                                              void*,
+                                                              u16* count, u32) {
+  if (count) *count = 0;
+  return E_NOTIMPL_;
+}
+static i32 TRT_GUEST_ABI btle_BluetoothGATTGetDescriptors(void*, void*, u16,
+                                                          void*, u16* count,
+                                                          u32) {
+  if (count) *count = 0;
+  return E_NOTIMPL_;
+}
+static i32 TRT_GUEST_ABI btle_BluetoothGATTGetCharacteristicValue(void*, void*,
+                                                                  u32, void*,
+                                                                  u32*, u32) {
+  return E_NOTIMPL_;
+}
+static i32 TRT_GUEST_ABI btle_BluetoothGATTSetCharacteristicValue(void*, void*,
+                                                                  void*, u32) {
+  return E_NOTIMPL_;
+}
+static i32 TRT_GUEST_ABI btle_BluetoothGATTSetDescriptorValue(void*, void*,
+                                                              void*, void*,
+                                                              u32) {
+  return E_NOTIMPL_;
+}
+static i32 TRT_GUEST_ABI btle_BluetoothGATTRegisterEvent(void*, int, void*,
+                                                         void*, void*,
+                                                         void** out) {
+  if (out) *out = nullptr;
+  return E_NOTIMPL_;
+}
+static i32 TRT_GUEST_ABI btle_BluetoothGATTUnregisterEvent(void*, u32) {
+  return E_NOTIMPL_;
+}
+
+// ndfapi.dll (Network Diagnostics Framework): CEF-based helpers statically
+// import these; diagnosis is unavailable in the sandbox.
+static i32 TRT_GUEST_ABI ndf_NdfCloseIncident(void*) { return E_NOTIMPL_; }
+static i32 TRT_GUEST_ABI ndf_NdfCreateWebIncident(const u16*, void** out) {
+  if (out) *out = nullptr;
+  return E_NOTIMPL_;
+}
+static i32 TRT_GUEST_ABI ndf_NdfExecuteDiagnosis(void*, void*) {
+  return E_NOTIMPL_;
+}
+
+// wintab32.dll (Wacom tablet API): the module must LOAD - launchers that
+// probe for a tablet can treat a failed load as fatal. No tablet exists, so
+// every entry point reports none, like a PC with no tablet driver active.
+static u32 TRT_GUEST_ABI wt_WTInfoA(u32, u32, void*) { return 0; }
+static u32 TRT_GUEST_ABI wt_WTInfoW(u32, u32, void*) { return 0; }
+static void* TRT_GUEST_ABI wt_WTOpenA(void*, void*, int) { return nullptr; }
+static void* TRT_GUEST_ABI wt_WTOpenW(void*, void*, int) { return nullptr; }
+static int TRT_GUEST_ABI wt_WTClose(void*) { return 0; }
+static int TRT_GUEST_ABI wt_WTPacketsGet(void*, int, void*) { return 0; }
+static int TRT_GUEST_ABI wt_WTPacket(void*, u32, void*) { return 0; }
+static int TRT_GUEST_ABI wt_WTEnable(void*, int) { return 0; }
+static int TRT_GUEST_ABI wt_WTOverlap(void*, int) { return 0; }
+static int TRT_GUEST_ABI wt_WTGetA(void*, void*) { return 0; }
+static int TRT_GUEST_ABI wt_WTGetW(void*, void*) { return 0; }
+static int TRT_GUEST_ABI wt_WTPacketsPeek(void*, int, void*) { return 0; }
+static int TRT_GUEST_ABI wt_WTDataGet(void*, u32, u32, int, void*, void*) {
+  return 0;
+}
+static int TRT_GUEST_ABI wt_WTDataPeek(void*, u32, u32, int, void*, void*) {
+  return 0;
+}
+static int TRT_GUEST_ABI wt_WTQueueSizeGet(void*) { return 0; }
+static int TRT_GUEST_ABI wt_WTQueueSizeSet(void*, int) { return 0; }
+static void* TRT_GUEST_ABI wt_WTMgrOpen(void*, u32) { return nullptr; }
+static int TRT_GUEST_ABI wt_WTMgrClose(void*) { return 0; }
+
 // libcef.dll C API (for Chromium Embedded Framework hosts; native 64-bit layout;
 // PE32 calls intercept in x86_bridge for 32-bit cef_string layout safety)
 struct cef_str64 { u16* str; size_t len; void (*dtor)(u16*); };
@@ -2769,6 +2862,13 @@ extern "C" int trt_bridge_register_sys_extras(void) {
       {"GetWindowTheme", (void*)&uxt_GetWindowTheme},
       {"DrawThemeParentBackground", (void*)&uxt_DrawThemeParentBackground},
       {"GetThemeBackgroundContentRect", (void*)&uxt_GetThemeBackgroundContentRect},
+      {"#95", (void*)&uxt_GetImmersiveColorFromColorSetEx},
+      {"#96", (void*)&uxt_GetImmersiveColorTypeFromName},
+      {"#98", (void*)&uxt_GetImmersiveUserColorSetPreference},
+      {"#104", (void*)&uxt_RefreshImmersiveColorPolicyState},
+      {"#132", (void*)&uxt_ShouldAppsUseDarkMode},
+      {"#135", (void*)&uxt_SetPreferredAppMode},
+      {"#136", (void*)&uxt_FlushMenuThemes},
   };
   trt_module_register("uxtheme.dll", TRT_ROUTE_BUILTIN, k_uxtheme,
                       (int)(sizeof(k_uxtheme) / sizeof(k_uxtheme[0])));
@@ -3114,6 +3214,55 @@ extern "C" int trt_bridge_register_sys_extras(void) {
                       (int)(sizeof(k_bthprops) / sizeof(k_bthprops[0])));
   trt_module_register("bthprops.dll", TRT_ROUTE_BUILTIN, k_bthprops,
                       (int)(sizeof(k_bthprops) / sizeof(k_bthprops[0])));
+
+  static const trt_named_fn k_bluetoothapis[] = {
+      {"BluetoothGATTGetServices", (void*)&btle_BluetoothGATTGetServices},
+      {"BluetoothGATTGetCharacteristics",
+       (void*)&btle_BluetoothGATTGetCharacteristics},
+      {"BluetoothGATTGetDescriptors", (void*)&btle_BluetoothGATTGetDescriptors},
+      {"BluetoothGATTGetCharacteristicValue",
+       (void*)&btle_BluetoothGATTGetCharacteristicValue},
+      {"BluetoothGATTSetCharacteristicValue",
+       (void*)&btle_BluetoothGATTSetCharacteristicValue},
+      {"BluetoothGATTSetDescriptorValue",
+       (void*)&btle_BluetoothGATTSetDescriptorValue},
+      {"BluetoothGATTRegisterEvent", (void*)&btle_BluetoothGATTRegisterEvent},
+      {"BluetoothGATTUnregisterEvent",
+       (void*)&btle_BluetoothGATTUnregisterEvent},
+  };
+  trt_module_register("bluetoothapis.dll", TRT_ROUTE_BUILTIN, k_bluetoothapis,
+                      (int)(sizeof(k_bluetoothapis) / sizeof(k_bluetoothapis[0])));
+
+  static const trt_named_fn k_ndfapi[] = {
+      {"NdfCloseIncident", (void*)&ndf_NdfCloseIncident},
+      {"NdfCreateWebIncident", (void*)&ndf_NdfCreateWebIncident},
+      {"NdfExecuteDiagnosis", (void*)&ndf_NdfExecuteDiagnosis},
+  };
+  trt_module_register("ndfapi.dll", TRT_ROUTE_BUILTIN, k_ndfapi,
+                      (int)(sizeof(k_ndfapi) / sizeof(k_ndfapi[0])));
+
+  static const trt_named_fn k_wintab32[] = {
+      {"WTInfoA", (void*)&wt_WTInfoA},
+      {"WTInfoW", (void*)&wt_WTInfoW},
+      {"WTOpenA", (void*)&wt_WTOpenA},
+      {"WTOpenW", (void*)&wt_WTOpenW},
+      {"WTClose", (void*)&wt_WTClose},
+      {"WTPacketsGet", (void*)&wt_WTPacketsGet},
+      {"WTPacket", (void*)&wt_WTPacket},
+      {"WTEnable", (void*)&wt_WTEnable},
+      {"WTOverlap", (void*)&wt_WTOverlap},
+      {"WTGetA", (void*)&wt_WTGetA},
+      {"WTGetW", (void*)&wt_WTGetW},
+      {"WTPacketsPeek", (void*)&wt_WTPacketsPeek},
+      {"WTDataGet", (void*)&wt_WTDataGet},
+      {"WTDataPeek", (void*)&wt_WTDataPeek},
+      {"WTQueueSizeGet", (void*)&wt_WTQueueSizeGet},
+      {"WTQueueSizeSet", (void*)&wt_WTQueueSizeSet},
+      {"WTMgrOpen", (void*)&wt_WTMgrOpen},
+      {"WTMgrClose", (void*)&wt_WTMgrClose},
+  };
+  trt_module_register("wintab32.dll", TRT_ROUTE_BUILTIN, k_wintab32,
+                      (int)(sizeof(k_wintab32) / sizeof(k_wintab32[0])));
 
   static const trt_named_fn k_libcef[] = {
       {"cef_string_utf16_clear", (void*)&cef_string_utf16_clear_fn},

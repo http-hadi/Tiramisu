@@ -256,6 +256,12 @@ static constexpr u32 GL_TEXTURE_1D_V = 0x0DE0;
 [[maybe_unused]] static constexpr u32 GL_POSITION_V = 0x1203;
 [[maybe_unused]] static constexpr u32 GL_LIGHT0_V = 0x4000;
 [[maybe_unused]] static constexpr u32 GL_LIGHT_MODEL_AMBIENT_V = 0x0B53;
+static constexpr u32 GL_TEXTURE_ENV_V = 0x2300;
+static constexpr u32 GL_TEXTURE_ENV_MODE_V = 0x2200;
+static constexpr u32 GL_MODULATE_V = 0x2100;
+static constexpr u32 GL_TEXTURE_GEN_MODE_V = 0x2500;
+static constexpr u32 GL_EYE_LINEAR_V = 0x2400;
+static constexpr u32 GL_S_V = 0x2000;
 
 [[maybe_unused]] static constexpr u32 GL_SYNC_GPU_COMMANDS_COMPLETE_V = 0x9117;
 [[maybe_unused]] static constexpr u32 GL_ALREADY_SIGNALED_V = 0x911A;
@@ -615,6 +621,13 @@ struct wgl_ctx {
   float light0_amb[4] = {0, 0, 0, 1};
   float mat_diffuse[4] = {0.8f, 0.8f, 0.8f, 1.0f};
   float mat_ambient[4] = {0.2f, 0.2f, 0.2f, 1.0f};
+  int texgen_mode[4] = {GL_EYE_LINEAR_V, GL_EYE_LINEAR_V, GL_EYE_LINEAR_V,
+                        GL_EYE_LINEAR_V};
+  int texenv_mode[8] = {GL_MODULATE_V, GL_MODULATE_V, GL_MODULATE_V,
+                        GL_MODULATE_V, GL_MODULATE_V, GL_MODULATE_V,
+                        GL_MODULATE_V, GL_MODULATE_V};
+  int color_material_face = 0x0408;   // GL_FRONT_AND_BACK
+  int color_material_mode = 0x1602;   // GL_AMBIENT_AND_DIFFUSE
   int unpack_row_len = 0, unpack_skip_rows = 0, unpack_skip_pixels = 0, unpack_align = 4;
   int swap_interval = 1;
 
@@ -2072,6 +2085,41 @@ void TRT_GUEST_ABI trt_glMaterialfv(u32, u32 pname, const float* params) {
   if (pname == GL_DIFFUSE_V) memcpy(c->mat_diffuse, params, 16);
   else if (pname == GL_AMBIENT_V) memcpy(c->mat_ambient, params, 16);
 }
+// Scalar fixed-function variants delegate to the vector forms with a full
+// 4-component buffer so the vector paths never read past the value.
+void TRT_GUEST_ABI trt_glLightf(u32 light, u32 pname, float param) {
+  float v[4] = {param, 0.0f, 0.0f, 1.0f};
+  trt_glLightfv(light, pname, v);
+}
+void TRT_GUEST_ABI trt_glLightModelf(u32 pname, float param) {
+  float v[4] = {param, 0.0f, 0.0f, 1.0f};
+  trt_glLightModelfv(pname, v);
+}
+void TRT_GUEST_ABI trt_glLightModeli(u32 pname, int param) {
+  trt_glLightModelf(pname, (float)param);
+}
+void TRT_GUEST_ABI trt_glMaterialf(u32 face, u32 pname, float param) {
+  float v[4] = {param, 0.0f, 0.0f, 1.0f};
+  trt_glMaterialfv(face, pname, v);
+}
+void TRT_GUEST_ABI trt_glTexGeni(u32 coord, u32 pname, int param) {
+  if (pname != GL_TEXTURE_GEN_MODE_V || coord < GL_S_V || coord > GL_S_V + 3)
+    return;
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  c->texgen_mode[coord - GL_S_V] = param;
+}
+void TRT_GUEST_ABI trt_glTexGenfv(u32 coord, u32 pname, const float* params) {
+  if (params) trt_glTexGeni(coord, pname, (int)params[0]);
+}
+void TRT_GUEST_ABI trt_glColorMaterial(u32 face, u32 mode) {
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  c->color_material_face = (int)face;
+  c->color_material_mode = (int)mode;
+}
 
 void TRT_GUEST_ABI trt_glReadPixels(int x, int y, int w, int h, u32 fmt,
                                     u32 type, void* pixels) {
@@ -2775,8 +2823,19 @@ void TRT_GUEST_ABI trt_glTexParameteri(u32 target, u32 pname, int param) {
 void TRT_GUEST_ABI trt_glTexParameterf(u32 t, u32 p, float v) { trt_glTexParameteri(t, p, (int)v); }
 void TRT_GUEST_ABI trt_glTexParameteriv(u32 t, u32 p, const int* v) { if (v) trt_glTexParameteri(t, p, *v); }
 void TRT_GUEST_ABI trt_glTexParameterfv(u32 t, u32 p, const float* v) { if (v) trt_glTexParameteri(t, p, (int)*v); }
-void TRT_GUEST_ABI trt_glTexEnvi(u32, u32, int) {}
-void TRT_GUEST_ABI trt_glTexEnvf(u32, u32, float) {}
+void TRT_GUEST_ABI trt_glTexEnvi(u32 target, u32 pname, int param) {
+  if (target != GL_TEXTURE_ENV_V || pname != GL_TEXTURE_ENV_MODE_V) return;
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  c->texenv_mode[std::min(c->active_tex_unit, 7u)] = param;
+}
+void TRT_GUEST_ABI trt_glTexEnvf(u32 target, u32 pname, float param) {
+  trt_glTexEnvi(target, pname, (int)param);
+}
+void TRT_GUEST_ABI trt_glTexEnvfv(u32 target, u32 pname, const float* params) {
+  if (params) trt_glTexEnvi(target, pname, (int)params[0]);
+}
 void TRT_GUEST_ABI trt_glGetTexParameteriv(u32 target, u32 pname, int* params) {
   if (!params) return;
   std::lock_guard<std::mutex> lk(g_gl_mu);
@@ -3799,8 +3858,12 @@ const gl_proc_entry k_all_gl_procs[] = {
     {"glFogi", (void*)&trt_glFogi},
     {"glFogfv", (void*)&trt_glFogfv},
     {"glLightfv", (void*)&trt_glLightfv},
+    {"glLightf", (void*)&trt_glLightf},
     {"glLightModelfv", (void*)&trt_glLightModelfv},
+    {"glLightModelf", (void*)&trt_glLightModelf},
+    {"glLightModeli", (void*)&trt_glLightModeli},
     {"glMaterialfv", (void*)&trt_glMaterialfv},
+    {"glMaterialf", (void*)&trt_glMaterialf},
     {"glReadPixels", (void*)&trt_glReadPixels},
     {"glHint", (void*)&trt_glHint},
     {"glFinish", (void*)&trt_glFinish},
@@ -3910,6 +3973,10 @@ const gl_proc_entry k_all_gl_procs[] = {
     {"glTexParameterfv", (void*)&trt_glTexParameterfv},
     {"glTexEnvi", (void*)&trt_glTexEnvi},
     {"glTexEnvf", (void*)&trt_glTexEnvf},
+    {"glTexEnvfv", (void*)&trt_glTexEnvfv},
+    {"glTexGeni", (void*)&trt_glTexGeni},
+    {"glTexGenfv", (void*)&trt_glTexGenfv},
+    {"glColorMaterial", (void*)&trt_glColorMaterial},
     {"glGetTexParameteriv", (void*)&trt_glGetTexParameteriv},
     {"glGetTexLevelParameteriv", (void*)&trt_glGetTexLevelParameteriv},
     {"glCopyTexImage2D", (void*)&trt_glCopyTexImage2D},

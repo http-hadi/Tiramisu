@@ -157,6 +157,14 @@ int TRT_GUEST_ABI imm_ImmDisableIME(u32 idThread) {
   return 1;
 }
 
+// ImmDisableTextFrameService: no Text Services Framework exists on the
+// console; CEF helpers import this to opt their threads out of TSF, which is
+// already the effective state, so report success.
+int TRT_GUEST_ABI imm_ImmDisableTextFrameService(u32 idThread) {
+  (void)idThread;
+  return 1;
+}
+
 void* TRT_GUEST_ABI imm_ImmGetDefaultIMEWnd(void* hwnd) {
   (void)hwnd;
   return nullptr;
@@ -209,6 +217,7 @@ int trt_bridge_register_imm32(void) {
       {"ImmGetVirtualKey", (void*)&imm_ImmGetVirtualKey},
       {"ImmIsIME", (void*)&imm_ImmIsIME},
       {"ImmDisableIME", (void*)&imm_ImmDisableIME},
+      {"ImmDisableTextFrameService", (void*)&imm_ImmDisableTextFrameService},
       {"ImmGetDefaultIMEWnd", (void*)&imm_ImmGetDefaultIMEWnd},
       {"ImmGetIMEFileNameA", (void*)&imm_ImmGetIMEFileNameA},
   };

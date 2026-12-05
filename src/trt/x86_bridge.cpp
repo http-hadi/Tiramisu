@@ -90,6 +90,24 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
         }
         return 0;
     }
+    if (nargs == 3 && mod_eq(module, "opengl32") &&
+        sym_eq(symbol, "glTexGenfv")) {
+        if (ctx->mem.base && x86_nt_span(ctx, args[2], sizeof(float))) {
+            using fn_type = void (TRT_BRIDGE_ABI *)(uint32_t, uint32_t, const float*);
+            reinterpret_cast<fn_type>(fn)(args[0], args[1],
+                reinterpret_cast<const float*>(ctx->mem.base + args[2]));
+        }
+        return 0;
+    }
+    if (nargs == 3 && mod_eq(module, "opengl32") &&
+        sym_eq(symbol, "glTexEnvfv")) {
+        if (ctx->mem.base && x86_nt_span(ctx, args[2], sizeof(float))) {
+            using fn_type = void (TRT_BRIDGE_ABI *)(uint32_t, uint32_t, const float*);
+            reinterpret_cast<fn_type>(fn)(args[0], args[1],
+                reinterpret_cast<const float*>(ctx->mem.base + args[2]));
+        }
+        return 0;
+    }
 
     // Widen every argument to 64 bits. On both Win64 and SysV x64 an integer
     // argument narrower than 64 bits occupies the low bits of its register
@@ -1075,6 +1093,10 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"opengl32","glGetFramebufferAttachmentParameteriv",4},
         {"opengl32","glGetFramebufferAttachmentParameterivEXT",4},
         {"opengl32","glGetTexParameteriv",3},
+        {"opengl32","glLightf",3},{"opengl32","glLightModelf",2},
+        {"opengl32","glLightModeli",2},{"opengl32","glMaterialf",3},
+        {"opengl32","glTexGeni",3},{"opengl32","glTexGenfv",3},
+        {"opengl32","glTexEnvfv",3},{"opengl32","glColorMaterial",2},
         {"opengl32","glDebugMessageCallbackARB",2},
         // dstorage / dstoragecore
         {"dstorage","DStorageGetFactory",2},
@@ -1370,6 +1392,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"imm32","ImmGetCompositionStringW",4},
         {"imm32","ImmReleaseContext",2},
         {"imm32","ImmGetContext",1},
+        {"imm32","ImmDisableTextFrameService",1},
         {"imm32","ImmGetProperty",2},
         {"imm32","ImmSetCandidateWindow",2},
         {"imm32","ImmSetCompositionFontA",2},{"imm32","ImmSetCompositionFontW",2},
@@ -1806,6 +1829,9 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"uxtheme","OpenThemeData",2},{"uxtheme","OpenThemeDataEx",3},
         {"uxtheme","OpenThemeDataForDpi",3},{"uxtheme","SetPreferredAppMode",1},
         {"uxtheme","SetWindowTheme",3},{"uxtheme","ShouldAppsUseDarkMode",0},
+        {"uxtheme","#95",4},{"uxtheme","#96",1},{"uxtheme","#98",2},
+        {"uxtheme","#104",0},{"uxtheme","#132",0},{"uxtheme","#135",1},
+        {"uxtheme","#136",0},
         // d3d12 / d3d12core
         {"d3d12","D3D12CoreCreateLayeredDevice",5},{"d3d12","D3D12CoreGetLayeredDeviceSize",2},
         {"d3d12","D3D12CoreRegisterLayers",2},{"d3d12","D3D12CreateRootSignatureDeserializer",4},
@@ -2320,6 +2346,25 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"bthprops","BluetoothEnableDiscovery",2},{"bthprops","BluetoothEnableIncomingConnections",2},
         {"bthprops","BluetoothIsConnectable",1},{"bthprops","BluetoothSdpGetAttributeValue",4},
         {"bthprops","BluetoothSdpGetContainerElementData",4},
+        {"bluetoothapis","BluetoothGATTGetServices",5},
+        {"bluetoothapis","BluetoothGATTGetCharacteristics",6},
+        {"bluetoothapis","BluetoothGATTGetDescriptors",6},
+        {"bluetoothapis","BluetoothGATTGetCharacteristicValue",6},
+        {"bluetoothapis","BluetoothGATTSetCharacteristicValue",4},
+        {"bluetoothapis","BluetoothGATTSetDescriptorValue",5},
+        {"bluetoothapis","BluetoothGATTRegisterEvent",6},
+        {"bluetoothapis","BluetoothGATTUnregisterEvent",2},
+        {"ndfapi","NdfCloseIncident",1},{"ndfapi","NdfCreateWebIncident",2},
+        {"ndfapi","NdfExecuteDiagnosis",2},
+        {"wintab32","WTInfoA",3},{"wintab32","WTInfoW",3},
+        {"wintab32","WTOpenA",3},{"wintab32","WTOpenW",3},
+        {"wintab32","WTClose",1},{"wintab32","WTPacketsGet",3},
+        {"wintab32","WTPacket",3},{"wintab32","WTEnable",2},
+        {"wintab32","WTOverlap",2},{"wintab32","WTGetA",2},
+        {"wintab32","WTGetW",2},{"wintab32","WTPacketsPeek",3},
+        {"wintab32","WTDataGet",6},{"wintab32","WTDataPeek",6},
+        {"wintab32","WTQueueSizeGet",1},{"wintab32","WTQueueSizeSet",2},
+        {"wintab32","WTMgrOpen",2},{"wintab32","WTMgrClose",1},
         {"shlwapi","StrFormatKBSizeA",4},{"shlwapi","StrFormatKBSizeW",4},
         {"winspool","GetJobA",6},{"winspool","GetJobW",6},
         {"winmm","mciSendStringA",4},{"winmm","PlaySoundA",3},

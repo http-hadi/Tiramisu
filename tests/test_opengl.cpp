@@ -339,6 +339,72 @@ int main(int argc, char** argv) {
       CHECK(value == clamp_to_edge, "query returns to default state when the bound texture is deleted");
     }
 
+    // Blameless fixed-function set: scalar light/material variants, texgen,
+    // texenv and color material must resolve as static imports and run.
+    {
+      using p_u2f = void(TRT_GUEST_ABI*)(u32, float);
+      using p_u2i = void(TRT_GUEST_ABI*)(u32, int);
+      using p_u3f = void(TRT_GUEST_ABI*)(u32, u32, float);
+      using p_u3i = void(TRT_GUEST_ABI*)(u32, u32, int);
+      using p_u3fv = void(TRT_GUEST_ABI*)(u32, u32, const float*);
+      using p_u2u = void(TRT_GUEST_ABI*)(u32, u32);
+      auto light_f = (p_u3f)resolve_gl("opengl32.dll", "glLightf");
+      auto lmodel_f = (p_u2f)resolve_gl("opengl32.dll", "glLightModelf");
+      auto lmodel_i = (p_u2i)resolve_gl("opengl32.dll", "glLightModeli");
+      auto material_f = (p_u3f)resolve_gl("opengl32.dll", "glMaterialf");
+      auto texgen_i = (p_u3i)resolve_gl("opengl32.dll", "glTexGeni");
+      auto texgen_fv = (p_u3fv)resolve_gl("opengl32.dll", "glTexGenfv");
+      auto texenv_fv = (p_u3fv)resolve_gl("opengl32.dll", "glTexEnvfv");
+      auto color_mat = (p_u2u)resolve_gl("opengl32.dll", "glColorMaterial");
+      CHECK(light_f && lmodel_f && lmodel_i && material_f && texgen_i &&
+            texgen_fv && texenv_fv && color_mat,
+            "Blameless fixed-function imports resolve");
+      if (light_f && lmodel_f && lmodel_i && material_f && texgen_i &&
+          texgen_fv && texenv_fv && color_mat) {
+        auto get_error = (u32(TRT_GUEST_ABI*)())resolve_gl("opengl32.dll", "glGetError");
+        constexpr u32 light0 = 0x4000, spot_cutoff = 0x1206;
+        constexpr u32 two_side = 0x0B52, front_and_back = 0x0408;
+        constexpr u32 shininess = 0x1601, texgen_s = 0x2000;
+        constexpr u32 texgen_mode = 0x2500, object_linear = 0x2401;
+        constexpr u32 texture_env = 0x2300, texture_env_mode = 0x2200;
+        constexpr u32 decal = 0x2101, ambient_and_diffuse = 0x1602;
+        light_f(light0, spot_cutoff, 45.0f);
+        lmodel_f(two_side, 1.0f);
+        lmodel_i(two_side, 0);
+        material_f(front_and_back, shininess, 12.0f);
+        texgen_i(texgen_s, texgen_mode, (int)object_linear);
+        const float plane[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        texgen_fv(texgen_s, 0x2501, plane);  // GL_OBJECT_PLANE: accepted, untracked
+        const float mode_v[1] = {(float)decal};
+        texenv_fv(texture_env, texture_env_mode, mode_v);
+        color_mat(front_and_back, ambient_and_diffuse);
+        CHECK(get_error() == 0, "fixed-function setters run without GL errors");
+
+        x86_context guest{};
+        constexpr u32 stack = 0x20000, value = 0x20100;
+        bool mapped = x86_mem_commit(&guest, stack, 4096) == 0;
+        CHECK(mapped, "commit stack and value for the PE32 texenv call");
+        if (mapped) {
+          guest.regs.esp = stack;
+          x86_mem_write32(&guest, stack + 4, texture_env);
+          x86_mem_write32(&guest, stack + 8, texture_env_mode);
+          x86_mem_write32(&guest, stack + 12, value);
+          float mv = (float)0x2100;  // GL_MODULATE
+          u32 bits = 0;
+          memcpy(&bits, &mv, 4);
+          x86_mem_write32(&guest, value, bits);
+          x86_mem_write32(&guest, value + 4, 0x6507CAFE);
+          int nargs = -1, cdecl_call = -1;
+          x86_dispatch_import(&guest, -1, "opengl32.dll", "glTexEnvfv",
+                              &nargs, &cdecl_call);
+          CHECK(nargs == 3 && cdecl_call == 0 &&
+                x86_mem_read32(&guest, value + 4) == 0x6507CAFE,
+                "PE32 glTexEnvfv marshals the float pointer argument");
+        }
+        x86_mem_free(&guest);
+      }
+    }
+
     // Compute + FBO + Instanced test
     using p_gen = void(TRT_GUEST_ABI*)(int, u32*);
     using p_bind = void(TRT_GUEST_ABI*)(u32, u32);
