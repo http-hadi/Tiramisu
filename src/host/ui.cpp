@@ -189,7 +189,7 @@ const settings_section k_settings_sections[] = {
      {12, 13, 18, 19, 9, 10}},
     {L"Appearance", L"Dashboard colors, backgrounds and animation settings.", {26, 22, 23, 24, 25}},
     {L"Audio", L"Audio latency and decoding options for compatible games.", {16, 20}},
-    {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11, 21}},
+    {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11, 21, 27}},
     {L"Compatibility", L"Guest OS, memory budget and engine compatibility.", {4, 5, 6, 14, 17}},
 };
 
@@ -230,6 +230,7 @@ constexpr const wchar_t* k_setting_help[] = {
     L"Adjusts the background brightness from 50% to 100%.",
     L"Animates the dashboard background. Turn off for a calm still frame.",
     L"Preview backgrounds and interactions, edit motion, and save presets.",
+    L"Checks GitHub for a newer Tiramisu release at startup and shows what changed.",
 };
 
 std::vector<std::wstring> g_log_tail;
@@ -252,6 +253,8 @@ int g_delete_confirm_idx = -1;
 // First-run anonymous telemetry opt-in modal
 bool g_telemetry_modal = false;
 int g_telemetry_modal_sel = 0;  // 0 = Opt in, 1 = No thanks
+bool g_update_modal = false;
+release_info g_update_info;
 
 // Adaptive input mode (Controller vs KBM)
 bool g_controller_active = true;
@@ -3764,6 +3767,94 @@ void draw_telemetry_modal() {
            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
+struct update_modal_layout {
+  float px, py, pw, ph;
+  float btn_x, btn_y, btn_w, btn_h;
+  float qr_x, qr_y, qr_size;
+};
+
+update_modal_layout get_update_modal_layout() {
+  update_modal_layout l{};
+  l.pw = sx(1000.0f);
+  l.ph = sy(680.0f);
+  l.px = (g_w - l.pw) * 0.5f;
+  l.py = (g_h - l.ph) * 0.5f;
+  l.btn_w = sx(220.0f);
+  l.btn_h = sy(48.0f);
+  l.btn_x = l.px + (l.pw - l.btn_w) * 0.5f;
+  l.btn_y = l.py + l.ph - l.btn_h - sy(44.0f);
+  l.qr_size = sy(250.0f);
+  l.qr_x = l.px + l.pw - sx(36.0f) - l.qr_size;
+  l.qr_y = l.py + sy(118.0f);
+  return l;
+}
+
+void draw_update_modal() {
+  ID2D1SolidColorBrush* dim = nullptr;
+  g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.02f, 0.025f, 0.04f, 0.80f), &dim);
+  if (dim) {
+    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, g_h), dim);
+    dim->Release();
+  }
+
+  const update_modal_layout l = get_update_modal_layout();
+  draw_glass_card(l.px, l.py, l.pw, l.ph, 26.0f, false);
+  stroke_rrect(l.px, l.py, l.pw, l.ph, sc(26.0f), g_br_accent, sc(1.6f));
+
+  const float pad_x = sx(36.0f);
+  const float text_x = l.px + pad_x;
+  const float text_w = l.pw - 2.0f * pad_x;
+
+  std::wstring title = L"A new version of Tiramisu is out";
+  if (!g_update_info.name.empty()) {
+    title = utf8_to_wstring(g_update_info.name);
+  } else if (!g_update_info.tag.empty()) {
+    title += L": " + utf8_to_wstring(g_update_info.tag);
+  }
+  text_out(g_f_h2, text_x, l.py + sy(24.0f), text_w, sy(34.0f), title.c_str(),
+           g_br_white);
+  if (!g_update_info.name.empty() && !g_update_info.tag.empty()) {
+    const std::wstring sub = L"Version " + utf8_to_wstring(g_update_info.tag);
+    text_out(g_f_small, text_x, l.py + sy(62.0f), text_w, sy(22.0f),
+             sub.c_str(), g_br_accent);
+  }
+  g_ctx->DrawLine({text_x, l.py + sy(94.0f)},
+                  {l.px + l.pw - pad_x, l.py + sy(94.0f)}, g_br_border,
+                  sc(1.0f));
+
+  // Release notes (plain text) on the left; QR to the release page right.
+  const float body_y = l.py + sy(112.0f);
+  const float body_h = std::max(0.0f, l.btn_y - sy(14.0f) - body_y);
+  const float body_w = (l.qr_x - sx(28.0f)) - text_x;
+  const std::wstring notes =
+      utf8_to_wstring(update_notes_plain(g_update_info.body, 1500));
+  if (!notes.empty()) {
+    text_out(g_f_body, text_x, body_y, body_w, body_h, notes.c_str(),
+             g_br_sub);
+  }
+
+  if (!g_update_info.html_url.empty()) {
+    draw_qr_for_text(g_update_info.html_url, l.qr_x, l.qr_y, l.qr_size);
+    text_out(g_f_body, l.qr_x, l.qr_y + l.qr_size + sy(10.0f), l.qr_size,
+             sy(26.0f), L"Get the update", g_br_accent,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    text_out(g_f_small, l.qr_x, l.qr_y + l.qr_size + sy(38.0f), l.qr_size,
+             sy(22.0f), L"Scan to open the release page", g_br_dim,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  }
+
+  draw_champagne_pill(l.btn_x, l.btn_y, l.btn_w, l.btn_h);
+  text_out_line(g_f_body, l.btn_x + sx(10.0f), l.btn_y, l.btn_w - sx(20.0f),
+                l.btn_h, L"Later", g_br_ink, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+  text_out(g_f_small, text_x, l.py + l.ph - sy(34.0f), text_w, sy(24.0f),
+           g_controller_active ? L"(A) Confirm   \u00b7   (B) Back"
+                               : L"Enter / Esc: Later",
+           g_br_dim, DWRITE_TEXT_ALIGNMENT_CENTER,
+           DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+}
+
 void draw_fps_overlay() {
   if (g_fps <= 0.5f) return;
   wchar_t buf[32];
@@ -4406,6 +4497,13 @@ void ui_telemetry_modal_select(int index) {
 }
 int ui_telemetry_modal_selected() { return g_telemetry_modal_sel; }
 
+void ui_update_modal_show(const release_info& info) {
+  g_update_info = info;
+  g_update_modal = true;
+}
+void ui_update_modal_hide() { g_update_modal = false; }
+bool ui_update_modal_visible() { return g_update_modal; }
+
 int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
              void* dwrite_factory_v, void* d2d_device_v, void* swapchain_v) {
   if (!width || !height || !d2d_factory_v || !dwrite_factory_v ||
@@ -4682,6 +4780,13 @@ ui_click ui_hit_test(int x, int y) {
         g_qm_selected = i;
         return {ui_click_type::quick_menu_item, i};
       }
+    }
+    return {ui_click_type::none, 0};
+  }
+  if (g_update_modal) {
+    const update_modal_layout l = get_update_modal_layout();
+    if (hits(l.btn_x, l.btn_y, l.btn_w, l.btn_h)) {
+      return {ui_click_type::update_later, 0};
     }
     return {ui_click_type::none, 0};
   }
@@ -5612,6 +5717,7 @@ void ui_render() {
         }
         draw_toast_overlay();
         if (g_telemetry_modal) draw_telemetry_modal();
+        if (g_update_modal) draw_update_modal();
       }
       if (!boot_active) draw_vector_cursor();
     }

@@ -44,6 +44,10 @@ struct host_settings {
   bool fsb_decode = false;             // let FMOD Studio decode FSB5 on console
                                        // (off: heap corruption history, Series S)
   bool crash_report = false;            // opt-in crash reporting (default off)
+  bool check_for_updates = true;        // check GitHub for a newer release at startup
+  std::string update_seen_version;      // newest release version already notified about
+  std::string update_feed_url =
+      "https://api.github.com/repos/xanstomper/Tiramisu/releases/latest";
   bool telemetry_prompt_done = false;   // first-run welcome opt-in prompt shown
   bool show_qr = true;                 // QR overlay on the TV dashboard
   int log_lines = 14;                  // dashboard log tail lines, 4..40

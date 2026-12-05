@@ -24,6 +24,7 @@
 #include "settings.h"
 #include "crash_report.h"
 #include "telemetry.h"
+#include "update_check.h"
 #include "../trt/trt.h"
 #include "../trt/x86_cpu.h"
 #include "../trt/mono_host.h"
@@ -134,6 +135,7 @@ std::mutex g_status_mu;
 std::string g_guest_status = "idle";
 std::string g_steam_status = "press Y to link Steam (your own account)";
 std::string g_steam_qr;  // URL to render as QR (steam or transfer)
+std::string g_update_latest;  // version shown by the update modal, if any
 std::atomic<bool> g_steam_busy{false};
 std::atomic<bool> g_steam_needs_rescan{false};
 std::atomic<bool> g_shutdown{false};
@@ -2553,6 +2555,10 @@ void sync_settings_rows() {
   wcscpy(g_set_rows[i].value, L"Open");
   g_set_rows[i].is_choice = true;
   ++i;
+  // 27 Check for updates
+  wcscpy(g_set_rows[i].label, L"Check for updates");
+  set_bool(g_set_rows[i], s.check_for_updates);
+  ++i;
   g_set_count = i;
 }
 
@@ -2607,6 +2613,8 @@ void apply_settings_rows() {
       s.bg_brightness = _wtoi(r.value);
     } else if (i == 25) {
       s.bg_motion = (wcscmp(r.value, L"1") == 0);
+    } else if (i == 27) {
+      s.check_for_updates = (wcscmp(r.value, L"1") == 0);
     }
   }
   if (!s.crash_report) longan::telemetry_purge_queue(g_local_state);
@@ -3615,6 +3623,9 @@ struct tiramisu_host
       case longan::ui_click_type::telemetry_opt_out:
         finish_telemetry_prompt(false);
         break;
+      case longan::ui_click_type::update_later:
+        finish_update_prompt();
+        break;
       case longan::ui_click_type::none:
         break;
     }
@@ -3834,6 +3845,7 @@ struct tiramisu_host
     } else {
       longan::telemetry_purge_queue(g_local_state);
     }
+    longan::update_check_start_async();
     if (!install.empty() && !longan::motion::reduced()) {
       longan::boot_anim_start(install + "\\boot_anim.tanim");
     }
@@ -3864,6 +3876,18 @@ struct tiramisu_host
     } else {
       longan::telemetry_purge_queue(g_local_state);
     }
+  }
+
+  void finish_update_prompt() {
+    longan::ui_update_modal_hide();
+    auto s = longan::settings_get_global();
+    s.update_seen_version = g_update_latest;
+    if (!longan::settings_store(s, g_local_state)) {
+      longan::log_line("update: settings_store failed in finish_update_prompt");
+    }
+    sync_settings_rows();
+    longan::ui_set_settings(g_set_rows, g_set_count, g_set_selected);
+    longan::ui_sfx_confirm();
   }
 
   void enable_keyboard_interceptor() {
@@ -4207,7 +4231,8 @@ struct tiramisu_host
 
         // Launcher mouse wheel scrolling across all screens
         if (!g_guest_running.load() && !g_setup_active &&
-            !longan::ui_telemetry_modal_visible()) {
+            !longan::ui_telemetry_modal_visible() &&
+            !longan::ui_update_modal_visible()) {
           const i32 wh = trt_mouse_wheel();
           if (wh != 0) {
             const int dir = (wh > 0) ? -1 : 1;
@@ -4252,7 +4277,8 @@ struct tiramisu_host
                              (trt_key_down(0x10 /*VK_SHIFT*/) &&
                               launcher_key(0x09 /*VK_TAB*/));
         if (!g_guest_running.load() && g_setup_active == false &&
-            !longan::ui_telemetry_modal_visible()) {
+            !longan::ui_telemetry_modal_visible() &&
+            !longan::ui_update_modal_visible()) {
           if (want_rb && !rb_btn) {
             rb_btn = true;
             on_screen_enter((longan::ui_screen)(((int)g_screen + 1) % longan::UI_TAB_COUNT));
@@ -4448,6 +4474,18 @@ struct tiramisu_host
           }
         }
         guest_was_running = g_guest_running.load();
+        // Surface a pending update notification once the launcher is idle
+        // and no other modal owns the screen.
+        if (!g_guest_running.load() && !g_setup_active &&
+            !longan::boot_anim_is_active() &&
+            !longan::ui_telemetry_modal_visible() &&
+            !longan::ui_update_modal_visible()) {
+          longan::release_info rel;
+          if (longan::update_check_take_available(rel)) {
+            g_update_latest = rel.version;
+            longan::ui_update_modal_show(rel);
+          }
+        }
         const bool want_mm = (b & XINPUT_GAMEPAD_RIGHT_THUMB) ||
                              (!g_guest_running.load() && pad_vm) ||
                              trt_key_down(0x70 /*VK_F1*/);
@@ -4495,6 +4533,17 @@ struct tiramisu_host
             a_btn = false;
           }
           b_btn = want_back;
+          x_btn = want_x;
+          y_btn = want_st;
+        } else if (!g_guest_running.load() && longan::ui_update_modal_visible()) {
+          if ((want_go && !a_btn) || (want_back && !b_btn)) {
+            a_btn = true;
+            b_btn = true;
+            finish_update_prompt();
+          } else {
+            if (!want_go) a_btn = false;
+            if (!want_back) b_btn = false;
+          }
           x_btn = want_x;
           y_btn = want_st;
         } else if (!g_guest_running.load() && g_screen == longan::UI_SHELF) {

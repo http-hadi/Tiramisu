@@ -8,6 +8,7 @@
 #include <vector>
 #include "vendor/qrcodegen.h"
 #include "overlay_state.h"
+#include "update_check.h"
 
 namespace longan {
 
@@ -186,6 +187,9 @@ void ui_set_telemetry_modal(bool visible);
 bool ui_telemetry_modal_visible();
 void ui_telemetry_modal_select(int index);
 int ui_telemetry_modal_selected();
+void ui_update_modal_show(const release_info& info);
+void ui_update_modal_hide();
+bool ui_update_modal_visible();
 
 enum class ui_click_type {
   none,
@@ -215,7 +219,8 @@ enum class ui_click_type {
   install_usb_item,
   cycle_mods,
   telemetry_opt_in,
-  telemetry_opt_out
+  telemetry_opt_out,
+  update_later
 };
 struct ui_click {
   ui_click_type type;

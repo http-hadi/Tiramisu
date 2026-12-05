@@ -872,6 +872,13 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_overlay"
 "$out/test_overlay"
 
+# --- 34d. Update check: version parse/compare, release-feed extraction,
+#          show decision, release-notes markdown strip ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_update_check.cpp src/host/update_check.cpp \
+  -o "$out/test_update_check"
+"$out/test_update_check"
+
 # Dashboard appearance drafts, presets, accessibility, and effect controls.
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_dashboard_motion.cpp -o "$out/test_dashboard_motion"

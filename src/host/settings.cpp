@@ -329,6 +329,13 @@ std::string host_settings::to_ini() const {
   s += steam_auth ? "steam_auth=1\n" : "steam_auth=0\n";
   s += fsb_decode ? "fsb_decode=1\n" : "fsb_decode=0\n";
   s += crash_report ? "crash_report=1\n" : "crash_report=0\n";
+  s += check_for_updates ? "check_for_updates=1\n" : "check_for_updates=0\n";
+  s += "update_seen_version=";
+  s += update_seen_version;
+  s += "\n";
+  s += "update_feed_url=";
+  s += update_feed_url;
+  s += "\n";
   s += telemetry_prompt_done ? "telemetry_prompt_done=1\n"
                              : "telemetry_prompt_done=0\n";
   s += show_qr ? "show_qr=1\n" : "show_qr=0\n";
@@ -420,6 +427,12 @@ int host_settings::apply_ini(const std::string& text) {
       fsb_decode = (val == "1" || val == "true");
     } else if (key == "crash_report") {
       crash_report = (val == "1" || val == "true");
+    } else if (key == "check_for_updates") {
+      check_for_updates = (val == "1" || val == "true");
+    } else if (key == "update_seen_version") {
+      update_seen_version = val.size() > 64 ? val.substr(0, 64) : val;
+    } else if (key == "update_feed_url") {
+      update_feed_url = val.size() > 512 ? val.substr(0, 512) : val;
     } else if (key == "telemetry_prompt_done") {
       telemetry_prompt_done = (val == "1" || val == "true");
     } else if (key == "show_qr") {
