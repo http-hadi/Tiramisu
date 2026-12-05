@@ -32,7 +32,9 @@ A subsequent read reached 489 records. The four additions are selftest returns f
 
 The next read reached 514 records. The 25 additions all came from `0.2.27.0`. Eleven are selftest returns. Gothic II Gold Classic accounts for four `GothicStarter.exe` host access violations during PE32 execution on Series X, nine `Gothic2.exe` execution returns with code 19 (`TRT_ERR_PE32_EXECUTION`), and one starter mapping return with code 8 (`TRT_ERR_ALLOC`). The four crash records have no fault module, stack, or missing API details. The visible Series S Dev Mode library and the local test corpus do not contain a matching installation. Fresh title traces are needed to establish the exact failure and determine what stops `Gothic2.exe`.
 
-The latest read reached 520 records. Of the six additions, two are selftest returns, two are Blameless execution returns, and two are 1v1.LOL reports. All six used `0.2.27.0`. Blameless returned `TRT_ERR_PE32_EXECUTION` with nine missing static OpenGL imports and no reached API or stack. 1v1.LOL recorded an early exit with code 127 and another stack-bearing invalid-handle fault. The feed now contains 92 guest fault records, 33 host fault records, 95 guest exits, 297 returns, one running report, and two records without a recorded outcome.
+The next read reached 520 records. Of the six additions, two are selftest returns, two are Blameless execution returns, and two are 1v1.LOL reports. All six used `0.2.27.0`. Blameless returned `TRT_ERR_PE32_EXECUTION` with nine missing static OpenGL imports and no reached API or stack. 1v1.LOL recorded an early exit with code 127 and another stack-bearing invalid-handle fault.
+
+The final read reached 523 records. Build `0.2.27.0` contributed two more selftest returns and one exit from 1v1.LOL's `ZFGameBrowser.exe`. Its static import list includes eight Bluetooth GATT functions and three Network Diagnostics Framework functions. It recorded no reached missing API, failed module load, or fault address. A browser startup trace is needed to determine which dependency affects execution. The feed now contains 92 guest fault records, 33 host fault records, 96 guest exits, 299 returns, one running report, and two records without a recorded outcome.
 
 ## Open signatures
 
@@ -45,6 +47,7 @@ The latest read reached 520 records. Of the six additions, two are selftest retu
 - **Slay the Spire and Java.** Three stack records and three launch records report a JVM access violation at `jvm.dll+0x27b1da`. The first patch implements the seven reached VC10 calls. The follow-up adds observed math, integer conversion, errno and lock operations. `strtoul` now uses the Windows 32-bit `unsigned long` contract even on LP64 hosts. Retesting requires the authorized matching JVM and game. CRT data exports and version-dependent FILE, C++ exception and object layouts require their own validation.
 - **Icy Tower.** Two records show the x86 path returned. The feed contains no fault outcome for these launches and no rendering or playability evidence.
 - **Remaining graphics and middleware signals.** Two GDI+ exports in older rows have implementations in the current tree. Isolated shader-failure counters and an early device error do not identify a rejected operation. Correlate them with launched build, renderer and the first failing call before changing a GPU contract.
+- **Blameless and fixed-function OpenGL.** The texture query now reads minification and magnification filters, wrap modes, and comparison mode from the bridge's texture state. The lighting, material, texture-generation and texture-environment imports require additional rendering behavior. A patched title trace is needed to establish whether those calls are reached and which stage stops PE32 execution.
 - **Overlapped file offsets.** The stdio transfer path proceeds after an unchecked seek and can use the stream's current position when the requested seek fails. The next file I/O regression should cover rejected offsets, file position on synchronous and overlapped handles, and the all-ones append offset for writes.
 
 For follow-up, compare the deployed package version and executable hash, reproduce through the normal Play path, and use the first bad return or fault location to drive a synthetic regression. Track the actual rendered menu, input response, and gameplay separately from load results.
@@ -82,6 +85,21 @@ The prior build failed eight of the new overlapped-result checks. All 71 async I
 Run `tests/out/test_telemetry_fixes --pe32-launcher-soak 300` after building the offline tests. The loop uses the PE32 import dispatcher in a single guest address space. Each cycle checks denied process creation through a process-threads API set, guest last error, a successful launch through the existing modeled-child test hook, exact result width, and handle waits and closes through their API sets. The mode stops on its first failed cycle and reports the number of cycles and elapsed time. The modeled child produces deterministic test results without starting a game.
 
 The prior runtime terminated on the initial launcher fixture. An intermediate build fixed the output width but still failed three forwarded-call assertions. The final focused suite passed all 150 checks.
-
-
 The final build completed 8,467,912 launcher cycles over 300 seconds without a failed check. Twenty independent PE32 load and execution fixture runs passed during the same window. The soak worker held 25,652 KiB of RSS across all 19 steady-state samples. Those figures measure the offline launcher fixture. Both sections of the offline gate passed, the ABI scan found zero gaps, the UWP host linked and verified its exports, and the load-only corpus passed all 123 binaries. The Gothic II fault still needs a trace on a patched console build.
+
+## OpenGL query regression
+
+The prior bridge failed the static export lookup for `glGetTexParameteriv`. The new query shares the fields used by `glTexParameteri`, follows the active texture unit, and uses context-local defaults for each target. Invalid enum queries preserve the output and set the GL error. The PE32 bridge dispatches three stdcall arguments and checks the range of the single 32-bit output. These changes cover the scalar sampler state that the bridge tracks. Other texture properties and the bridge's shared 1D/2D named-texture binding remain compatibility gaps.
+
+The final runtime passed 42 OpenGL checks per run across 2,068 runs in 60.01 seconds. The suite covers the registered PE32 call, adjacent guest memory, and the existing PE64 OpenGL fixture. The ABI scan found zero gaps across the registered built-ins, all 150 telemetry regression checks passed, and the UWP host linked and verified its exports. The load-only run passed all 124 PE files found in the corpus, including both OpenTTD executable paths. No affected title was exercised in gameplay on the patched Xbox runtime.
+
+## Console follow-up
+
+| Title or signature | First evidence to capture on a patched Xbox build |
+| --- | --- |
+| Gothic II Gold Classic | Start both `GothicStarter.exe` and `Gothic2.exe`. Record the stage, module and offset, last PE32 bridge import and exit result for each. |
+| 1v1.LOL and the Unity invalid-handle group | Capture the call that first rejects a handle, the handle's origin and lifetime, and the browser helper's separate exit result. |
+| Blameless | Record which fixed-function OpenGL calls are reached and the first execution or rendering failure after texture-query resolution. |
+| Sonic Triple Trouble 16-bit | Capture the original guest exception now that crash reporting avoids the secondary host fault. |
+
+For any title that reaches gameplay, record the console model, build, time in gameplay, presented frames, peak process memory, and any interruption. Verify controls, audio, and save or reload where the title supports them.

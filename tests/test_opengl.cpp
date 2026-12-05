@@ -5,6 +5,7 @@
 #include "../src/trt/trt.h"
 #include "../src/trt/glsl_hlsl.h"
 #include "../src/trt/bridge_opengl32.h"
+#include "../src/trt/x86_cpu.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@ int trt_bridge_register_kernel32(void);
 int trt_bridge_register_user32(void);
 int trt_bridge_register_gdi(void);
 int trt_bridge_register_console_pack(void);
+uint32_t x86_dispatch_import(x86_context*, int, const char*, const char*, int*, int*);
 }
 
 namespace {
@@ -272,6 +274,70 @@ int main(int argc, char** argv) {
     CHECK(ctx && mkcur((void*)1, ctx) == 1, "wglCreateContextAttribsARB creates & activates");
     CHECK(strstr(ext_arb((void*)1), "WGL_ARB_create_context") != nullptr,
           "WGL extensions list WGL_ARB_create_context");
+
+    constexpr u32 texture_2d = 0x0DE1, texture_cube = 0x8513;
+    constexpr u32 min_filter = 0x2801, wrap_s = 0x2802;
+    constexpr int nearest = 0x2600, default_min = 0x2702;
+    constexpr int repeat = 0x2901, clamp_to_edge = 0x812F;
+    using p_get_tex = void(TRT_GUEST_ABI*)(u32, u32, int*);
+    auto get_tex = (p_get_tex)resolve_gl("opengl32.dll", "glGetTexParameteriv");
+    CHECK(get_tex, "glGetTexParameteriv resolves as a static OpenGL import");
+    if (get_tex) {
+      auto set_tex = (void(TRT_GUEST_ABI*)(u32, u32, int))gpa("glTexParameteri");
+      auto bind_tex = (void(TRT_GUEST_ABI*)(u32, u32))gpa("glBindTexture");
+      auto active_tex = (void(TRT_GUEST_ABI*)(u32))gpa("glActiveTexture");
+      auto gen_tex = (void(TRT_GUEST_ABI*)(int, u32*))gpa("glGenTextures");
+      auto delete_tex = (void(TRT_GUEST_ABI*)(int, const u32*))gpa("glDeleteTextures");
+      auto get_error = (u32(TRT_GUEST_ABI*)())resolve_gl("opengl32.dll", "glGetError");
+      int value = -1;
+      get_tex(texture_2d, min_filter, &value);
+      CHECK(value == default_min, "default texture has the GL minification filter");
+      set_tex(texture_2d, wrap_s, clamp_to_edge);
+      get_tex(texture_cube, wrap_s, &value);
+      CHECK(value == repeat, "default texture parameters are isolated by target");
+      get_tex(texture_2d, wrap_s, &value);
+      CHECK(value == clamp_to_edge, "default texture parameter changes can be read");
+
+      u32 name = 0;
+      gen_tex(1, &name);
+      bind_tex(texture_2d, name);
+      set_tex(texture_2d, min_filter, nearest);
+      get_tex(texture_2d, min_filter, &value);
+      CHECK(value == nearest && get_error() == 0, "query reads the bound texture's sampler state");
+      active_tex(0x84C1);
+      get_tex(texture_2d, min_filter, &value);
+      CHECK(value == default_min, "query follows the active texture unit");
+      active_tex(0x84C0);
+      get_tex(texture_2d, 0, &value);
+      CHECK(value == default_min && get_error() == 0x0500,
+            "invalid texture parameters set GL_INVALID_ENUM without writing output");
+      get_tex(0x8515, min_filter, &value);
+      CHECK(value == default_min && get_error() == 0x0500,
+            "a cube face is not a valid texture parameter target");
+
+      x86_context guest{};
+      constexpr u32 stack = 0x20000, output = 0x20100;
+      bool mapped = x86_mem_commit(&guest, stack, 4096) == 0;
+      CHECK(mapped, "commit stack and output for the PE32 texture query");
+      if (mapped) {
+        guest.regs.esp = stack;
+        x86_mem_write32(&guest, stack + 4, texture_2d);
+        x86_mem_write32(&guest, stack + 8, min_filter);
+        x86_mem_write32(&guest, stack + 12, output);
+        x86_mem_write32(&guest, output + 4, 0x6507CAFE);
+        int nargs = -1, cdecl_call = -1;
+        x86_dispatch_import(&guest, -1, "opengl32.dll", "glGetTexParameteriv",
+                            &nargs, &cdecl_call);
+        CHECK(nargs == 3 && cdecl_call == 0 &&
+              x86_mem_read32(&guest, output) == nearest &&
+              x86_mem_read32(&guest, output + 4) == 0x6507CAFE,
+              "PE32 query marshals the three stdcall arguments and one GLint output");
+      }
+      x86_mem_free(&guest);
+      delete_tex(1, &name);
+      get_tex(texture_2d, wrap_s, &value);
+      CHECK(value == clamp_to_edge, "query returns to default state when the bound texture is deleted");
+    }
 
     // Compute + FBO + Instanced test
     using p_gen = void(TRT_GUEST_ABI*)(int, u32*);

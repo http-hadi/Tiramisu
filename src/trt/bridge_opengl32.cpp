@@ -96,6 +96,7 @@ static void opengl_log(const char* msg) {
 [[maybe_unused]] static constexpr u32 GL_BLEND_V = 0x0BE2;
 [[maybe_unused]] static constexpr u32 GL_CULL_FACE_V = 0x0B44;
 [[maybe_unused]] static constexpr u32 GL_SCISSOR_TEST_V = 0x0C11;
+static constexpr u32 GL_TEXTURE_1D_V = 0x0DE0;
 [[maybe_unused]] static constexpr u32 GL_TEXTURE_2D_V = 0x0DE1;
 [[maybe_unused]] static constexpr u32 GL_TEXTURE_3D_V = 0x806F;
 [[maybe_unused]] static constexpr u32 GL_TEXTURE_CUBE_MAP_V = 0x8513;
@@ -587,6 +588,7 @@ struct wgl_ctx {
   u32 bound_tex_cube[32] = {};
   u32 bound_tex_3d[32] = {};
   u32 bound_tex_arr[32] = {};
+  std::map<u32, gl_tex_obj> default_textures;
   u32 bound_samplers[32] = {};
   u32 bound_image[8] = {};
   struct ubo_bind { u32 buf = 0; u32 off = 0; u32 sz = 0; };
@@ -2735,25 +2737,70 @@ void TRT_GUEST_ABI trt_glGenerateMipmap(u32 target) {
     g_gl_hooks.gen_mipmaps(tid, g_gl_hooks.user);
   }
 }
+static bool texture_parameter_target(u32 target) {
+  return target == GL_TEXTURE_1D_V || target == GL_TEXTURE_2D_V ||
+         target == GL_TEXTURE_3D_V || target == GL_TEXTURE_CUBE_MAP_V ||
+         target == GL_TEXTURE_2D_ARRAY_V;
+}
+
+static u32 gl_tex_obj::* texture_parameter_member(u32 pname) {
+  switch (pname) {
+    case GL_TEXTURE_MIN_FILTER_V: return &gl_tex_obj::min_filter;
+    case GL_TEXTURE_MAG_FILTER_V: return &gl_tex_obj::mag_filter;
+    case GL_TEXTURE_WRAP_S_V: return &gl_tex_obj::wrap_s;
+    case GL_TEXTURE_WRAP_T_V: return &gl_tex_obj::wrap_t;
+    case GL_TEXTURE_WRAP_R_V: return &gl_tex_obj::wrap_r;
+    case GL_TEXTURE_COMPARE_MODE_V: return &gl_tex_obj::compare_mode;
+    default: return nullptr;
+  }
+}
+
 void TRT_GUEST_ABI trt_glTexParameteri(u32 target, u32 pname, int param) {
   std::lock_guard<std::mutex> lk(g_gl_mu);
   wgl_ctx* c = cur_ctx();
   if (!c) return;
   u32 tid = bound_tex_for_target(c, target, c->active_tex_unit);
-  if (!tid) return;
-  auto& tx = c->share->texs[tid];
-  if (pname == GL_TEXTURE_MIN_FILTER_V) tx.min_filter = (u32)param;
-  else if (pname == GL_TEXTURE_MAG_FILTER_V) tx.mag_filter = (u32)param;
-  else if (pname == GL_TEXTURE_WRAP_S_V) tx.wrap_s = (u32)param;
-  else if (pname == GL_TEXTURE_WRAP_T_V) tx.wrap_t = (u32)param;
-  else if (pname == GL_TEXTURE_WRAP_R_V) tx.wrap_r = (u32)param;
-  else if (pname == GL_TEXTURE_COMPARE_MODE_V) tx.compare_mode = (u32)param;
+  auto member = texture_parameter_member(pname);
+  if (!member) return;
+  if (tid) {
+    auto tex = c->share->texs.find(tid);
+    if (tex != c->share->texs.end()) {
+      tex->second.*member = (u32)param;
+      return;
+    }
+  }
+  if (texture_parameter_target(target))
+    c->default_textures[target].*member = (u32)param;
 }
 void TRT_GUEST_ABI trt_glTexParameterf(u32 t, u32 p, float v) { trt_glTexParameteri(t, p, (int)v); }
 void TRT_GUEST_ABI trt_glTexParameteriv(u32 t, u32 p, const int* v) { if (v) trt_glTexParameteri(t, p, *v); }
 void TRT_GUEST_ABI trt_glTexParameterfv(u32 t, u32 p, const float* v) { if (v) trt_glTexParameteri(t, p, (int)*v); }
 void TRT_GUEST_ABI trt_glTexEnvi(u32, u32, int) {}
 void TRT_GUEST_ABI trt_glTexEnvf(u32, u32, float) {}
+void TRT_GUEST_ABI trt_glGetTexParameteriv(u32 target, u32 pname, int* params) {
+  if (!params) return;
+  std::lock_guard<std::mutex> lk(g_gl_mu);
+  wgl_ctx* c = cur_ctx();
+  if (!c) return;
+  if (c->in_begin) {
+    set_gl_err(c, GL_INVALID_OPERATION_V);
+    return;
+  }
+  auto member = texture_parameter_member(pname);
+  if (!texture_parameter_target(target) || !member) {
+    set_gl_err(c, GL_INVALID_ENUM_V);
+    return;
+  }
+  const int value = [&]() {
+    u32 tid = bound_tex_for_target(c, target, c->active_tex_unit);
+    auto tex = c->share->texs.find(tid);
+    if (tex != c->share->texs.end()) return (int)(tex->second.*member);
+    auto defaults = c->default_textures.find(target);
+    if (defaults != c->default_textures.end()) return (int)(defaults->second.*member);
+    return (int)(gl_tex_obj{}.*member);
+  }();
+  memcpy(params, &value, sizeof(value));
+}
 void TRT_GUEST_ABI trt_glGetTexLevelParameteriv(u32 target, int, u32 pname, int* params) {
   if (!params) return;
   std::lock_guard<std::mutex> lk(g_gl_mu);
@@ -3863,6 +3910,7 @@ const gl_proc_entry k_all_gl_procs[] = {
     {"glTexParameterfv", (void*)&trt_glTexParameterfv},
     {"glTexEnvi", (void*)&trt_glTexEnvi},
     {"glTexEnvf", (void*)&trt_glTexEnvf},
+    {"glGetTexParameteriv", (void*)&trt_glGetTexParameteriv},
     {"glGetTexLevelParameteriv", (void*)&trt_glGetTexLevelParameteriv},
     {"glCopyTexImage2D", (void*)&trt_glCopyTexImage2D},
     {"glCopyTexSubImage2D", (void*)&trt_glCopyTexSubImage2D},

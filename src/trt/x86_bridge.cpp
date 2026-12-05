@@ -57,6 +57,7 @@ static int lookup_cdecl(const char* module, const char* symbol);
 static int mod_eq(const char* a, const char* b);
 static int sym_eq(const char* a, const char* b);
 static bool x86_kernel_module(const char* module);
+static bool x86_nt_span(x86_context* ctx, u32 address, u32 count);
 static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
                                 const char* symbol, const uint32_t* args,
                                 int nargs);
@@ -80,6 +81,15 @@ static unsigned lookup_wide_mask(const char* module, const char* symbol);
 // Call an already-resolved 64-bit bridge function with 32-bit arguments.
 static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
                             const char* symbol, uint32_t* args, int nargs) {
+    if (nargs == 3 && mod_eq(module, "opengl32") &&
+        sym_eq(symbol, "glGetTexParameteriv")) {
+        if (ctx->mem.base && x86_nt_span(ctx, args[2], sizeof(int))) {
+            using fn_type = void (TRT_BRIDGE_ABI *)(uint32_t, uint32_t, int*);
+            reinterpret_cast<fn_type>(fn)(args[0], args[1],
+                reinterpret_cast<int*>(ctx->mem.base + args[2]));
+        }
+        return 0;
+    }
 
     // Widen every argument to 64 bits. On both Win64 and SysV x64 an integer
     // argument narrower than 64 bits occupies the low bits of its register
@@ -1064,6 +1074,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"opengl32","glGetObjectParameterivARB",3},{"opengl32","glGetInfoLogARB",4},
         {"opengl32","glGetFramebufferAttachmentParameteriv",4},
         {"opengl32","glGetFramebufferAttachmentParameterivEXT",4},
+        {"opengl32","glGetTexParameteriv",3},
         {"opengl32","glDebugMessageCallbackARB",2},
         // dstorage / dstoragecore
         {"dstorage","DStorageGetFactory",2},
