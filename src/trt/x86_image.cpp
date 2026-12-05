@@ -26,11 +26,17 @@ typedef u64 (*host_call4)(u64, u64, u64, u64);
 // handles the 32->64 widening for us. The 32-bit guest's arguments live on
 // its stack: [esp] is the return address, [esp+4..] the arguments.
 u64 call_host_bridge(u64 fn, trt_x86_ctx* c) {
+  if (!fn) return 0;
   u64 args[4] = {0, 0, 0, 0};
   for (int i = 0; i < 4; ++i) {
     u32 v = 0;
     if (!trt_x86_mem_read(c, c->r[X86_ESP] + 4u + 4u * (u32)i, 4, &v)) {
-      args[i] = v;  // zero-extended, like a 32-bit push
+      if (v && c->mem && c->mem_va >= 0x10000u &&
+          v >= c->mem_va && v < c->mem_va + c->mem_size) {
+        args[i] = (u64)(uintptr_t)(c->mem + (v - c->mem_va));
+      } else {
+        args[i] = v;  // zero-extended, like a 32-bit push
+      }
     }
   }
   return ((host_call4)fn)(args[0], args[1], args[2], args[3]);

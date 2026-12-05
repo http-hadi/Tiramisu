@@ -159,6 +159,42 @@ i64 TRT_GUEST_ABI trt_DefSubclassProc(void* hwnd, u32 msg, u64 wparam,
   return trt_DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
+static int task_dialog_pick_button(u32 common_btns) {
+  if (common_btns & 0x01u) return 1;  // IDOK
+  if (common_btns & 0x02u) return 6;  // IDYES
+  if (common_btns & 0x10u) return 4;  // IDRETRY
+  if (common_btns & 0x08u) return 2;  // IDCANCEL
+  if (common_btns & 0x20u) return 2;  // IDCANCEL / Close
+  return 1;
+}
+
+i32 TRT_GUEST_ABI trt_TaskDialog(void* hwnd, void* hinst, const u16* title,
+                                 const u16* main_inst, const u16* content,
+                                 u32 common_buttons, const u16* icon,
+                                 int* pn_button) {
+  (void)hwnd; (void)hinst; (void)title; (void)main_inst; (void)content; (void)icon;
+  log_line("comctl32: TaskDialog (auto-dismissed cleanly with default button)");
+  if (pn_button) *pn_button = task_dialog_pick_button(common_buttons);
+  return 0;  // S_OK
+}
+
+i32 TRT_GUEST_ABI trt_TaskDialogIndirect(const void* task_config, int* pn_button,
+                                         int* pn_radio, int* pf_verified) {
+  if (!task_config) return (i32)0x80070057u;  // E_INVALIDARG
+  const u32 cb = *(const u32*)task_config;
+  u32 common_buttons = 1u;
+  if (cb == 96u) {
+    common_buttons = *(const u32*)((const u8*)task_config + 16);
+  } else if (cb >= 152u) {
+    common_buttons = *(const u32*)((const u8*)task_config + 28);
+  }
+  log_line("comctl32: TaskDialogIndirect (auto-dismissed cleanly with default button)");
+  if (pn_button) *pn_button = task_dialog_pick_button(common_buttons);
+  if (pn_radio) *pn_radio = 0;
+  if (pf_verified) *pf_verified = 0;
+  return 0;  // S_OK
+}
+
 int trt_bridge_register_comctl(void) {
   static const trt_named_fn k_comctl32_fns[] = {
       {"InitCommonControls", (void*)&trt_InitCommonControls},
@@ -168,6 +204,10 @@ int trt_bridge_register_comctl(void) {
       // import table). The loader passes ordinal-only imports here with
       // symbol == NULL, so the ordinal is registered as "#380".
       {"#380", (void*)&trt_InitCommonControlsEx},
+      {"TaskDialog", (void*)&trt_TaskDialog},
+      {"#344", (void*)&trt_TaskDialog},
+      {"TaskDialogIndirect", (void*)&trt_TaskDialogIndirect},
+      {"#345", (void*)&trt_TaskDialogIndirect},
       {"SetWindowSubclass", (void*)&trt_SetWindowSubclass},
       {"RemoveWindowSubclass", (void*)&trt_RemoveWindowSubclass},
       {"DefSubclassProc", (void*)&trt_DefSubclassProc},

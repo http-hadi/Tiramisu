@@ -318,13 +318,32 @@ void seed_binary(reg_key* key, const char* name, const u8* data, u32 size) {
   set_value(key, name, TRT_REG_BINARY, data, size);
 }
 
+void seed_dword(reg_key* key, const char* name, u32 val) {
+  if (!key || find_value(key, name)) return;
+  set_value(key, name, TRT_REG_DWORD, &val, sizeof(val));
+}
+
 void seed_registry() {
+  reg_key* hkcu = &g_roots[1];  // HKEY_CURRENT_USER
   reg_key* hklm = &g_roots[2];  // HKEY_LOCAL_MACHINE
-  // Valve\Steam: the install path every Steamworks game probes first
+  // Valve\Steam: install path + active client process that Steamworks SDK probes
   reg_key* steam = open_path(hklm, "SOFTWARE\\Valve\\Steam", true);
   seed_sz(steam, "InstallPath", "C:\\Program Files (x86)\\Steam");
   seed_sz(steam, "SteamPath", "C:\\Program Files (x86)\\Steam");
   seed_sz(steam, "Language", "english");
+  reg_key* steam32 = open_path(hklm, "SOFTWARE\\WOW6432Node\\Valve\\Steam", true);
+  seed_sz(steam32, "InstallPath", "C:\\Program Files (x86)\\Steam");
+  seed_sz(steam32, "SteamPath", "C:\\Program Files (x86)\\Steam");
+  reg_key* cu_steam = open_path(hkcu, "Software\\Valve\\Steam", true);
+  seed_sz(cu_steam, "SteamPath", "C:\\Program Files (x86)\\Steam");
+  seed_sz(cu_steam, "SteamExe", "C:\\Program Files (x86)\\Steam\\steam.exe");
+  seed_sz(cu_steam, "Language", "english");
+  reg_key* active = open_path(hkcu, "Software\\Valve\\Steam\\ActiveProcess", true);
+  seed_dword(active, "Pid", 1234u);
+  seed_dword(active, "ActiveUser", 1u);
+  seed_sz(active, "SteamClientDll", "C:\\Program Files (x86)\\Steam\\steamclient.dll");
+  seed_sz(active, "SteamClientDll64", "C:\\Program Files (x86)\\Steam\\steamclient64.dll");
+  seed_sz(active, "Universe", "Public");
   // Windows\CurrentVersion: matches the GetVersionExW personality (10.0.19045)
   reg_key* cv =
       open_path(hklm, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion", true);
@@ -1737,6 +1756,26 @@ int TRT_GUEST_ABI trt_CreateProcessWithLogonW(
   return 0;
 }
 
+int TRT_GUEST_ABI trt_AddConditionalAce(void* acl, u32 revision, u32 ace_flags,
+                                        u8 ace_type, u32 access_mask, void* sid,
+                                        const u16* condition, u32* ret_len) {
+  (void)revision; (void)ace_flags; (void)ace_type; (void)access_mask; (void)condition;
+  if (!acl || !sid || !trt_IsValidSid(sid)) {
+    if (ret_len) *ret_len = 0;
+    token_set_last_error(87);  // ERROR_INVALID_PARAMETER
+    return 0;
+  }
+  const u32 sid_len = trt_GetLengthSid(sid);
+  const u32 acl_size = *(const u16*)((const u8*)acl + 2);
+  const u32 ace_size = 8u + sid_len + 4u;
+  if (ret_len) *ret_len = ace_size;
+  if (acl_size < 8u + ace_size) {
+    token_set_last_error(122);  // ERROR_INSUFFICIENT_BUFFER
+    return 0;
+  }
+  return 1;
+}
+
 int trt_bridge_register_registry(void) {
   static const trt_named_fn k_advapi32_fns[] = {
       {"RegOpenKeyExW", (void*)&trt_RegOpenKeyExW},
@@ -1843,6 +1882,7 @@ int trt_bridge_register_registry(void) {
       {"BuildTrusteeWithSidW", (void*)&trt_BuildTrusteeWithSidW},
       {"GetEffectiveRightsFromAclW", (void*)&trt_GetEffectiveRightsFromAclW},
       {"CreateProcessWithLogonW", (void*)&trt_CreateProcessWithLogonW},
+      {"AddConditionalAce", (void*)&trt_AddConditionalAce},
   };
   const int n_adv = (int)(sizeof(k_advapi32_fns) / sizeof(k_advapi32_fns[0]));
   trt_module_register("advapi32.dll", TRT_ROUTE_BUILTIN, k_advapi32_fns, n_adv);

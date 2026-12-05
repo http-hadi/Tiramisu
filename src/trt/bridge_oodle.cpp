@@ -9,6 +9,7 @@
 #include "trt.h"
 
 #include <stdio.h>
+#include <string.h>
 
 namespace {
 namespace oodlelog { static void line(const char* s) { trt_core_log(s); } }
@@ -26,16 +27,44 @@ int TRT_GUEST_ABI oodle_OodleLZ_Decompress(const void* /*src*/, int /*src_len*/,
     return -1;
 }
 
+int TRT_GUEST_ABI oodle_OodleLZ_GetCompressedBufferSizeNeeded(int /*compressor*/, int raw_size) {
+    return raw_size + 274;
+}
+
+int TRT_GUEST_ABI oodle_OodleLZ_GetDecodeBufferSize(int /*compressor*/, int raw_size, int /*corruption_possible*/) {
+    return raw_size + 64;
+}
+
+int TRT_GUEST_ABI oodle_OodleLZ_GetCompressedStepForRawStep(const void* /*comp*/, int /*pos*/,
+                                                            int /*avail*/, int /*start*/,
+                                                            int /*raw*/, int* /*out_comp*/,
+                                                            int* /*out_raw*/) {
+    return -1;
+}
+
+void TRT_GUEST_ABI oodle_Oodle_GetConfigValues(void* out_cfg) {
+    if (out_cfg) memset(out_cfg, 0, 64);
+}
+void TRT_GUEST_ABI oodle_Oodle_SetConfigValues(const void* /*cfg*/) {}
 void* TRT_GUEST_ABI oodle_Oodle_GetErrorHandler(void) { return nullptr; }
 void TRT_GUEST_ABI oodle_Oodle_SetErrorHandler(void* /*fn*/) {}
+void* TRT_GUEST_ABI oodle_OodlePlugins_SetAssertion(void* /*fn*/) { return nullptr; }
+void* TRT_GUEST_ABI oodle_OodlePlugins_SetPrintf(void* /*fn*/) { return nullptr; }
 
 }  // extern "C"
 
 extern "C" int trt_bridge_register_oodle(void) {
     static const trt_named_fn k_fns[] = {
         {"OodleLZ_Decompress", (void*)&oodle_OodleLZ_Decompress},
+        {"OodleLZ_GetCompressedBufferSizeNeeded", (void*)&oodle_OodleLZ_GetCompressedBufferSizeNeeded},
+        {"OodleLZ_GetDecodeBufferSize", (void*)&oodle_OodleLZ_GetDecodeBufferSize},
+        {"OodleLZ_GetCompressedStepForRawStep", (void*)&oodle_OodleLZ_GetCompressedStepForRawStep},
+        {"Oodle_GetConfigValues", (void*)&oodle_Oodle_GetConfigValues},
+        {"Oodle_SetConfigValues", (void*)&oodle_Oodle_SetConfigValues},
         {"Oodle_GetErrorHandler", (void*)&oodle_Oodle_GetErrorHandler},
         {"Oodle_SetErrorHandler", (void*)&oodle_Oodle_SetErrorHandler},
+        {"OodlePlugins_SetAssertion", (void*)&oodle_OodlePlugins_SetAssertion},
+        {"OodlePlugins_SetPrintf", (void*)&oodle_OodlePlugins_SetPrintf},
     };
     static const char* const k_oodle_mods[] = {
         "oo2core_9_win64.dll", "oo2core_8_win64.dll", "oo2core_7_win64.dll",

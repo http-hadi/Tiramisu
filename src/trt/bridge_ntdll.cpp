@@ -136,6 +136,50 @@ u32 TRT_GUEST_ABI nt_NtClose(void* h) {
   return trt_CloseHandle(h) ? k_status_ok : k_status_invalid_handle;
 }
 
+static bool is_tiramisu_tagged_handle(void* h) {
+  const uintptr_t hv = (uintptr_t)h;
+  if (hv == (uintptr_t)-1 || hv == (uintptr_t)-2) return true;
+  if ((hv >> 20) == 0x777u) return true;
+  if ((hv & 0xFFF00000u) == 0x5B000000u) return true;
+  if ((hv & 0xFF000000u) == 0x5C000000u) return true;  // pe32 threads
+  if ((hv >> 28) == 2u || (hv >> 28) == 3u) return true;  // sync 0x25b/0x35b
+  if ((hv & 0xFF000000u) == 0x77000000u) return true;
+  if ((hv & 0xFF000000u) == 0x4D000000u) return true;
+  return false;
+}
+
+u32 TRT_GUEST_ABI nt_NtQueryObject(void* h, u32 cls, void* buf, u32 len, u32* ret_len) {
+  if (!h) return k_status_invalid_handle;
+  if (!is_tiramisu_tagged_handle(h) && !trt_file_os(h)) {
+    if (ret_len) *ret_len = 0u;
+    return k_status_invalid_handle;
+  }
+  if (cls == 0 /* ObjectBasicInformation */) {
+    if (ret_len) *ret_len = 56u;
+    if (!buf || len < 56u) return 0xC0000004u;  // STATUS_INFO_LENGTH_MISMATCH
+    memset(buf, 0, 56u);
+    u32* d = (u32*)buf;
+    d[2] = 1u;  // HandleCount
+    d[3] = 1u;  // PointerCount
+    return k_status_ok;
+  }
+  if (cls == 4 /* ObjectHandleFlagInformation */) {
+    if (ret_len) *ret_len = 2u;
+    if (!buf || len < 2u) return 0xC0000004u;
+    memset(buf, 0, 2u);
+    return k_status_ok;
+  }
+  if (ret_len) *ret_len = 0u;
+  return 0xC0000002u;  // STATUS_NOT_IMPLEMENTED (safe: never hits OS handle check)
+}
+
+u32 TRT_GUEST_ABI nt_NtSetInformationObject(void* h, u32 cls, void* buf, u32 len) {
+  (void)buf; (void)len; (void)cls;
+  if (!h) return k_status_invalid_handle;
+  if (!is_tiramisu_tagged_handle(h) && !trt_file_os(h)) return k_status_invalid_handle;
+  return k_status_ok;
+}
+
 struct io_status_block {
   u64 status;
   u64 info;
@@ -1237,6 +1281,10 @@ int trt_bridge_register_ntdll(void) {
       {"NtFreeVirtualMemory", (void*)&nt_NtFreeVirtualMemory},
       {"NtProtectVirtualMemory", (void*)&nt_NtProtectVirtualMemory},
       {"NtClose", (void*)&nt_NtClose},
+      {"NtQueryObject", (void*)&nt_NtQueryObject},
+      {"ZwQueryObject", (void*)&nt_NtQueryObject},
+      {"NtSetInformationObject", (void*)&nt_NtSetInformationObject},
+      {"ZwSetInformationObject", (void*)&nt_NtSetInformationObject},
       {"NtQueryInformationFile", (void*)&nt_NtQueryInformationFile},
       {"NtQueryDirectoryFile", (void*)&nt_NtQueryDirectoryFile},
       {"ZwQueryDirectoryFile", (void*)&nt_NtQueryDirectoryFile},

@@ -20,6 +20,11 @@
 #include <string.h>
 #include <sys/stat.h>
 
+static void* g_ucrt_open_osfhandle_fn = nullptr;
+extern "C" void trt_set_ucrt_open_osfhandle(void* fn) {
+  g_ucrt_open_osfhandle_fn = fn;
+}
+
 namespace {
 
 char lower_ascii(char c) {
@@ -32,6 +37,14 @@ bool name_eq(const char* a, const char* b) {
   for (; a[i] && b[i]; ++i)
     if (lower_ascii(a[i]) != lower_ascii(b[i])) return false;
   return a[i] == b[i];  // both ended (b may be the shorter registered name)
+}
+
+bool starts_with_ci(const char* s, const char* pfx) {
+  if (!s || !pfx) return false;
+  for (size_t i = 0; pfx[i]; ++i) {
+    if (!s[i] || lower_ascii(s[i]) != lower_ascii(pfx[i])) return false;
+  }
+  return true;
 }
 
 struct builtin_mod {
@@ -92,8 +105,17 @@ const dll_alias k_dll_aliases[] = {
 const char* dll_alias_lookup(const char* name);  // defined below (case-insens)
 
 int find_module(const char* name) {
+  if (!name) return -1;
   for (int i = 0; i < g_module_count; ++i)
     if (name_eq(name, g_modules[i].name)) return i;
+  // PE export forwarders omit ".dll" (e.g. "KERNELBASE.CreateFileW" -> "KERNELBASE").
+  if (!strchr(name, '.') && !strchr(name, '\\') && !strchr(name, '/')) {
+    char with_ext[64];
+    if (snprintf(with_ext, sizeof(with_ext), "%s.dll", name) < (int)sizeof(with_ext)) {
+      for (int i = 0; i < g_module_count; ++i)
+        if (name_eq(with_ext, g_modules[i].name)) return i;
+    }
+  }
   return -1;
 }
 
@@ -185,6 +207,7 @@ static bool is_crt_module(const char* name) {
 
 bool is_overridable_module(const char* name) {
   if (is_crt_module(name)) return native_crt_enabled();
+  if (trt_apiset_is_contract(name)) return false;
   static const char* kNoOverride[] = {
       "kernel32.dll", "ntdll.dll", "user32.dll", "gdi32.dll",
       "advapi32.dll", "ole32.dll", "oleaut32.dll", "comctl32.dll",
@@ -297,6 +320,18 @@ void* resolve_module_export(const char* module, const char* symbol,
                             u16 ordinal, bool allow_placeholder) {
   if (!module || (!symbol && !ordinal)) return nullptr;
   load_shims_if_needed();
+  // Xbox UWP forwards some Win32 APIs via kernel32legacy.dll; route it onto
+  // our handle-guarded kernel32 table so synthetic handles never leak to OS.
+  if (name_eq(module, "kernel32legacy.dll") || name_eq(module, "kernel32legacy"))
+    module = "kernel32.dll";
+  // Intercept ucrtbase handle-adoption before OS ucrtbase passes synthetic
+  // handles into kernelbase!GetFileType (STATUS_INVALID_HANDLE 0xc0000008).
+  if (!ordinal && symbol && g_ucrt_open_osfhandle_fn &&
+      (name_eq(module, "ucrtbase.dll") ||
+       starts_with_ci(module, "api-ms-win-crt-")) &&
+      strcmp(symbol, "_open_osfhandle") == 0) {
+    return g_ucrt_open_osfhandle_fn;
+  }
 
   // ---- native DLL override -------------------------------------------
   // A game-shipped DLL shadows our builtin bridge for overridable API

@@ -156,6 +156,8 @@ void x86_halt(x86_context* ctx, uint32_t address);
 void x86_jit_note_write(x86_context* ctx, uint32_t addr);
 // Drop every cached basic block.
 void x86_jit_flush(x86_context* ctx);
+// Release cache storage owned by `ctx` without touching shared guest memory.
+void x86_jit_free(x86_context* ctx);
 // Execute one cached (or freshly recompiled) basic block on this guest VA.
 // Returns 1 when a block ran, 0 when the address is not recompilable (the
 // caller should fall back to x86_step), -1 on a fatal guest error.

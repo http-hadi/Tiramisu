@@ -412,6 +412,28 @@ int TRT_GUEST_ABI miles_AIL_minimum_sample_buffer_size(void* dig, int rate, int 
   if (bytes < 1024u) bytes = 1024u;
   return (int)bytes;
 }
+void* TRT_GUEST_ABI miles_AIL_mem_alloc_lock(int bytes) {
+  return calloc(1, bytes ? (size_t)bytes : 64u);
+}
+int TRT_GUEST_ABI miles_AIL_init_sample12(void* sam, int format, unsigned flags) {
+  (void)flags;
+  return miles_AIL_init_sample(sam, format);
+}
+int TRT_GUEST_ABI miles_AIL_set_sample_channel_levels12(void* sam,
+                                                        const float* levels,
+                                                        int n) {
+  float l1 = (levels && n > 0) ? levels[0] : 1.0f;
+  float l2 = (levels && n > 1) ? levels[1] : l1;
+  float l3 = (levels && n > 2) ? levels[2] : 0.0f;
+  float l4 = (levels && n > 3) ? levels[3] : 0.0f;
+  return miles_AIL_set_sample_channel_levels(sam, l1, l2, l3, l4);
+}
+int TRT_GUEST_ABI miles_AIL_sample_buffer_info20(void* sam, void* p_pos,
+                                                 void* p_len, void* p_max_len,
+                                                 void* p_pool_len) {
+  return miles_AIL_sample_buffer_info(sam, p_pos, p_len, p_max_len, p_pool_len,
+                                      nullptr);
+}
 void* TRT_GUEST_ABI miles_AIL_mem_alloc_lock_info(int bytes, void* p1, void* p2) {
   (void)p1; (void)p2;
   return calloc(1, bytes ? bytes : 64);
@@ -517,6 +539,7 @@ extern "C" int trt_bridge_register_miles(void) {
       {"AIL_resume_sample", (void*)&miles_AIL_resume_sample},
       {"AIL_register_EOB_callback", (void*)&miles_AIL_register_EOB_callback},
       {"AIL_sample_buffer_available", (void*)&miles_AIL_sample_buffer_available},
+      {"AIL_sample_buffer_ready", (void*)&miles_AIL_sample_buffer_available},
       {"AIL_sample_buffer_info", (void*)&miles_AIL_sample_buffer_info},
       {"AIL_sample_user_data", (void*)&miles_AIL_sample_user_data},
       {"AIL_set_sample_user_data", (void*)&miles_AIL_set_sample_user_data},
@@ -524,6 +547,7 @@ extern "C" int trt_bridge_register_miles(void) {
       {"AIL_set_sample_channel_levels", (void*)&miles_AIL_set_sample_channel_levels},
       {"AIL_set_sample_playback_rate", (void*)&miles_AIL_set_sample_playback_rate},
       {"AIL_minimum_sample_buffer_size", (void*)&miles_AIL_minimum_sample_buffer_size},
+      {"AIL_mem_alloc_lock", (void*)&miles_AIL_mem_alloc_lock},
       {"AIL_mem_alloc_lock_info", (void*)&miles_AIL_mem_alloc_lock_info},
       {"AIL_mem_free_lock", (void*)&miles_AIL_mem_free_lock},
       // stdcall @n names for 32-bit imports
@@ -531,16 +555,21 @@ extern "C" int trt_bridge_register_miles(void) {
       {"_AIL_release_sample_handle@4", (void*)&miles_AIL_free_sample_handle},
       {"_AIL_digital_latency@4", (void*)&miles_AIL_digital_latency},
       {"_AIL_init_sample@8", (void*)&miles_AIL_init_sample},
+      {"_AIL_init_sample@12", (void*)&miles_AIL_init_sample12},
       {"_AIL_load_sample_buffer@16", (void*)&miles_AIL_load_sample_buffer},
+      {"_AIL_mem_alloc_lock@4", (void*)&miles_AIL_mem_alloc_lock},
       {"_AIL_mem_alloc_lock_info@12", (void*)&miles_AIL_mem_alloc_lock_info},
       {"_AIL_mem_free_lock@4", (void*)&miles_AIL_mem_free_lock},
       {"_AIL_minimum_sample_buffer_size@12", (void*)&miles_AIL_minimum_sample_buffer_size},
       {"_AIL_register_EOB_callback@8", (void*)&miles_AIL_register_EOB_callback},
       {"_AIL_resume_sample@4", (void*)&miles_AIL_resume_sample},
       {"_AIL_sample_buffer_available@4", (void*)&miles_AIL_sample_buffer_available},
+      {"_AIL_sample_buffer_ready@4", (void*)&miles_AIL_sample_buffer_available},
+      {"_AIL_sample_buffer_info@20", (void*)&miles_AIL_sample_buffer_info20},
       {"_AIL_sample_buffer_info@24", (void*)&miles_AIL_sample_buffer_info},
       {"_AIL_sample_user_data@8", (void*)&miles_AIL_sample_user_data},
       {"_AIL_set_sample_buffer_count@8", (void*)&miles_AIL_set_sample_buffer_count},
+      {"_AIL_set_sample_channel_levels@12", (void*)&miles_AIL_set_sample_channel_levels12},
       {"_AIL_set_sample_channel_levels@20", (void*)&miles_AIL_set_sample_channel_levels},
       {"_AIL_set_sample_playback_rate@8", (void*)&miles_AIL_set_sample_playback_rate},
       {"_AIL_set_sample_user_data@12", (void*)&miles_AIL_set_sample_user_data},

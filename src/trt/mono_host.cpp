@@ -131,6 +131,21 @@ u32 rd32(const u8* p) {
 
 }  // namespace
 
+static bool mono_has_module_ext(const char* nm) {
+  if (!nm) return false;
+  const size_t len = strlen(nm);
+  if (len < 4) return false;
+  const char* ext = nm + (len - 4);
+  return (ext[0] == '.' &&
+          (ext[1] == 'd' || ext[1] == 'D') &&
+          (ext[2] == 'l' || ext[2] == 'L') &&
+          (ext[3] == 'l' || ext[3] == 'L')) ||
+         (ext[0] == '.' &&
+          (ext[1] == 'e' || ext[1] == 'E') &&
+          (ext[2] == 'x' || ext[2] == 'X') &&
+          (ext[3] == 'e' || ext[3] == 'E'));
+}
+
 extern "C" const char* trt_mono_last_error(void) { return g_last_error; }
 
 extern "C" int trt_mono_host_present(void) {
@@ -417,8 +432,10 @@ MonoAssembly* mod_assembly_preload_uwp(MonoAssemblyName* aname,
   if (!nm || !nm[0]) return nullptr;
   s_in_hook = true;
   MonoAssembly* res = nullptr;
+  const bool has_ext = mono_has_module_ext(nm);
   for (const auto& dir : g_mono_mod_search_dirs) {
-    for (const char* ext : {".dll", ".exe"}) {
+    for (int ei = 0; ei < (has_ext ? 1 : 2); ++ei) {
+      const char* ext = has_ext ? "" : (ei == 0 ? ".dll" : ".exe");
       std::string cand = dir + "\\" + nm + ext;
       if (mono_file_readable(cand)) {
         MonoImageOpenStatus st = MONO_IMAGE_OK;
@@ -1003,8 +1020,10 @@ MonoAssembly* mod_assembly_preload_linux(MonoAssemblyName* aname,
   const char* nm = g_mono.p_mono_assembly_name_get_name(aname);
   if (!nm || !nm[0]) return nullptr;
   s_in_hook = true;
+  const bool has_ext = mono_has_module_ext(nm);
   for (const auto& dir : g_mono_mod_search_dirs) {
-    for (const char* ext : {".dll", ".exe"}) {
+    for (int ei = 0; ei < (has_ext ? 1 : 2); ++ei) {
+      const char* ext = has_ext ? "" : (ei == 0 ? ".dll" : ".exe");
       std::string cand = dir + "/" + nm + ext;
       if (mono_file_readable(cand)) {
         MonoImageOpenStatus st = MONO_IMAGE_OK;

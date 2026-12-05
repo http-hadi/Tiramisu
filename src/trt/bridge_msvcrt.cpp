@@ -1498,6 +1498,90 @@ i32 TRT_GUEST_ABI crt__fstat64(i32 gfd, win64_stat64* out) {
   out->w_ctime = (i64)st.st_ctime;
   return 0;
 }
+extern "C" FILE* trt_file_os(void* h);
+
+i32 TRT_GUEST_ABI crt__open_osfhandle(i64 osfhandle, i32 flags) {
+  (void)flags;
+  if (osfhandle == 0 || osfhandle == -1) {
+    set_errno_from_host(EBADF);
+    return -1;
+  }
+  if (osfhandle == -10 || osfhandle == -11 || osfhandle == -12) {
+    return (i32)(-osfhandle - 10);
+  }
+  FILE* osf = trt_file_os((void*)(uintptr_t)osfhandle);
+  if (!osf) {
+    set_errno_from_host(EBADF);
+    return -1;
+  }
+#ifdef _WIN32
+  int raw_fd = ::_fileno(osf);
+  int dup_fd = (raw_fd >= 0) ? ::_dup(raw_fd) : -1;
+  FILE* own = (dup_fd >= 0) ? ::_fdopen(dup_fd, "r+b") : osf;
+#else
+  int raw_fd = fileno(osf);
+  int dup_fd = (raw_fd >= 0) ? dup(raw_fd) : -1;
+  FILE* own = (dup_fd >= 0) ? fdopen(dup_fd, "rb") : osf;
+#endif
+  msvcrt_FILE* slot = alloc_file_slot(own ? own : osf, dup_fd >= 0 ? dup_fd : raw_fd);
+  if (!slot) {
+    if (own && own != osf) fclose(own);
+    else if (dup_fd >= 0) {
+#ifdef _WIN32
+      ::_close(dup_fd);
+#else
+      close(dup_fd);
+#endif
+    }
+    set_errno_from_host(EMFILE);
+    return -1;
+  }
+  return (i32)(slot - &g_files[0]);
+}
+
+// Guard real OS ucrtbase!_open_osfhandle against Tiramisu synthetic handles
+// (0x777... VFS handles, 0x5B... sync handles, -10..-12 stdio pseudo handles).
+// Passing a synthetic handle to OS GetFileType raises 0xC0000008 under UWP
+// strict-handle policy (PrismLauncher Qt6Core.dll crash).
+extern "C" i32 TRT_GUEST_ABI trt_ucrt_open_osfhandle(i64 osfhandle, i32 flags) {
+#ifdef _WIN32
+  const u64 hv = (u64)osfhandle;
+  if (osfhandle == -10 || osfhandle == -11 || osfhandle == -12) {
+    const int std_fd = (int)(-osfhandle - 10);
+    const int dup_fd = ::_dup(std_fd);
+    if (dup_fd >= 0) return dup_fd;
+    return ::_open("NUL", (std_fd == 0) ? _O_RDONLY : _O_WRONLY);
+  }
+  if ((hv >> 20) == 0x777ull) {
+    FILE* f = trt_file_os((void*)(uintptr_t)hv);
+    if (!f) { ::_set_errno(EBADF); return -1; }
+    const int hfd = ::_fileno(f);
+    const int dup_fd = (hfd >= 0) ? ::_dup(hfd) : -1;
+    if (dup_fd < 0) { ::_set_errno(EBADF); return -1; }
+    if (flags & _O_TEXT) ::_setmode(dup_fd, _O_TEXT);
+    else if (flags & _O_BINARY) ::_setmode(dup_fd, _O_BINARY);
+    return dup_fd;
+  }
+  // Reject non-file synthetic handles before OS GetFileType can trap.
+  if (hv == 0 || hv == (u64)-1 || (hv & 0xFFF00000ull) == 0x5B000000ull ||
+      (hv >> 20) == 0x530ull || (hv & 0xFFFF0000ull) == 0x70000000ull ||
+      (hv >> 20) == 0x778ull) {
+    ::_set_errno(EBADF);
+    return -1;
+  }
+  using pfn_open_osf = i32 (TRT_GUEST_ABI*)(i64, i32);
+  static pfn_open_osf s_real = []() -> pfn_open_osf {
+    HMODULE u = ::GetModuleHandleW(L"ucrtbase.dll");
+    return u ? (pfn_open_osf)::GetProcAddress(u, "_open_osfhandle") : nullptr;
+  }();
+  if (s_real) return s_real(osfhandle, flags);
+  ::_set_errno(EBADF);
+  return -1;
+#else
+  return crt__open_osfhandle(osfhandle, flags);
+#endif
+}
+
 i64 TRT_GUEST_ABI crt__get_osfhandle(i32 gfd) {
   int hfd = host_fd_of(gfd);
   if (hfd < 0) { set_errno_from_host(EBADF); return -1; }
@@ -2895,6 +2979,7 @@ const trt_named_fn k_msvcrt_fns[] = {
     {"_chsize",            (void*)&crt__chsize},
     {"_fstat",             (void*)&crt__fstat},
     {"_fstat64",           (void*)&crt__fstat64},
+    {"_open_osfhandle",    (void*)&crt__open_osfhandle},
     {"_get_osfhandle",     (void*)&crt__get_osfhandle},
     {"_wchdir",            (void*)&crt__wchdir},
     {"_chdir",             (void*)&crt__chdir},
@@ -3027,7 +3112,10 @@ const trt_named_fn k_msvcrt_fns[] = {
 
 }  // namespace
 
+extern "C" void trt_set_ucrt_open_osfhandle(void* fn);
+
 extern "C" int trt_bridge_register_msvcrt(void) {
+  trt_set_ucrt_open_osfhandle((void*)&trt_ucrt_open_osfhandle);
   trt_module_register("msvcrt.dll", TRT_ROUTE_BUILTIN, k_msvcrt_fns,
                       (int)(sizeof(k_msvcrt_fns) / sizeof(k_msvcrt_fns[0])));
   return 0;

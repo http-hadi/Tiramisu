@@ -782,7 +782,76 @@ i32 TRT_GUEST_ABI uxt_GetCurrentThemeName(u16* name, int name_chars,
 }
 int TRT_GUEST_ABI uxt_ShouldAppsUseDarkMode(void) { return 1; }
 int TRT_GUEST_ABI uxt_AllowDarkModeForWindow(void*, int) { return 1; }
+extern "C" void* TRT_GUEST_ABI trt_CreateRectRgn(i32 a, i32 b, i32 c, i32 d);
+
 int TRT_GUEST_ABI uxt_SetPreferredAppMode(int) { return 1; }
+
+i32 TRT_GUEST_ABI uxt_DrawThemeTextEx(void*, void*, int, int, const u16*, int,
+                                      u32, void*, const void*) {
+  return 0;  // S_OK (rendered/accepted)
+}
+
+i32 TRT_GUEST_ABI uxt_GetThemeSysFont(void*, int, void* plf) {
+  if (!plf) return (i32)0x80070057u;
+  memset(plf, 0, 92);
+  *(i32*)((u8*)plf + 0) = -12;   // lfHeight
+  *(i32*)((u8*)plf + 16) = 400;  // lfWeight = FW_NORMAL
+  *(u8*)((u8*)plf + 23) = 1;     // lfCharSet = DEFAULT_CHARSET
+  static const char kFace[] = "Segoe UI";
+  u16* face = (u16*)((u8*)plf + 28);
+  for (size_t i = 0; kFace[i]; ++i) face[i] = (u8)kFace[i];
+  return 0;
+}
+
+i32 TRT_GUEST_ABI uxt_SetWindowThemeAttribute(void*, u32, const void*, u32) {
+  return 0;
+}
+
+i32 TRT_GUEST_ABI uxt_GetThemeBackgroundRegion(void*, void*, int, int,
+                                               const void* pRect, void** pRgn) {
+  if (!pRgn) return (i32)0x80070057u;
+  if (pRect) {
+    const i32* r = (const i32*)pRect;
+    *pRgn = trt_CreateRectRgn(r[0], r[1], r[2], r[3]);
+  } else {
+    *pRgn = trt_CreateRectRgn(0, 0, 1, 1);
+  }
+  return *pRgn ? 0 : (i32)0x8007000Eu;
+}
+
+i32 TRT_GUEST_ABI uxt_GetThemeEnumValue(void*, int, int, int, int* piVal) {
+  if (piVal) *piVal = 0;
+  return (i32)0x80070490u;  // E_PROP_ID_UNSUPPORTED
+}
+
+i32 TRT_GUEST_ABI uxt_GetThemePropertyOrigin(void*, int, int, int, int* pOrig) {
+  if (!pOrig) return (i32)0x80070057u;
+  *pOrig = 4;  // PO_NOTFOUND
+  return 0;
+}
+
+i32 TRT_GUEST_ABI uxt_GetThemeTransitionDuration(void*, int, int, int, int,
+                                                 u32* pdwDur) {
+  if (!pdwDur) return (i32)0x80070057u;
+  *pdwDur = 0;
+  return 0;
+}
+
+void* TRT_GUEST_ABI uxt_GetWindowTheme(void*) {
+  return nullptr;
+}
+
+i32 TRT_GUEST_ABI uxt_DrawThemeParentBackground(void*, void*, const void*) {
+  return 0;
+}
+
+i32 TRT_GUEST_ABI uxt_GetThemeBackgroundContentRect(void*, void*, int, int,
+                                                    const void* pBound,
+                                                    void* pContent) {
+  if (!pBound || !pContent) return (i32)0x80070057u;
+  memcpy(pContent, pBound, 16);
+  return 0;
+}
 
 // ---- 10. msimg32.dll — real blended blits on the GDI raster surface -------
 //
@@ -2365,6 +2434,170 @@ static u32 TRT_GUEST_ABI tbs_Tbsi_Get_TCG_Log(void* hContext, u8* pOutputBuf, u3
   return TBS_E_TPM_NOT_FOUND_;
 }
 
+static u32 TRT_GUEST_ABI tbs_Tbsip_Submit_Command(void*, u32, u32, const void*,
+                                                  u32, void*, u32* pcbResult) {
+  if (pcbResult) *pcbResult = 0;
+  return TBS_E_TPM_NOT_FOUND_;
+}
+
+// bthprops.cpl (Bluetooth Classic discovery APIs)
+static void* TRT_GUEST_ABI bth_BluetoothFindFirstRadio(const void*, void** phRadio) {
+  if (phRadio) *phRadio = nullptr;
+  trt_SetLastError(259u);  // ERROR_NO_MORE_ITEMS
+  return nullptr;
+}
+static int TRT_GUEST_ABI bth_BluetoothFindRadioClose(void*) { return 1; }
+static u32 TRT_GUEST_ABI bth_BluetoothGetRadioInfo(void*, void*) {
+  return 6u;  // ERROR_INVALID_HANDLE
+}
+static void* TRT_GUEST_ABI bth_BluetoothFindFirstDevice(const void*, void*) {
+  trt_SetLastError(259u);  // ERROR_NO_MORE_ITEMS
+  return nullptr;
+}
+static int TRT_GUEST_ABI bth_BluetoothFindNextDevice(void*, void*) {
+  trt_SetLastError(259u);
+  return 0;
+}
+static int TRT_GUEST_ABI bth_BluetoothFindDeviceClose(void*) { return 1; }
+static int TRT_GUEST_ABI bth_BluetoothEnableDiscovery(void*, int) { return 0; }
+static int TRT_GUEST_ABI bth_BluetoothEnableIncomingConnections(void*, int) { return 0; }
+static int TRT_GUEST_ABI bth_BluetoothIsConnectable(void*) { return 0; }
+static u32 TRT_GUEST_ABI bth_BluetoothSdpGetAttributeValue(const void*, u32,
+                                                           u16, void*) {
+  return 1168u;  // ERROR_NOT_FOUND
+}
+static u32 TRT_GUEST_ABI bth_BluetoothSdpGetContainerElementData(const void*, u32,
+                                                                 void**, void*) {
+  return 259u;  // ERROR_NO_MORE_ITEMS
+}
+
+// libcef.dll C API (for Chromium Embedded Framework hosts; native 64-bit layout;
+// PE32 calls intercept in x86_bridge for 32-bit cef_string layout safety)
+struct cef_str64 { u16* str; size_t len; void (*dtor)(u16*); };
+struct cef_str8_64 { char* str; size_t len; void (*dtor)(char*); };
+static void cef64_wfree(u16* p) { free(p); }
+static void cef64_cfree(char* p) { free(p); }
+static void TRT_GUEST_ABI cef_string_utf16_clear_fn(cef_str64* s) {
+  if (!s) return;
+  if (s->dtor && s->str) s->dtor(s->str);
+  s->str = nullptr; s->len = 0; s->dtor = nullptr;
+}
+static int TRT_GUEST_ABI cef_string_utf16_cmp_fn(const cef_str64* a, const cef_str64* b) {
+  size_t la = (a && a->str) ? a->len : 0, lb = (b && b->str) ? b->len : 0;
+  size_t m = la < lb ? la : lb;
+  for (size_t i = 0; i < m; ++i)
+    if (a->str[i] != b->str[i]) return a->str[i] < b->str[i] ? -1 : 1;
+  return la < lb ? -1 : (la > lb ? 1 : 0);
+}
+static int TRT_GUEST_ABI cef_string_utf16_set_fn(const u16* src, size_t len,
+                                                 cef_str64* out, int copy) {
+  if (!out) return 0;
+  cef_string_utf16_clear_fn(out);
+  if (!src || !len) return 1;
+  if (copy) {
+    u16* p = (u16*)malloc((len + 1) * sizeof(u16));
+    if (!p) return 0;
+    memcpy(p, src, len * sizeof(u16));
+    p[len] = 0;
+    out->str = p; out->len = len; out->dtor = cef64_wfree;
+  } else {
+    out->str = const_cast<u16*>(src); out->len = len; out->dtor = nullptr;
+  }
+  return 1;
+}
+static int TRT_GUEST_ABI cef_string_utf8_to_utf16_fn(const char* src, size_t len,
+                                                     cef_str64* out) {
+  if (!out) return 0;
+  cef_string_utf16_clear_fn(out);
+  if (!src || !len) return 1;
+  u16* p = (u16*)malloc((len + 1) * sizeof(u16));
+  if (!p) return 0;
+  for (size_t i = 0; i < len; ++i) p[i] = (u8)src[i];
+  p[len] = 0;
+  out->str = p; out->len = len; out->dtor = cef64_wfree;
+  return 1;
+}
+static int TRT_GUEST_ABI cef_string_utf16_to_utf8_fn(const u16* src, size_t len,
+                                                     cef_str8_64* out) {
+  if (!out) return 0;
+  if (out->dtor && out->str) out->dtor(out->str);
+  out->str = nullptr; out->len = 0; out->dtor = nullptr;
+  if (!src || !len) return 1;
+  char* p = (char*)malloc(len + 1);
+  if (!p) return 0;
+  for (size_t i = 0; i < len; ++i) p[i] = (src[i] < 0x80) ? (char)src[i] : '?';
+  p[len] = 0;
+  out->str = p; out->len = len; out->dtor = cef64_cfree;
+  return 1;
+}
+static void TRT_GUEST_ABI cef_string_utf8_clear_fn(cef_str8_64* s) {
+  if (!s) return;
+  if (s->dtor && s->str) s->dtor(s->str);
+  s->str = nullptr; s->len = 0; s->dtor = nullptr;
+}
+static void TRT_GUEST_ABI cef_string_userfree_utf16_free_fn(cef_str64* s) {
+  if (!s) return;
+  cef_string_utf16_clear_fn(s);
+  free(s);
+}
+static void* TRT_GUEST_ABI cef_string_list_alloc_fn(void) {
+  return new std::vector<std::vector<u16>>();
+}
+static void TRT_GUEST_ABI cef_string_list_free_fn(void* l) {
+  delete static_cast<std::vector<std::vector<u16>>*>(l);
+}
+static size_t TRT_GUEST_ABI cef_string_list_size_fn(void* l) {
+  return l ? static_cast<std::vector<std::vector<u16>>*>(l)->size() : 0;
+}
+static int TRT_GUEST_ABI cef_string_list_value_fn(void* l, size_t idx, cef_str64* v) {
+  auto* vec = static_cast<std::vector<std::vector<u16>>*>(l);
+  if (!vec || idx >= vec->size() || !v) return 0;
+  return cef_string_utf16_set_fn((*vec)[idx].data(), (*vec)[idx].size(), v, 1);
+}
+static void TRT_GUEST_ABI cef_string_list_append_fn(void* l, const cef_str64* v) {
+  auto* vec = static_cast<std::vector<std::vector<u16>>*>(l);
+  if (!vec || !v || !v->str) return;
+  vec->emplace_back(v->str, v->str + v->len);
+}
+struct cef_kv_list64 { std::vector<std::pair<std::vector<u16>, std::vector<u16>>> items; };
+static void* TRT_GUEST_ABI cef_string_map_alloc_fn(void) { return new cef_kv_list64(); }
+static void TRT_GUEST_ABI cef_string_map_free_fn(void* m) { delete static_cast<cef_kv_list64*>(m); }
+static size_t TRT_GUEST_ABI cef_string_map_size_fn(void* m) {
+  return m ? static_cast<cef_kv_list64*>(m)->items.size() : 0;
+}
+static int TRT_GUEST_ABI cef_string_map_key_fn(void* m, size_t idx, cef_str64* k) {
+  auto* mp = static_cast<cef_kv_list64*>(m);
+  if (!mp || idx >= mp->items.size()) return 0;
+  return cef_string_utf16_set_fn(mp->items[idx].first.data(), mp->items[idx].first.size(), k, 1);
+}
+static int TRT_GUEST_ABI cef_string_map_value_fn(void* m, size_t idx, cef_str64* v) {
+  auto* mp = static_cast<cef_kv_list64*>(m);
+  if (!mp || idx >= mp->items.size()) return 0;
+  return cef_string_utf16_set_fn(mp->items[idx].second.data(), mp->items[idx].second.size(), v, 1);
+}
+static int TRT_GUEST_ABI cef_string_map_append_fn(void* m, const cef_str64* k, const cef_str64* v) {
+  auto* mp = static_cast<cef_kv_list64*>(m);
+  if (!mp || !k || !v) return 0;
+  std::vector<u16> ks(k->str ? k->str : (const u16*)L"", k->str ? (k->str + k->len) : (const u16*)L"");
+  std::vector<u16> vs(v->str ? v->str : (const u16*)L"", v->str ? (v->str + v->len) : (const u16*)L"");
+  mp->items.emplace_back(std::move(ks), std::move(vs));
+  return 1;
+}
+static void* TRT_GUEST_ABI cef_ret_null_0(void) { return nullptr; }
+static void* TRT_GUEST_ABI cef_ret_null_1(void*) { return nullptr; }
+static void* TRT_GUEST_ABI cef_ret_null_2(void*, void*) { return nullptr; }
+static void* TRT_GUEST_ABI cef_v8_bool(int) { return nullptr; }
+static void* TRT_GUEST_ABI cef_v8_dbl(double) { return nullptr; }
+static void* TRT_GUEST_ABI cef_v8_arr(int) { return nullptr; }
+static int TRT_GUEST_ABI cef_execute_process_fn(const void*, void*, void*) {
+  return -1;  // Browser main process, not a child helper subprocess
+}
+static const char* TRT_GUEST_ABI cef_api_hash_fn(int entry) {
+  return entry == 0 ? "0000000000000000000000000000000000000000"
+                    : "cef_tiramisu_stub";
+}
+static void TRT_GUEST_ABI cef_log_fn(const char*, int, int, const char*) {}
+
 }  // namespace
 
 extern "C" int trt_bridge_register_sys_extras(void) {
@@ -2525,6 +2758,17 @@ extern "C" int trt_bridge_register_sys_extras(void) {
       {"ShouldAppsUseDarkMode", (void*)&uxt_ShouldAppsUseDarkMode},
       {"AllowDarkModeForWindow", (void*)&uxt_AllowDarkModeForWindow},
       {"SetPreferredAppMode", (void*)&uxt_SetPreferredAppMode},
+      {"#47", (void*)&uxt_DrawThemeBackgroundEx},
+      {"DrawThemeTextEx", (void*)&uxt_DrawThemeTextEx},
+      {"GetThemeSysFont", (void*)&uxt_GetThemeSysFont},
+      {"SetWindowThemeAttribute", (void*)&uxt_SetWindowThemeAttribute},
+      {"GetThemeBackgroundRegion", (void*)&uxt_GetThemeBackgroundRegion},
+      {"GetThemeEnumValue", (void*)&uxt_GetThemeEnumValue},
+      {"GetThemePropertyOrigin", (void*)&uxt_GetThemePropertyOrigin},
+      {"GetThemeTransitionDuration", (void*)&uxt_GetThemeTransitionDuration},
+      {"GetWindowTheme", (void*)&uxt_GetWindowTheme},
+      {"DrawThemeParentBackground", (void*)&uxt_DrawThemeParentBackground},
+      {"GetThemeBackgroundContentRect", (void*)&uxt_GetThemeBackgroundContentRect},
   };
   trt_module_register("uxtheme.dll", TRT_ROUTE_BUILTIN, k_uxtheme,
                       (int)(sizeof(k_uxtheme) / sizeof(k_uxtheme[0])));
@@ -2848,8 +3092,71 @@ extern "C" int trt_bridge_register_sys_extras(void) {
       {"Tbsip_Context_Close", (void*)&tbs_Tbsip_Context_Close},
       {"Tbsi_GetDeviceInfo", (void*)&tbs_Tbsi_GetDeviceInfo},
       {"Tbsi_Get_TCG_Log", (void*)&tbs_Tbsi_Get_TCG_Log},
+      {"Tbsip_Submit_Command", (void*)&tbs_Tbsip_Submit_Command},
   };
   trt_module_register("tbs.dll", TRT_ROUTE_BUILTIN, k_tbs,
                       (int)(sizeof(k_tbs) / sizeof(k_tbs[0])));
+
+  static const trt_named_fn k_bthprops[] = {
+      {"BluetoothFindFirstRadio", (void*)&bth_BluetoothFindFirstRadio},
+      {"BluetoothFindRadioClose", (void*)&bth_BluetoothFindRadioClose},
+      {"BluetoothGetRadioInfo", (void*)&bth_BluetoothGetRadioInfo},
+      {"BluetoothFindFirstDevice", (void*)&bth_BluetoothFindFirstDevice},
+      {"BluetoothFindNextDevice", (void*)&bth_BluetoothFindNextDevice},
+      {"BluetoothFindDeviceClose", (void*)&bth_BluetoothFindDeviceClose},
+      {"BluetoothEnableDiscovery", (void*)&bth_BluetoothEnableDiscovery},
+      {"BluetoothEnableIncomingConnections", (void*)&bth_BluetoothEnableIncomingConnections},
+      {"BluetoothIsConnectable", (void*)&bth_BluetoothIsConnectable},
+      {"BluetoothSdpGetAttributeValue", (void*)&bth_BluetoothSdpGetAttributeValue},
+      {"BluetoothSdpGetContainerElementData", (void*)&bth_BluetoothSdpGetContainerElementData},
+  };
+  trt_module_register("bthprops.cpl", TRT_ROUTE_BUILTIN, k_bthprops,
+                      (int)(sizeof(k_bthprops) / sizeof(k_bthprops[0])));
+  trt_module_register("bthprops.dll", TRT_ROUTE_BUILTIN, k_bthprops,
+                      (int)(sizeof(k_bthprops) / sizeof(k_bthprops[0])));
+
+  static const trt_named_fn k_libcef[] = {
+      {"cef_string_utf16_clear", (void*)&cef_string_utf16_clear_fn},
+      {"cef_string_utf16_cmp", (void*)&cef_string_utf16_cmp_fn},
+      {"cef_string_utf8_to_utf16", (void*)&cef_string_utf8_to_utf16_fn},
+      {"cef_string_utf16_to_utf8", (void*)&cef_string_utf16_to_utf8_fn},
+      {"cef_string_utf8_clear", (void*)&cef_string_utf8_clear_fn},
+      {"cef_string_utf16_set", (void*)&cef_string_utf16_set_fn},
+      {"cef_string_userfree_utf16_free", (void*)&cef_string_userfree_utf16_free_fn},
+      {"cef_value_create", (void*)&cef_ret_null_0},
+      {"cef_string_list_alloc", (void*)&cef_string_list_alloc_fn},
+      {"cef_string_list_free", (void*)&cef_string_list_free_fn},
+      {"cef_string_list_size", (void*)&cef_string_list_size_fn},
+      {"cef_string_list_value", (void*)&cef_string_list_value_fn},
+      {"cef_string_list_append", (void*)&cef_string_list_append_fn},
+      {"cef_string_map_alloc", (void*)&cef_string_map_alloc_fn},
+      {"cef_string_map_free", (void*)&cef_string_map_free_fn},
+      {"cef_string_map_size", (void*)&cef_string_map_size_fn},
+      {"cef_string_map_key", (void*)&cef_string_map_key_fn},
+      {"cef_string_map_value", (void*)&cef_string_map_value_fn},
+      {"cef_string_map_append", (void*)&cef_string_map_append_fn},
+      {"cef_string_multimap_alloc", (void*)&cef_string_map_alloc_fn},
+      {"cef_string_multimap_free", (void*)&cef_string_map_free_fn},
+      {"cef_string_multimap_size", (void*)&cef_string_map_size_fn},
+      {"cef_string_multimap_key", (void*)&cef_string_map_key_fn},
+      {"cef_string_multimap_value", (void*)&cef_string_map_value_fn},
+      {"cef_string_multimap_append", (void*)&cef_string_map_append_fn},
+      {"cef_dictionary_value_create", (void*)&cef_ret_null_0},
+      {"cef_list_value_create", (void*)&cef_ret_null_0},
+      {"cef_process_message_create", (void*)&cef_ret_null_1},
+      {"cef_v8context_get_current_context", (void*)&cef_ret_null_0},
+      {"cef_v8value_create_undefined", (void*)&cef_ret_null_0},
+      {"cef_v8value_create_bool", (void*)&cef_v8_bool},
+      {"cef_v8value_create_double", (void*)&cef_v8_dbl},
+      {"cef_v8value_create_string", (void*)&cef_ret_null_1},
+      {"cef_v8value_create_object", (void*)&cef_ret_null_2},
+      {"cef_v8value_create_array", (void*)&cef_v8_arr},
+      {"cef_v8value_create_function", (void*)&cef_ret_null_2},
+      {"cef_execute_process", (void*)&cef_execute_process_fn},
+      {"cef_api_hash", (void*)&cef_api_hash_fn},
+      {"cef_log", (void*)&cef_log_fn},
+  };
+  trt_module_register("libcef.dll", TRT_ROUTE_BUILTIN, k_libcef,
+                      (int)(sizeof(k_libcef) / sizeof(k_libcef[0])));
   return 0;
 }

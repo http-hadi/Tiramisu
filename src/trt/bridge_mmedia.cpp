@@ -271,6 +271,14 @@ u32 TRT_GUEST_ABI wsp_GetPrinterW(void*, u32, u8*, u32, u32* needed) {
   if (needed) *needed = 0;
   return 0;
 }
+u32 TRT_GUEST_ABI wsp_GetJobA(void*, u32, u32, u8*, u32, u32* needed) {
+  if (needed) *needed = 0;
+  return 0;
+}
+u32 TRT_GUEST_ABI wsp_GetJobW(void*, u32, u32, u8*, u32, u32* needed) {
+  if (needed) *needed = 0;
+  return 0;
+}
 
 int trt_bridge_register_mmedia(void) {
   static const trt_named_fn k_acm[] = {
@@ -314,6 +322,8 @@ int trt_bridge_register_mmedia(void) {
       {"EnumPrintersA", (void*)&wsp_EnumPrintersA},
       {"GetDefaultPrinterW", (void*)&wsp_GetDefaultPrinterW},
       {"GetPrinterW", (void*)&wsp_GetPrinterW},
+      {"GetJobA", (void*)&wsp_GetJobA},
+      {"GetJobW", (void*)&wsp_GetJobW},
   };
   trt_module_register("winspool.drv", TRT_ROUTE_BUILTIN, k_wsp,
                       (int)(sizeof(k_wsp) / sizeof(k_wsp[0])));

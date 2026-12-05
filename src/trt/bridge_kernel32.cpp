@@ -3402,8 +3402,9 @@ static void* load_library_impl(const u16* path, u32 flags) {
     }
     const char* b = path_basename(utf8_in);
     if (eq_ci(b, "steam_api64.dll") || eq_ci(b, "steam_api64") ||
-        eq_ci(b, "steam_api.dll") || eq_ci(b, "steam_api")) {
-      if (void* h = system_module_handle(b)) return h;
+        eq_ci(b, "steam_api.dll") || eq_ci(b, "steam_api") ||
+        trt_apiset_is_contract(b)) {
+      if (void* h = system_module_handle(b, trt_apiset_is_contract(b) != 0)) return h;
     }
     // If bare name (no path separators/drive) matches an already-loaded image
     // (including from SetDllDirectory / Plugins subdir), return that handle.
@@ -3707,8 +3708,25 @@ bool is_crash_helper_exe(const std::string& base) {
          base == "unitycrashhandler.exe" ||
          base == "crashpad_handler.exe" ||
          base == "crashreportclient.exe" ||
+         base == "crashreporter.exe" ||
+         base == "crashsender.exe" ||
+         base == "crashsender1402.exe" ||
+         base == "bugsplat.exe" ||
+         base == "bugsplat64.exe" ||
+         base == "werfault.exe" ||
+         base == "wermgr.exe" ||
+         base == "breakpad_handler.exe" ||
+         base == "sentry_crashpad.exe" ||
          base == "bssndrpt.exe" ||
-         base == "bssndrpt64.exe";
+         base == "bssndrpt64.exe" ||
+         base == "conhost.exe" ||
+         base == "dxsetup.exe" ||
+         base == "ueprereqsetup_x64.exe" ||
+         base == "vc_redist.x64.exe" ||
+         base == "vc_redist.x86.exe" ||
+         base == "epicwebhelper.exe" ||
+         base == "steamwebhelper.exe" ||
+         base == "cefprocess.exe";
 }
 
 } // namespace

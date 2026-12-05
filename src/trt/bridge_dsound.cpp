@@ -430,6 +430,19 @@ int TRT_GUEST_ABI trt_DirectSoundCaptureCreate8(const void*, void** out, void*) 
 u32 TRT_GUEST_ABI trt_DirectSoundCaptureEnumerateW(void*, void*) {
   return DS_OK_;  // zero capture devices
 }
+int TRT_GUEST_ABI trt_GetDeviceID(const void* guid_src, void* guid_dest) {
+  if (!guid_src || !guid_dest) return (int)0x80070057u;  // E_INVALIDARG
+  memcpy(guid_dest, guid_src, 16);
+  return DS_OK_;
+}
+int TRT_GUEST_ABI trt_DirectSoundFullDuplexCreate(
+    const void*, const void*, const void*, const void*, void*, u32,
+    void** pp_dsfd, void** pp_cap8, void** pp_buf8, void*) {
+  if (pp_dsfd) *pp_dsfd = nullptr;
+  if (pp_cap8) *pp_cap8 = nullptr;
+  if (pp_buf8) *pp_buf8 = nullptr;
+  return DSERR_UNSUPPORTED_;  // mic capture unsupported on console
+}
 
 // ---- vtables (SDK order) ----
 const void* g_ds8_vtbl[12] = {
@@ -475,13 +488,25 @@ const void* g_dsb_vtbl[22] = {
 int trt_bridge_register_dsound(void) {
   static const trt_named_fn k_fns[] = {
       {"DirectSoundCreate", (void*)&trt_DirectSoundCreate},
+      {"#1", (void*)&trt_DirectSoundCreate},
       {"DirectSoundCreate8", (void*)&trt_DirectSoundCreate8},
-      {"DirectSoundEnumerateW", (void*)&trt_DirectSoundEnumerateW},
+      {"#11", (void*)&trt_DirectSoundCreate8},
       {"DirectSoundEnumerateA", (void*)&trt_DirectSoundEnumerateW},
+      {"#2", (void*)&trt_DirectSoundEnumerateW},
+      {"DirectSoundEnumerateW", (void*)&trt_DirectSoundEnumerateW},
+      {"#3", (void*)&trt_DirectSoundEnumerateW},
       {"DirectSoundCaptureCreate", (void*)&trt_DirectSoundCaptureCreate},
+      {"#6", (void*)&trt_DirectSoundCaptureCreate},
       {"DirectSoundCaptureCreate8", (void*)&trt_DirectSoundCaptureCreate8},
-      {"DirectSoundCaptureEnumerateW", (void*)&trt_DirectSoundCaptureEnumerateW},
+      {"#12", (void*)&trt_DirectSoundCaptureCreate8},
       {"DirectSoundCaptureEnumerateA", (void*)&trt_DirectSoundCaptureEnumerateW},
+      {"#7", (void*)&trt_DirectSoundCaptureEnumerateW},
+      {"DirectSoundCaptureEnumerateW", (void*)&trt_DirectSoundCaptureEnumerateW},
+      {"#8", (void*)&trt_DirectSoundCaptureEnumerateW},
+      {"GetDeviceID", (void*)&trt_GetDeviceID},
+      {"#9", (void*)&trt_GetDeviceID},
+      {"DirectSoundFullDuplexCreate", (void*)&trt_DirectSoundFullDuplexCreate},
+      {"#10", (void*)&trt_DirectSoundFullDuplexCreate},
   };
   trt_module_register("dsound.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

@@ -382,6 +382,10 @@ int find_trap(const char* mod, const char* sym, u32* out_va) {
 
 }  // namespace
 
+extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
+                                        const char* module, const char* symbol,
+                                        int* out_nargs, int* out_cdecl);
+
 int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
   if (argc < 4) {
@@ -682,6 +686,65 @@ int main(int argc, char** argv) {
   trt_images_reset();
   trt_unmap(&be, caller);
   trt_unmap(&be, sibling);
+
+  printf("case: PE32 runtime LoadLibrary maps real sibling DLL and resolves exports\n");
+  {
+    trt_runtime_init(&be, dll_dir.c_str());
+    x86_context dyn_ctx{};
+    x86_cpu_init(&dyn_ctx);
+    x86_mem_commit(&dyn_ctx, 0x00070000u, 0x2000u);
+    x86_mem_commit(&dyn_ctx, 0x0010E000u, 0x2000u);
+    const char* dll_name = "guest_lib32.dll";
+    const char* exp_name = "Lib32Add";
+    for (size_t i = 0; ; ++i) {
+      x86_mem_write8(&dyn_ctx, 0x00070000u + (u32)i, (uint8_t)dll_name[i]);
+      x86_mem_write16(&dyn_ctx, 0x00070100u + (u32)(i * 2), (uint16_t)(uint8_t)dll_name[i]);
+      if (!dll_name[i]) break;
+    }
+    for (size_t i = 0; ; ++i) {
+      x86_mem_write8(&dyn_ctx, 0x00070200u + (u32)i, (uint8_t)exp_name[i]);
+      if (!exp_name[i]) break;
+    }
+    int nargs = -1, is_cdecl = -1;
+    dyn_ctx.regs.esp = 0x0010F000u;
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp, 0xDEADBEEFu);
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp + 4u, 0x00070000u);
+    const u32 h = x86_dispatch_import(&dyn_ctx, -1, "kernel32.dll", "LoadLibraryA", &nargs, &is_cdecl);
+    trt_image* dyn_img = trt_images_find("guest_lib32.dll");
+    CHECK(dyn_img != nullptr && h == dyn_img->guest_base && h >= 0x10000000u &&
+              x86_mem_read16(&dyn_ctx, h) == 0x5A4Du,
+          "LoadLibraryA maps real PE32 DLL into x86 guest memory with MZ header");
+
+    dyn_ctx.regs.esp = 0x0010F000u;
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp, 0xDEADBEEFu);
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp + 4u, 0x00070100u);
+    const u32 hw = x86_dispatch_import(&dyn_ctx, -1, "kernel32.dll", "GetModuleHandleW", &nargs, &is_cdecl);
+    CHECK(hw == h, "GetModuleHandleW reads UTF-16 name and returns mapped PE32 handle");
+
+    dyn_ctx.regs.esp = 0x0010F000u;
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp, 0xDEADBEEFu);
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp + 4u, h);
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp + 8u, 0x00070400u);
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp + 12u, 128u);
+    const u32 fnlen = x86_dispatch_import(&dyn_ctx, -1, "kernel32.dll", "GetModuleFileNameA", &nargs, &is_cdecl);
+    char got_mod[128] = {0};
+    for (u32 i = 0; i < fnlen && i + 1 < sizeof(got_mod); ++i)
+      got_mod[i] = (char)x86_mem_read8(&dyn_ctx, 0x00070400u + i);
+    CHECK(strcmp(got_mod, "guest_lib32.dll") == 0,
+          "GetModuleFileNameA returns mapped PE32 DLL name");
+
+    dyn_ctx.regs.esp = 0x0010F000u;
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp, 0xDEADBEEFu);
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp + 4u, h);
+    x86_mem_write32(&dyn_ctx, dyn_ctx.regs.esp + 8u, 0x00070200u);
+    const u32 va = x86_dispatch_import(&dyn_ctx, -1, "kernel32.dll", "GetProcAddress", &nargs, &is_cdecl);
+    CHECK(dyn_img && va >= h && va < h + dyn_img->size_of_image,
+          "GetProcAddress resolves real PE32 guest export VA inside DLL range");
+
+    x86_mem_free(&dyn_ctx);
+    trt_images_reset();
+    if (dyn_img) trt_unmap(&be, dyn_img);
+  }
 
   free(exe_file);
   free(lib_file);

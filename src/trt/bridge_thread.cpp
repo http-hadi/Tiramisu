@@ -1190,6 +1190,15 @@ static bool spin_host_nearest_export(u64 rip, char* name_buf,
       fn = (NtQueryObject_fn)::GetProcAddress(ntdll, "NtQueryObject");
   }
   if (!fn || !h) return false;
+  // Never pass Tiramisu-owned synthetic handles to OS NtQueryObject (Xbox UWP
+  // strict handle policy raises 0xC0000008 STATUS_INVALID_HANDLE).
+  const uintptr_t hv = (uintptr_t)h;
+  if (hv == (uintptr_t)-1 || hv == (uintptr_t)-2 ||
+      (hv >> 20) == 0x777u || (hv & 0xFFF00000u) == 0x5B000000u ||
+      (hv >> 28) == 2u || (hv >> 28) == 3u ||
+      (hv & 0xFF000000u) == 0x77000000u || (hv & 0xFF000000u) == 0x4D000000u) {
+    return false;
+  }
   struct uni_str {
     unsigned short len;
     unsigned short max;
@@ -3175,6 +3184,16 @@ void trt_sync_reset_launch_stats(void) {
   g_launch_wait_failed.store(0, std::memory_order_relaxed);
   g_launch_event_signaled.store(0, std::memory_order_relaxed);
   g_launch_event_failed.store(0, std::memory_order_relaxed);
+  // Clear named mutex/event/semaphore namespace between guest launches so an
+  // orphaned UnitySingleInstanceMutex from a prior aborted session cannot trip
+  // ERROR_ALREADY_EXISTS ("Another instance is already running" -> exit 127).
+  std::lock_guard<std::mutex> lk(g_obj_mu);
+  g_named_objects.clear();
+  for (auto& o : g_objects) {
+    if (o.kind == OBJ_EVENT || o.kind == OBJ_MUTEX || o.kind == OBJ_SEMAPHORE) {
+      o.name.clear();
+    }
+  }
 }
 
 void trt_sync_get_launch_stats(trt_sync_launch_stats* stats) {

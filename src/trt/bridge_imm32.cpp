@@ -178,10 +178,16 @@ u32 TRT_GUEST_ABI imm_ImmGetProperty(void* hkl, u32 prop) {
   return 0;
 }
 
+int TRT_GUEST_ABI imm_ImmIsUIMessageA(void* hwnd, u32 msg, u64 wp, i64 lp) {
+  (void)hwnd; (void)msg; (void)wp; (void)lp;
+  return 0;
+}
+
 int trt_bridge_register_imm32(void) {
   static const trt_named_fn k_fns[] = {
       {"ImmGetContext", (void*)&imm_ImmGetContext},
       {"ImmGetProperty", (void*)&imm_ImmGetProperty},
+      {"ImmIsUIMessageA", (void*)&imm_ImmIsUIMessageA},
       {"ImmAssociateContext", (void*)&imm_ImmAssociateContext},
       {"ImmAssociateContextEx", (void*)&imm_ImmAssociateContextEx},
       {"ImmReleaseContext", (void*)&imm_ImmReleaseContext},

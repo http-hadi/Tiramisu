@@ -257,6 +257,36 @@ int TRT_GUEST_ABI shw_SHStrDupW(const u16* src, u16** dst) {
   return 0;
 }
 
+static void format_kb_ascii(i64 qdw, char* out, size_t cap) {
+  u64 v = (qdw <= 0) ? 0ULL : ((u64)qdw + 1023ULL) / 1024ULL;
+  char raw[32];
+  snprintf(raw, sizeof(raw), "%llu", (unsigned long long)v);
+  size_t len = strlen(raw);
+  char tmp[48];
+  size_t pos = 0;
+  for (size_t i = 0; i < len && pos + 2 < sizeof(tmp); ++i) {
+    if (i > 0 && ((len - i) % 3) == 0) tmp[pos++] = ',';
+    tmp[pos++] = raw[i];
+  }
+  snprintf(out, cap, "%.*s KB", (int)pos, tmp);
+}
+
+char* TRT_GUEST_ABI shw_StrFormatKBSizeA(i64 qdw, char* pszBuf, u32 cchBuf) {
+  if (!pszBuf || cchBuf == 0) return pszBuf;
+  format_kb_ascii(qdw, pszBuf, cchBuf);
+  return pszBuf;
+}
+
+u16* TRT_GUEST_ABI shw_StrFormatKBSizeW(i64 qdw, u16* pszBuf, u32 cchBuf) {
+  if (!pszBuf || cchBuf == 0) return pszBuf;
+  char tmp[64];
+  format_kb_ascii(qdw, tmp, sizeof(tmp));
+  u32 i = 0;
+  for (; tmp[i] && i + 1 < cchBuf; ++i) pszBuf[i] = (u8)tmp[i];
+  pszBuf[i] = 0;
+  return pszBuf;
+}
+
 }  // namespace
 
 extern "C" {
@@ -280,6 +310,8 @@ int trt_bridge_register_shlwapi(void) {
       {"QISearch", (void*)&shw_QISearch},
       {"SHLoadIndirectString", (void*)&shw_SHLoadIndirectString},
       {"SHStrDupW", (void*)&shw_SHStrDupW},
+      {"StrFormatKBSizeA", (void*)&shw_StrFormatKBSizeA},
+      {"StrFormatKBSizeW", (void*)&shw_StrFormatKBSizeW},
   };
   trt_module_register("shlwapi.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

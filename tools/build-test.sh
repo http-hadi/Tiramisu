@@ -1231,3 +1231,9 @@ clang++ -std=c++17 -O2 -Wall -no-pie -Isrc/trt \
   -o "$out/test_mscoree"
 "$out/test_mscoree"
 
+# --- 61. Telemetry crash fixes (handles, PE32 CRT/SEH/x87/SSE2, game APIs) ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_telemetry_fixes.cpp "$out/libtrt.a" -lpthread \
+  -o "$out/test_telemetry_fixes"
+"$out/test_telemetry_fixes"
+

@@ -13,9 +13,19 @@
 #include "pe_exports.h"
 #include "dynamic_api.h"
 
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 // MSVC has no POSIX strcasecmp/strncasecmp; map to the _stricmp family.
 #if defined(_WIN32) && !defined(strcasecmp)
@@ -273,12 +283,289 @@ static unsigned lookup_wide_mask(const char* module, const char* symbol) {
 // stack, so no pop is needed and no per-symbol entry can be mis-guessed.
 // Steamworks' S_API exports carry no __stdcall, and msvcrt is the C runtime.
 static int module_is_cdecl(const char* module) {
+    if (module && strncasecmp(module, "api-ms-win-crt-", 15) == 0) return 1;
     return mod_eq(module, "steam_api") || mod_eq(module, "steam_api64") ||
            mod_eq(module, "msvcrt") || mod_eq(module, "msvcr70") ||
            mod_eq(module, "msvcr71") || mod_eq(module, "msvcr80") ||
            mod_eq(module, "msvcr90") || mod_eq(module, "msvcr100") ||
            mod_eq(module, "msvcr110") || mod_eq(module, "msvcr120") ||
-           mod_eq(module, "vcruntime140") || mod_eq(module, "ucrtbase");
+           mod_eq(module, "msvcr100d") || mod_eq(module, "msvcr110d") ||
+           mod_eq(module, "msvcr120d") || mod_eq(module, "vcruntime140") ||
+           mod_eq(module, "vcruntime140_1") || mod_eq(module, "vcruntime140_app") ||
+           mod_eq(module, "vcruntime140_1_app") || mod_eq(module, "vcruntime140d") ||
+           mod_eq(module, "ucrtbase") || mod_eq(module, "ucrtbased") ||
+           mod_eq(module, "libcef");
+}
+
+static bool msvc_skip_qual_name(const char** pp, bool* is_fpos_out) {
+    const char* p = *pp;
+    bool first = true;
+    while (*p) {
+        if (*p == '@') {
+            ++p;
+            *pp = p;
+            return true;
+        }
+        if (*p >= '0' && *p <= '9') {
+            ++p;
+            first = false;
+            continue;
+        }
+        if (p[0] == '?' && p[1] == '$') {
+            p += 2;
+            const char* tname = p;
+            while (*p && *p != '@') ++p;
+            if (*p != '@') return false;
+            if (is_fpos_out && first && (size_t)(p - tname) == 4 &&
+                strncmp(tname, "fpos", 4) == 0) {
+                *is_fpos_out = true;
+            }
+            ++p;
+            int depth = 0;
+            while (*p) {
+                if (p[0] == '?' && p[1] == '$') { ++depth; p += 2; continue; }
+                if (*p == '@') {
+                    ++p;
+                    if (depth == 0) break;
+                    --depth;
+                    continue;
+                }
+                ++p;
+            }
+            first = false;
+            continue;
+        }
+        while (*p && *p != '@') ++p;
+        if (*p != '@') return false;
+        ++p;
+        first = false;
+    }
+    return false;
+}
+
+static bool msvc_skip_type(const char** pp, int* slots_out, int* bslots,
+                           int* nbref, bool store_bref, int depth);
+
+static bool msvc_skip_fnptr(const char** pp, int depth) {
+    if (depth > 16) return false;
+    const char* p = *pp;
+    if (*p != '6' && *p != '7' && *p != '8' && *p != '9') return false;
+    ++p;
+    if (*p != 'A' && *p != 'G' && *p != 'I' && *p != 'E' && *p != 'Q') return false;
+    ++p;
+    int dummy_b[10] = {0};
+    int dummy_nb = 0;
+    int dummy_s = 0;
+    if (*p == 'X') ++p;
+    else if (!msvc_skip_type(&p, &dummy_s, dummy_b, &dummy_nb, false, depth + 1))
+        return false;
+    if (*p == 'X') {
+        ++p;
+    } else if (*p == 'Z') {
+        ++p;
+        *pp = p;
+        return true;
+    } else {
+        while (*p && *p != '@' && *p != 'Z') {
+            if (!msvc_skip_type(&p, &dummy_s, dummy_b, &dummy_nb, false, depth + 1))
+                return false;
+        }
+        if (*p == '@') ++p;
+    }
+    if (*p != 'Z') return false;
+    *pp = p + 1;
+    return true;
+}
+
+static bool msvc_skip_type(const char** pp, int* slots_out, int* bslots,
+                           int* nbref, bool store_bref, int depth) {
+    if (depth > 16) return false;
+    const char* p = *pp;
+    int dummy_b[10] = {0};
+    int dummy_nb = 0;
+    int dummy_s = 0;
+    if (!*p) return false;
+
+    if (*p >= '0' && *p <= '9') {
+        int idx = *p - '0';
+        *slots_out = (idx < *nbref) ? bslots[idx] : 1;
+        *pp = p + 1;
+        return true;
+    }
+
+    int slots = 1;
+    bool complex = false;
+    if (*p == '_') {
+        ++p;
+        if (!*p) return false;
+        if (*p == 'J' || *p == 'K') slots = 2;
+        ++p;
+    } else if (*p == '$') {
+        ++p;
+        if (*p == '$' && p[1] == 'T') {
+            p += 2;
+        } else if (*p == '$' && (p[1] == 'Q' || p[1] == 'R' || p[1] == 'C')) {
+            p += 2;
+            if (!msvc_skip_type(&p, &dummy_s, dummy_b, &dummy_nb, false, depth + 1))
+                return false;
+        } else {
+            return false;
+        }
+    } else {
+        switch (*p++) {
+        case 'C': case 'D': case 'E': case 'F': case 'G':
+        case 'H': case 'I': case 'J': case 'K': case 'M':
+            slots = 1;
+            break;
+        case 'N': case 'O':
+            slots = 2;
+            break;
+        case 'P': case 'Q': case 'R': case 'S':
+        case 'A': case 'B':
+            complex = true;
+            slots = 1;
+            if (*p == '6' || *p == '7' || *p == '8' || *p == '9') {
+                if (!msvc_skip_fnptr(&p, depth + 1)) return false;
+            } else {
+                if (*p == 'E' || *p == 'F' || *p == 'I') ++p; // __ptr64/__restrict
+                if (!*p) return false;
+                if (*p != 'A' && *p != 'B' && *p != 'C' && *p != 'D' && *p != 'X')
+                    return false;
+                if (*p != 'X') ++p;
+                if (!msvc_skip_type(&p, &dummy_s, dummy_b, &dummy_nb, false, depth + 1))
+                    return false;
+            }
+            break;
+        case 'V': case 'U': case 'T': {
+            complex = true;
+            bool is_fpos = false;
+            const char* nstart = p;
+            if (!msvc_skip_qual_name(&p, &is_fpos)) return false;
+            // MSVC encodes std::fpos<_Mbstatet> by-value parameter via backref digits
+            // (e.g. "V32@" inside basic_streambuf::seekpos).
+            if (!is_fpos && *nstart >= '0' && *nstart <= '9') is_fpos = true;
+            slots = is_fpos ? 6 : 1;
+            break;
+        }
+        case '?': {
+            // ?A[VUT] return/param UDT or ?$... or CV-qualified ?A...
+            complex = true;
+            if (*p == 'A' || *p == 'B' || *p == 'C' || *p == 'D') ++p;
+            if (!msvc_skip_type(&p, &slots, dummy_b, &dummy_nb, false, depth + 1))
+                return false;
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    if (store_bref && complex && *nbref < 10) {
+        bslots[*nbref] = slots;
+        (*nbref)++;
+    }
+    *slots_out = slots;
+    *pp = p;
+    return true;
+}
+
+static bool decode_msvc_mangled_abi(const char* sym, int* cdecl_out, int* nargs_out) {
+    if (!sym || sym[0] != '?') return false;
+
+    // Fast exact checks for common global operators & truncated STL prefixes.
+    if (strcmp(sym, "??2@YAPAXI@Z") == 0 || strcmp(sym, "??_U@YAPAXI@Z") == 0 ||
+        strcmp(sym, "??3@YAXPAX@Z") == 0 || strcmp(sym, "??_V@YAXPAX@Z") == 0) {
+        if (cdecl_out) *cdecl_out = 1;
+        if (nargs_out) *nargs_out = 1;
+        return true;
+    }
+    if (strcmp(sym, "??3@YAXPAXI@Z") == 0 || strcmp(sym, "??_V@YAXPAXI@Z") == 0) {
+        if (cdecl_out) *cdecl_out = 1;
+        if (nargs_out) *nargs_out = 2;
+        return true;
+    }
+    if (strncmp(sym, "?seekpos@?$basic_streambuf", 26) == 0) {
+        if (cdecl_out) *cdecl_out = 0;
+        if (nargs_out) *nargs_out = 8;
+        return true;
+    }
+
+    const size_t len = strlen(sym);
+    for (int i = (int)len - 2; i >= 1; --i) {
+        const char* pos = nullptr;
+        if (sym[i] == '@' && sym[i + 1] == '@') {
+            pos = sym + i + 2;
+        } else if (sym[1] == '?' && i >= 2 && sym[i - 1] != '@' &&
+                   sym[i] == '@' && sym[i + 1] == 'Y') {
+            pos = sym + i + 1;
+        }
+        if (!pos || !*pos) continue;
+
+        int is_cdecl = -1;
+        int is_varargs = 0;
+        const char* p = pos;
+        char c0 = p[0];
+        if (c0 == 'Y' || c0 == 'C' || c0 == 'K' || c0 == 'S') {
+            char cc = p[1];
+            if (cc == 'A') is_cdecl = 1;
+            else if (cc == 'G' || cc == 'I' || cc == 'Q') is_cdecl = 0;
+            else continue;
+            p += 2;
+        } else if (strchr("ABEFIJMNOQRUV", c0) && p[1] && p[2] &&
+                   (p[1] == 'A' || p[1] == 'B' || p[1] == 'C' || p[1] == 'D')) {
+            char cc = p[2];
+            if (cc == 'A') is_cdecl = 1;
+            else if (cc == 'E' || cc == 'G' || cc == 'I' || cc == 'Q') is_cdecl = 0;
+            else continue;
+            p += 3;
+        } else {
+            continue;
+        }
+
+        int nargs = 0;
+        if (*p == '@') {
+            // Constructor/destructor: no return type, wait right after @ comes args!
+            ++p;
+        } else if (*p == 'X') {
+            ++p;
+        } else if (p[0] == '?' && (p[1] == 'A' || p[1] == 'B' || p[1] == 'C' || p[1] == 'D') &&
+                   (p[2] == 'V' || p[2] == 'U' || p[2] == 'T')) {
+            // Returning a UDT by value passes hidden sret pointer on stack.
+            ++nargs;
+            int dummy_b[10] = {0}, dummy_nb = 0, dummy_s = 0;
+            if (!msvc_skip_type(&p, &dummy_s, dummy_b, &dummy_nb, false, 0)) continue;
+        } else {
+            int dummy_b[10] = {0}, dummy_nb = 0, dummy_s = 0;
+            if (!msvc_skip_type(&p, &dummy_s, dummy_b, &dummy_nb, false, 0)) continue;
+        }
+
+        int bslots[10] = {0};
+        int nbref = 0;
+        if (*p == 'X') {
+            ++p;
+        } else {
+            while (*p && *p != '@' && *p != 'Z') {
+                int s = 0;
+                if (!msvc_skip_type(&p, &s, bslots, &nbref, true, 0)) {
+                    p = nullptr;
+                    break;
+                }
+                nargs += s;
+            }
+            if (!p) continue;
+            if (*p == '@') {
+                ++p;
+            } else if (*p == 'Z') {
+                is_varargs = 1;
+                is_cdecl = 1;
+            }
+        }
+        if (*p == 'Z' && p[1] == '\0') {
+            if (cdecl_out) *cdecl_out = is_varargs ? 1 : is_cdecl;
+            if (nargs_out) *nargs_out = nargs;
+            return true;
+        }
+    }
+    return false;
 }
 
 // ---- Argument count database for common Windows APIs ----
@@ -887,16 +1174,37 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"ws2_32","WSAIoctl",9},{"ws2_32","WSAPoll",3},
         {"ws2_32","WSAAsyncSelect",4},{"ws2_32","__WSAFDIsSet",2},
         // steam
-        {"steam_api","SteamAPI_Init",0},{"steam_api","SteamAPI_Shutdown",0},
+        {"steam_api","SteamAPI_Init",0},{"steam_api","SteamAPI_InitEx",1},
+        {"steam_api","SteamAPI_InitFlat",1},{"steam_api","SteamAPI_InitSafe",0},
+        {"steam_api","SteamAPI_Shutdown",0},
+        {"steam_api","SteamAPI_IsSteamRunning",0},
+        {"steam_api","SteamAPI_RestartAppIfNecessary",1},
         {"steam_api","SteamAPI_RunCallbacks",0},
+        {"steam_api","SteamAPI_RegisterCallback",2},
+        {"steam_api","SteamAPI_UnregisterCallback",1},
+        {"steam_api","SteamAPI_RegisterCallResult",2},
+        {"steam_api","SteamAPI_UnregisterCallResult",2},
+        {"steam_api","SteamAPI_GetHSteamUser",0},
+        {"steam_api","SteamAPI_GetHSteamPipe",0},
         {"steam_api","SteamAPI_ISteamUserStats_RequestCurrentStats",1},
         {"steam_api","SteamAPI_GetSteamInstallPath",0},
-        {"steam_api","SteamAPI_InitSafe",0},
         {"steam_api","SteamAPI_SetBreakpadAppID",1},
         {"steam_api","SteamAPI_SetMiniDumpComment",1},
         {"steam_api","SteamAPI_SetTryCatchCallbacks",1},
         {"steam_api","SteamAPI_UseBreakpadCrashHandler",6},
         {"steam_api","SteamAPI_WriteMiniDump",3},
+        {"steam_api","SteamInternal_CreateInterface",1},
+        {"steam_api","SteamInternal_FindOrCreateUserInterface",2},
+        {"steam_api","SteamInternal_FindOrCreateGameServerInterface",2},
+        {"steam_api","SteamInternal_ContextInit",1},
+        {"steam_api","SteamInternal_SteamAPI_Init",2},
+        {"steam_api","SteamClient",0},{"steam_api","SteamUser",0},
+        {"steam_api","SteamApps",0},{"steam_api","SteamUtils",0},
+        {"steam_api","SteamUserStats",0},{"steam_api","SteamRemoteStorage",0},
+        {"steam_api","SteamFriends",0},{"steam_api","SteamScreenshots",0},
+        {"steam_api","SteamMatchmaking",0},{"steam_api","SteamNetworking",0},
+        {"steam_api","SteamHTTP",0},{"steam_api","SteamController",0},
+        {"steam_api","SteamUGC",0},{"steam_api","SteamInput",0},
         {"steam_api","SteamGameServer_BSecure",0},
         {"steam_api","SteamGameServer_GetHSteamPipe",0},
         {"steam_api","SteamGameServer_GetHSteamUser",0},
@@ -911,16 +1219,37 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"steam_api","Steam_GetHSteamUserCurrent",0},
         {"steam_api","Steam_RegisterInterfaceFuncs",2},
         {"steam_api","Steam_RunCallbacks",0},
-        {"steam_api64","SteamAPI_Init",0},{"steam_api64","SteamAPI_Shutdown",0},
+        {"steam_api64","SteamAPI_Init",0},{"steam_api64","SteamAPI_InitEx",1},
+        {"steam_api64","SteamAPI_InitFlat",1},{"steam_api64","SteamAPI_InitSafe",0},
+        {"steam_api64","SteamAPI_Shutdown",0},
+        {"steam_api64","SteamAPI_IsSteamRunning",0},
+        {"steam_api64","SteamAPI_RestartAppIfNecessary",1},
         {"steam_api64","SteamAPI_RunCallbacks",0},
+        {"steam_api64","SteamAPI_RegisterCallback",2},
+        {"steam_api64","SteamAPI_UnregisterCallback",1},
+        {"steam_api64","SteamAPI_RegisterCallResult",2},
+        {"steam_api64","SteamAPI_UnregisterCallResult",2},
+        {"steam_api64","SteamAPI_GetHSteamUser",0},
+        {"steam_api64","SteamAPI_GetHSteamPipe",0},
         {"steam_api64","SteamAPI_ISteamUserStats_RequestCurrentStats",1},
         {"steam_api64","SteamAPI_GetSteamInstallPath",0},
-        {"steam_api64","SteamAPI_InitSafe",0},
         {"steam_api64","SteamAPI_SetBreakpadAppID",1},
         {"steam_api64","SteamAPI_SetMiniDumpComment",1},
         {"steam_api64","SteamAPI_SetTryCatchCallbacks",1},
         {"steam_api64","SteamAPI_UseBreakpadCrashHandler",6},
         {"steam_api64","SteamAPI_WriteMiniDump",3},
+        {"steam_api64","SteamInternal_CreateInterface",1},
+        {"steam_api64","SteamInternal_FindOrCreateUserInterface",2},
+        {"steam_api64","SteamInternal_FindOrCreateGameServerInterface",2},
+        {"steam_api64","SteamInternal_ContextInit",1},
+        {"steam_api64","SteamInternal_SteamAPI_Init",2},
+        {"steam_api64","SteamClient",0},{"steam_api64","SteamUser",0},
+        {"steam_api64","SteamApps",0},{"steam_api64","SteamUtils",0},
+        {"steam_api64","SteamUserStats",0},{"steam_api64","SteamRemoteStorage",0},
+        {"steam_api64","SteamFriends",0},{"steam_api64","SteamScreenshots",0},
+        {"steam_api64","SteamMatchmaking",0},{"steam_api64","SteamNetworking",0},
+        {"steam_api64","SteamHTTP",0},{"steam_api64","SteamController",0},
+        {"steam_api64","SteamUGC",0},{"steam_api64","SteamInput",0},
         {"steam_api64","SteamGameServer_BSecure",0},
         {"steam_api64","SteamGameServer_GetHSteamPipe",0},
         {"steam_api64","SteamGameServer_GetHSteamUser",0},
@@ -1593,6 +1922,11 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"mss32","AIL_mem_free_lock",1},
         // mf / mfplat
         {"mf","MFCreateFile",5},{"mf","MFCreateSourceResolver",1},
+        // crt thread helpers (cdecl via module_is_cdecl)
+        {"msvcrt","_beginthreadex",6},{"msvcrt","_endthreadex",1},
+        {"msvcrt","_beginthread",3},{"msvcrt","_endthread",0},
+        {"ucrtbase","_beginthreadex",6},{"ucrtbase","_endthreadex",1},
+        {"ucrtbase","_beginthread",3},{"ucrtbase","_endthread",0},
     };
     for (size_t i = 0; i < sizeof(k_args) / sizeof(k_args[0]); i++) {
         if (mod_eq(module, k_args[i].mod) && sym_eq(symbol, k_args[i].sym))
@@ -1796,8 +2130,21 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     // Oodle (oo2core_{1..9}_win32/win64.dll)
     if (strncasecmp(module, "oo2core", 7) == 0) {
         if (strcmp(symbol, "OodleLZ_Decompress") == 0) return 14;
+        if (strcmp(symbol, "OodleLZ_GetCompressedBufferSizeNeeded") == 0) return 2;
+        if (strcmp(symbol, "OodleLZ_GetDecodeBufferSize") == 0) return 3;
+        if (strcmp(symbol, "OodleLZ_GetCompressedStepForRawStep") == 0) return 7;
+        if (strcmp(symbol, "Oodle_GetConfigValues") == 0) return 1;
+        if (strcmp(symbol, "Oodle_SetConfigValues") == 0) return 1;
         if (strcmp(symbol, "Oodle_GetErrorHandler") == 0) return 0;
         if (strcmp(symbol, "Oodle_SetErrorHandler") == 0) return 1;
+        if (strcmp(symbol, "OodlePlugins_SetAssertion") == 0) return 1;
+        if (strcmp(symbol, "OodlePlugins_SetPrintf") == 0) return 1;
+    }
+
+    // ntdll object info
+    if (strcasecmp(module, "ntdll.dll") == 0 || strcasecmp(module, "ntdll") == 0) {
+        if (strcmp(symbol, "NtQueryObject") == 0 || strcmp(symbol, "ZwQueryObject") == 0) return 5;
+        if (strcmp(symbol, "NtSetInformationObject") == 0 || strcmp(symbol, "ZwSetInformationObject") == 0) return 4;
     }
 
     // Registry apiset aliases (registered from bridge_reg.cpp k_advapi32_fns).
@@ -1806,6 +2153,218 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     if (strncasecmp(module, "api-ms-win-core-registry-", 25) == 0) {
         int n = lookup_arg_count("advapi32", symbol);
         if (n >= 0) return n;
+    }
+
+    // D3DX9 version aliases (d3dx9_30..42 share d3dx9_43 exports).
+    if (strncasecmp(module, "d3dx9_", 6) == 0 && !mod_eq(module, "d3dx9_43")) {
+        int n = lookup_arg_count("d3dx9_43", symbol);
+        if (n >= 0) return n;
+    }
+
+    // Extended PE32 / game / Win32 exports covered by bridges or special_import.
+    static const arg_ent k_extra_args[] = {
+        // MSVC CRT / UCRT / VCRuntime / MSVCP140 C exports & special_import
+        {"msvcrt","_CIexp",0},{"msvcrt","_CIlog",0},{"msvcrt","_CIlog10",0},
+        {"msvcrt","_CIatan",0},{"msvcrt","_CIcos",0},{"msvcrt","_CIasin",0},
+        {"msvcrt","_CIsin",0},{"msvcrt","_CIatan2",0},{"msvcrt","_CIacos",0},
+        {"msvcrt","_CIfmod",0},{"msvcrt","_CIsqrt",0},{"msvcrt","_CIpow",0},
+        {"msvcrt","_CItan",0},{"msvcrt","_CIsinh",0},{"msvcrt","_CIcosh",0},
+        {"msvcrt","_CItanh",0},
+        {"msvcrt","_libm_sse2_sqrt_precise",0},{"msvcrt","_libm_sse2_pow_precise",0},
+        {"msvcrt","_libm_sse2_sin_precise",0},{"msvcrt","_libm_sse2_cos_precise",0},
+        {"msvcrt","_libm_sse2_tan_precise",0},{"msvcrt","_libm_sse2_asin_precise",0},
+        {"msvcrt","_libm_sse2_acos_precise",0},{"msvcrt","_libm_sse2_atan_precise",0},
+        {"msvcrt","_libm_sse2_atan2_precise",0},{"msvcrt","_libm_sse2_exp_precise",0},
+        {"msvcrt","_libm_sse2_log_precise",0},{"msvcrt","_libm_sse2_log10_precise",0},
+        {"msvcrt","_libm_sse2_fmod_precise",0},
+        {"msvcrt","_setjmp",1},{"msvcrt","_setjmp3",2},{"msvcrt","longjmp",2},
+        {"msvcrt","_initterm",2},{"msvcrt","_initterm_e",2},
+        {"msvcrt","_initialize_onexit_table",1},{"msvcrt","_register_onexit_function",2},
+        {"msvcrt","_execute_onexit_table",1},{"msvcrt","atexit",1},
+        {"msvcrt","_onexit",1},{"msvcrt","_crt_atexit",1},
+        {"msvcrt","_configure_narrow_argv",1},{"msvcrt","_configure_wide_argv",1},
+        {"msvcrt","_get_initial_narrow_environment",0},{"msvcrt","_get_initial_wide_environment",0},
+        {"msvcrt","__getmainargs",5},{"msvcrt","__wgetmainargs",5},
+        {"msvcrt","__p___argc",0},{"msvcrt","__p___argv",0},{"msvcrt","__p___wargv",0},
+        {"msvcrt","__p__environ",0},{"msvcrt","__p__wenviron",0},{"msvcrt","__p___initenv",0},
+        {"msvcrt","___lc_codepage_func",0},
+        {"msvcrt","_get_narrow_winmain_command_line",0},
+        {"msvcrt","_get_wide_winmain_command_line",0},
+        {"msvcrt","__set_app_type",1},{"msvcrt","__setusermatherr",1},
+        {"msvcrt","_controlfp",2},{"msvcrt","_controlfp_s",3},
+        {"msvcrt","_set_new_mode",1},{"msvcrt","_lock",1},{"msvcrt","_unlock",1},
+        {"msvcrt","_XcptFilter",2},{"msvcrt","_open_osfhandle",2},
+        {"msvcrt","qsort",4},{"msvcrt","bsearch",5},{"msvcrt","signal",2},
+        {"vcruntime140","__std_exception_copy",2},{"vcruntime140","__std_exception_destroy",1},
+        {"vcruntime140","__current_exception",0},{"vcruntime140","__current_exception_context",0},
+        {"vcruntime140","_except_handler4_common",6},{"vcruntime140","__RTDynamicCast",5},
+        {"vcruntime140","__RTtypeid",1},{"vcruntime140","__RTCastToVoid",1},
+        {"vcruntime140","__std_terminate",0},{"vcruntime140","__CxxFrameHandler3",4},
+        {"vcruntime140","_CxxThrowException",2},{"vcruntime140","_purecall",0},
+        {"vcruntime140","__vcrt_InitializeCriticalSectionEx",3},
+        {"msvcp140","_Mtx_init_in_situ",2},{"msvcp140","_Mtx_destroy_in_situ",1},
+        {"msvcp140","_Mtx_init",2},{"msvcp140","_Mtx_destroy",1},
+        {"msvcp140","_Mtx_lock",1},{"msvcp140","_Mtx_unlock",1},
+        {"msvcp140","_Mtx_trylock",1},{"msvcp140","_Mtx_timedlock",2},
+        {"msvcp140","_Mtx_clear_owner",1},{"msvcp140","_Mtx_reset_owner",1},
+        {"msvcp140","_Mtx_current_owns",1},
+        {"msvcp140","_Cnd_init_in_situ",1},{"msvcp140","_Cnd_destroy_in_situ",1},
+        {"msvcp140","_Cnd_wait",2},{"msvcp140","_Cnd_timedwait",3},
+        {"msvcp140","_Cnd_signal",1},{"msvcp140","_Cnd_broadcast",1},
+        {"msvcp140","_Thrd_yield",0},{"msvcp140","_Thrd_sleep",1},
+        {"msvcp140","_Thrd_id",0},{"msvcp140","_Thrd_hardware_concurrency",0},
+        {"msvcp140","_Xtime_get_ticks",0},
+        // kernel32 / kernelbase handle-taking & AppPolicy exports
+        {"kernel32","SetDllDirectoryA",1},{"kernel32","SetDllDirectoryW",1},
+        {"kernel32","CreateThreadpoolIo",4},{"kernel32","StartThreadpoolIo",1},
+        {"kernel32","CancelThreadpoolIo",1},{"kernel32","CloseThreadpoolIo",1},
+        {"kernel32","WaitForThreadpoolIoCallbacks",2},{"kernel32","BindIoCompletionCallback",3},
+        {"kernel32","QueryThreadpoolStackInformation",2},{"kernel32","SetThreadpoolStackInformation",2},
+        {"kernel32","AppPolicyGetThreadInitializationType",2},
+        {"kernel32","AppPolicyGetCreateFileAccess",2},
+        {"kernel32","AppPolicyGetShowDeveloperDiagnostic",2},
+        {"kernel32","AppPolicyGetWindowingModel",2},
+        {"kernel32","AppPolicyGetClrCompat",2},
+        {"kernel32","CreateFile2",5},{"kernel32","ReOpenFile",4},
+        {"kernel32","CreateWaitableTimerW",3},{"kernel32","OpenWaitableTimerW",3},
+        {"kernel32","OpenWaitableTimerA",3},{"kernel32","GetVolumeInformationByHandleW",8},
+        {"kernel32","GetFinalPathNameByHandleA",4},{"kernel32","GetThreadErrorMode",0},
+        {"kernel32","GetProcessHeaps",2},{"kernel32","GetThreadIdealProcessorEx",2},
+        {"kernel32","QueryInformationJobObject",5},{"kernel32","EmptyWorkingSet",1},
+        {"kernel32","K32EmptyWorkingSet",1},{"kernel32","WriteProcessMemory",5},
+        {"kernel32","GetNamedPipeClientProcessId",2},{"kernel32","GetNamedPipeServerProcessId",2},
+        {"kernel32","WaitNamedPipeA",2},{"kernel32","CreateNamedPipeA",8},
+        {"kernel32","FindFirstChangeNotificationW",3},{"kernel32","FindFirstChangeNotificationA",3},
+        {"kernel32","FindNextChangeNotification",1},{"kernel32","FindCloseChangeNotification",1},
+        {"kernel32","GetFileBandwidthReservation",6},{"kernel32","SetFileBandwidthReservation",6},
+        {"kernel32","GetFileIoPriorityHintInformation",4},{"kernel32","SetFileIoPriorityHintInformation",4},
+        {"kernel32","GetCommState",2},{"kernel32","SetCommState",2},{"kernel32","SetupComm",3},
+        {"kernel32","GetCommTimeouts",2},{"kernel32","SetCommTimeouts",2},{"kernel32","ClearCommError",3},
+        // GDI+, D3DX9 extras, UxTheme, User32, ComCtl32, Advapi32, Shlwapi, WinSpool, WinMM, DSound, Imm32, MFPlay, TBS, Bthprops
+        {"gdiplus","GdipCreateBitmapFromStream",2},{"gdiplus","GdipCreateBitmapFromFile",2},
+        {"gdiplus","GdipCreateBitmapFromHBITMAP",3},{"gdiplus","GdipCreateHICONFromBitmap",2},
+        {"gdiplus","GdipGetImagePaletteSize",2},{"gdiplus","GdipGetImagePalette",3},
+        {"gdiplus","GdipGetImagePixelFormat",2},{"gdiplus","GdipGetImageGraphicsContext",2},
+        {"d3dx9_43","D3DXVec3TransformCoord",3},{"d3dx9_43","D3DXVec4Normalize",2},
+        {"d3dx9_43","D3DXGetShaderVersion",1},{"d3dx9_43","D3DXCompileShader",10},
+        {"d3dx9_43","D3DXCreateMatrixStack",2},{"d3dx9_43","D3DXPlaneTransform",3},
+        {"d3dx9_43","D3DXPlaneNormalize",2},{"d3dx9_43","D3DXMatrixOrthoOffCenterRH",7},
+        {"d3dx9_43","D3DXMatrixPerspectiveOffCenterRH",7},{"d3dx9_43","D3DXMatrixPerspectiveRH",5},
+        {"uxtheme","DrawThemeTextEx",9},{"uxtheme","GetThemeSysFont",3},
+        {"uxtheme","SetWindowThemeAttribute",4},{"uxtheme","GetThemeBackgroundRegion",6},
+        {"uxtheme","GetThemeEnumValue",5},{"uxtheme","GetThemePropertyOrigin",5},
+        {"uxtheme","GetThemeTransitionDuration",6},{"uxtheme","GetWindowTheme",1},
+        {"uxtheme","DrawThemeParentBackground",3},{"uxtheme","GetThemeBackgroundContentRect",6},
+        {"uxtheme","DrawThemeBackgroundEx",6},{"uxtheme","#47",6},
+        {"user32","ChangeWindowMessageFilter",2},{"user32","GetPointerFrameTouchInfoHistory",4},
+        {"user32","SkipPointerFrameMessages",1},{"user32","UpdateLayeredWindowIndirect",2},
+        {"user32","IsWindowArranged",1},{"user32","LoadCursorFromFileA",1},
+        {"user32","DdeInitializeW",4},{"user32","DdeInitializeA",4},
+        {"user32","DdeUninitialize",1},{"user32","DdeNameService",4},
+        {"user32","DdeConnect",4},{"user32","DdeDisconnect",1},
+        {"user32","DdeGetData",4},{"user32","DdeFreeDataHandle",1},
+        {"user32","DdePostAdvise",3},{"user32","DdeCreateDataHandle",7},
+        {"user32","DdeCreateStringHandleW",3},{"user32","DdeCreateStringHandleA",3},
+        {"user32","DdeQueryStringW",5},{"user32","DdeQueryStringA",5},
+        {"user32","DdeFreeStringHandle",2},{"user32","DdeGetLastError",1},
+        {"comctl32","TaskDialog",8},{"comctl32","#344",8},
+        {"comctl32","TaskDialogIndirect",4},{"comctl32","#345",4},
+        {"advapi32","AddConditionalAce",8},
+        {"tbs","Tbsip_Submit_Command",7},
+        {"bthprops","BluetoothFindFirstRadio",2},{"bthprops","BluetoothFindRadioClose",1},
+        {"bthprops","BluetoothGetRadioInfo",2},{"bthprops","BluetoothFindFirstDevice",2},
+        {"bthprops","BluetoothFindNextDevice",2},{"bthprops","BluetoothFindDeviceClose",1},
+        {"bthprops","BluetoothEnableDiscovery",2},{"bthprops","BluetoothEnableIncomingConnections",2},
+        {"bthprops","BluetoothIsConnectable",1},{"bthprops","BluetoothSdpGetAttributeValue",4},
+        {"bthprops","BluetoothSdpGetContainerElementData",4},
+        {"shlwapi","StrFormatKBSizeA",4},{"shlwapi","StrFormatKBSizeW",4},
+        {"winspool","GetJobA",6},{"winspool","GetJobW",6},
+        {"winmm","mciSendStringA",4},{"winmm","PlaySoundA",3},
+        {"mss32","AIL_mem_alloc_lock",1},{"mss32","AIL_sample_buffer_ready",1},
+        {"dsound","#1",3},{"dsound","#2",2},{"dsound","#3",2},
+        {"dsound","#6",3},{"dsound","#7",2},{"dsound","#8",2},
+        {"dsound","#9",2},{"dsound","#10",10},{"dsound","#11",3},{"dsound","#12",3},
+        {"dsound","DirectSoundFullDuplexCreate",10},{"dsound","GetDeviceID",2},
+        {"xaudio2","CreateAudioReverb",1},{"xaudio2","CreateAudioVolumeMeter",1},
+        {"imm32","ImmIsUIMessageA",4},
+        {"mfplay","MFPCreateMediaPlayer",6},
+        {"steam_api","SteamInternal_GameServer_Init_V2",8},
+        {"steam_api","SteamGameServer_GetIPCCallCount",0},
+        {"steam_api64","SteamInternal_GameServer_Init_V2",7},
+        {"steam_api64","SteamGameServer_GetIPCCallCount",0},
+        {"libcef","cef_string_utf16_clear",1},{"libcef","cef_string_utf16_cmp",2},
+        {"libcef","cef_string_utf8_to_utf16",3},{"libcef","cef_string_utf16_to_utf8",3},
+        {"libcef","cef_string_utf8_clear",1},{"libcef","cef_string_utf16_set",4},
+        {"libcef","cef_string_userfree_utf16_free",1},{"libcef","cef_value_create",0},
+        {"libcef","cef_string_list_alloc",0},{"libcef","cef_string_list_free",1},
+        {"libcef","cef_string_list_size",1},{"libcef","cef_string_list_value",3},
+        {"libcef","cef_string_list_append",2},{"libcef","cef_string_map_alloc",0},
+        {"libcef","cef_string_map_free",1},{"libcef","cef_string_map_size",1},
+        {"libcef","cef_string_map_key",3},{"libcef","cef_string_map_value",3},
+        {"libcef","cef_string_map_append",3},{"libcef","cef_string_multimap_alloc",0},
+        {"libcef","cef_string_multimap_free",1},{"libcef","cef_string_multimap_size",1},
+        {"libcef","cef_string_multimap_key",3},{"libcef","cef_string_multimap_value",3},
+        {"libcef","cef_string_multimap_append",3},{"libcef","cef_dictionary_value_create",0},
+        {"libcef","cef_list_value_create",0},{"libcef","cef_process_message_create",1},
+        {"libcef","cef_v8context_get_current_context",0},{"libcef","cef_v8value_create_undefined",0},
+        {"libcef","cef_v8value_create_bool",1},{"libcef","cef_v8value_create_double",2},
+        {"libcef","cef_v8value_create_string",1},{"libcef","cef_v8value_create_object",2},
+        {"libcef","cef_v8value_create_array",1},{"libcef","cef_v8value_create_function",2},
+        {"libcef","cef_execute_process",3},{"libcef","cef_api_hash",1},
+        {"libcef","cef_log",4},
+    };
+    const bool is_crt_mod =
+        mod_eq(module, "msvcrt") || mod_eq(module, "ucrtbase") ||
+        mod_eq(module, "ucrtbased") ||
+        (strncasecmp(module, "msvcr", 5) == 0) ||
+        (strncasecmp(module, "api-ms-win-crt-", 15) == 0);
+    const bool is_vcrt_mod = strncasecmp(module, "vcruntime140", 12) == 0;
+    const bool is_msvcp_mod = strncasecmp(module, "msvcp", 5) == 0;
+    const bool is_bth_mod = mod_eq(module, "bthprops") ||
+                            strcasecmp(module, "bthprops.cpl") == 0;
+    const bool is_wsp_mod = mod_eq(module, "winspool") ||
+                            strcasecmp(module, "winspool.drv") == 0;
+    const bool is_xa_mod = strncasecmp(module, "xaudio2", 7) == 0 ||
+                           strncasecmp(module, "xapofx", 6) == 0;
+    const bool is_winmm_mod = mod_eq(module, "winmm") || mod_eq(module, "winmmbase");
+    const bool is_mss_mod = mod_eq(module, "mss32") || mod_eq(module, "miles");
+    const bool is_appmod =
+        strncasecmp(module, "api-ms-win-appmodel-runtime-", 28) == 0;
+    const bool is_kbase = mod_eq(module, "kernelbase") ||
+                          mod_eq(module, "kernel32legacy") || is_appmod;
+
+    for (size_t i = 0; i < sizeof(k_extra_args) / sizeof(k_extra_args[0]); ++i) {
+        if (!sym_eq(symbol, k_extra_args[i].sym)) continue;
+        const char* tm = k_extra_args[i].mod;
+        if (mod_eq(module, tm) ||
+            (is_kbase && strcmp(tm, "kernel32") == 0) ||
+            (is_crt_mod && strcmp(tm, "msvcrt") == 0) ||
+            (is_vcrt_mod && strcmp(tm, "vcruntime140") == 0) ||
+            (is_msvcp_mod && strcmp(tm, "msvcp140") == 0) ||
+            (is_bth_mod && strcmp(tm, "bthprops") == 0) ||
+            (is_wsp_mod && strcmp(tm, "winspool") == 0) ||
+            (is_xa_mod && strcmp(tm, "xaudio2") == 0) ||
+            (is_winmm_mod && strcmp(tm, "winmm") == 0) ||
+            (is_mss_mod && strcmp(tm, "mss32") == 0)) {
+            return k_extra_args[i].n;
+        }
+    }
+
+    if (symbol && symbol[0] == '?') {
+        int mn = 0;
+        if (decode_msvc_mangled_abi(symbol, nullptr, &mn)) return mn;
+    }
+
+    // Stdcall @N-decorated exports (e.g. mss32.dll _AIL_init_sample@12).
+    if (symbol) {
+        const char* at = strrchr(symbol, '@');
+        if (at && at > symbol && at[1] >= '0' && at[1] <= '9') {
+            char* endp = nullptr;
+            unsigned long bytes = strtoul(at + 1, &endp, 10);
+            if (endp && *endp == '\0' && (bytes % 4u) == 0) {
+                return (int)(bytes / 4u);
+            }
+        }
     }
 
     // Generated table (Wine specs + bridge prototypes) answers every export
@@ -1862,9 +2421,27 @@ static int sym_eq(const char* a, const char* b) { return strcmp(a, b) == 0; }
 // __cdecl / variadic exports: the CALLER cleans the stack, so the trap
 // dispatcher pops only the return address.
 static int lookup_cdecl(const char* module, const char* symbol) {
+    if (symbol && sym_eq(symbol, "_CxxThrowException")) return 0; // __stdcall
+    if (symbol && symbol[0] == '?') {
+        int mc = 0;
+        if (decode_msvc_mangled_abi(symbol, &mc, nullptr)) return mc;
+    }
+    if (symbol) {
+        const char* at = strrchr(symbol, '@');
+        if (at && at > symbol && at[1] >= '0' && at[1] <= '9') {
+            char* endp = nullptr;
+            strtoul(at + 1, &endp, 10);
+            if (endp && *endp == '\0') return 0; // _foo@N stdcall
+        }
+    }
     int gen_cdecl = 0;
     if (lookup_generated_abi(module, symbol, &gen_cdecl) >= 0 && gen_cdecl) return 1;
     if (module_is_cdecl(module)) return 1;
+    if (module && strncasecmp(module, "msvcp", 5) == 0 && symbol &&
+        (strncmp(symbol, "_Mtx_", 5) == 0 || strncmp(symbol, "_Cnd_", 5) == 0 ||
+         strncmp(symbol, "_Thrd_", 6) == 0 || strcmp(symbol, "_Xtime_get_ticks") == 0)) {
+        return 1;
+    }
     if (mod_eq(module, "msvcrt") && (sym_eq(symbol, "_telli64") ||
         sym_eq(symbol, "_ultoa") || sym_eq(symbol, "strspn"))) return 1;
     static const char* k_cdecl[] = {
@@ -1887,6 +2464,7 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (sym_eq(symbol, "ReadFile") || sym_eq(symbol, "WriteFile")) P(0x1A);
         if (sym_eq(symbol, "GetModuleHandleA") || sym_eq(symbol, "GetModuleHandleW")) P(0x1);
         if (sym_eq(symbol, "LoadLibraryA") || sym_eq(symbol, "LoadLibraryW")) P(0x1);
+        if (sym_eq(symbol, "SetDllDirectoryA") || sym_eq(symbol, "SetDllDirectoryW")) P(0x1);
         if (sym_eq(symbol, "LoadLibraryExA") || sym_eq(symbol, "LoadLibraryExW")) P(0x1);
         if (sym_eq(symbol, "GetModuleFileNameA") || sym_eq(symbol, "GetModuleFileNameW")) P(0x2);
         if (sym_eq(symbol, "GetEnvironmentVariableA") || sym_eq(symbol, "GetEnvironmentVariableW")) P(0x3);
@@ -1989,8 +2567,10 @@ extern "C" uint32_t trt_pe32_bind_dynamic(const char* module, const char* symbol
 #define X86_MOD_MAX 256
 static struct x86_mod_entry { uint32_t h; char name[80]; } g_x86_mods[X86_MOD_MAX];
 static int g_x86_mod_count = 0;
+static std::mutex g_x86_mod_mtx;
 
 static const char* x86_mod_name(uint32_t h) {
+    std::lock_guard<std::mutex> lk(g_x86_mod_mtx);
     for (int i = 0; i < g_x86_mod_count; i++)
         if (g_x86_mods[i].h == h) return g_x86_mods[i].name;
     return nullptr;
@@ -2000,6 +2580,7 @@ static const char* x86_mod_name(uint32_t h) {
 // integers so they round-trip through a 32-bit register untouched.
 static uint32_t x86_mod_handle(const char* name) {
     if (!name || !name[0]) return 0;
+    std::lock_guard<std::mutex> lk(g_x86_mod_mtx);
     for (int i = 0; i < g_x86_mod_count; i++)
         if (strcasecmp(g_x86_mods[i].name, name) == 0) return g_x86_mods[i].h;
     if (g_x86_mod_count >= X86_MOD_MAX) return 0;
@@ -2170,11 +2751,449 @@ static int x86_nt_file32(x86_context* ctx, const char* module, const char* symbo
     return finish();
 }
 
+static const char* x86_mod_basename(const char* name) {
+    if (!name) return "";
+    const char* s1 = strrchr(name, '/');
+    const char* s2 = strrchr(name, '\\');
+    const char* p = s1 > s2 ? s1 : s2;
+    return p ? (p + 1) : name;
+}
+
+static bool x86_is_os_or_bridge_module(const char* name) {
+    const char* base = x86_mod_basename(name);
+    if (!base || !base[0]) return true;
+    if (trt_apiset_is_contract(base)) return true;
+    static const char* const k_os_mods[] = {
+        "kernel32", "kernel32.dll",
+        "kernelbase", "kernelbase.dll",
+        "ntdll", "ntdll.dll",
+        "user32", "user32.dll",
+        "gdi32", "gdi32.dll",
+        "advapi32", "advapi32.dll",
+        "ole32", "ole32.dll",
+        "oleaut32", "oleaut32.dll",
+        "shell32", "shell32.dll",
+        "shlwapi", "shlwapi.dll",
+        "ws2_32", "ws2_32.dll",
+        "wsock32", "wsock32.dll",
+        "winmm", "winmm.dll",
+        "version", "version.dll",
+        "comdlg32", "comdlg32.dll",
+        "comctl32", "comctl32.dll",
+        "imm32", "imm32.dll",
+        "setupapi", "setupapi.dll",
+        "cfgmgr32", "cfgmgr32.dll",
+        "winhttp", "winhttp.dll",
+        "wininet", "wininet.dll",
+        "crypt32", "crypt32.dll",
+        "bcrypt", "bcrypt.dll",
+        "ncrypt", "ncrypt.dll",
+        "secur32", "secur32.dll",
+        "userenv", "userenv.dll",
+        "psapi", "psapi.dll",
+        "dbghelp", "dbghelp.dll",
+        "iphlpapi", "iphlpapi.dll",
+        "netapi32", "netapi32.dll",
+        "rpcrt4", "rpcrt4.dll",
+        "d3d9", "d3d9.dll",
+        "d3d11", "d3d11.dll",
+        "dxgi", "dxgi.dll",
+        "dinput8", "dinput8.dll",
+        "xinput1_3", "xinput1_3.dll",
+        "xinput1_4", "xinput1_4.dll",
+        "xinput9_1_0", "xinput9_1_0.dll",
+        "dsound", "dsound.dll",
+        "opengl32", "opengl32.dll",
+        "glu32", "glu32.dll",
+        "steam_api", "steam_api.dll",
+    };
+    for (const char* m : k_os_mods) {
+        if (strcasecmp(base, m) == 0) return true;
+    }
+    return false;
+}
+
+static void x86_map_pe32_to_ctx(x86_context* ctx, const trt_image* img) {
+    if (!ctx || !ctx->mem.base || !img || !img->is_pe32) return;
+    if (!img->base || !img->guest_base || !img->size_of_image) return;
+    if ((uint64_t)img->guest_base + img->size_of_image > UINT32_MAX) return;
+    // Do not use x86_span_mapped here: xg_ensure_reserved marks all 4GB mapped
+    // in mem.map up front. Only copy once so runtime writes to .data survive
+    // repeat LoadLibrary/GetModuleHandle lookups.
+    if (x86_mem_read16(ctx, img->guest_base) != 0x5A4Du) {
+        x86_mem_map_host(ctx, img->guest_base, img->base, img->size_of_image);
+    }
+}
+
+static uint32_t x86_call_stdcall_guest(x86_context* ctx, uint32_t fn,
+                                       const uint32_t* args, int nargs) {
+    if (!ctx || !ctx->mem.base || !fn || !ctx->regs.esp) return 1;
+    const uint32_t saved_eip = ctx->regs.eip;
+    const uint32_t saved_esp = ctx->regs.esp;
+    const int saved_running = ctx->running;
+    const x86_execution_status saved_exec = ctx->execution;
+    const uint64_t saved_limit = ctx->insn_limit;
+
+    x86_mem_write8(ctx, 0x7FFD0003u, 0xF4); // HLT return sentinel
+    uint32_t sp = saved_esp;
+    for (int i = nargs - 1; i >= 0; --i) {
+        sp -= 4u;
+        x86_mem_write32(ctx, sp, args[i]);
+    }
+    sp -= 4u;
+    x86_mem_write32(ctx, sp, 0x7FFD0003u);
+
+    ctx->regs.esp = sp;
+    ctx->regs.eip = fn;
+    ctx->running = 1;
+    ctx->execution = X86_EXEC_OK;
+    ctx->insn_limit = ctx->insn_count + 500000ULL;
+    x86_run(ctx);
+    const uint32_t ret = ctx->regs.eax;
+
+    const bool clean_ret = (ctx->execution == X86_EXEC_OK && ctx->regs.eip == 0x7FFD0003u);
+    ctx->regs.eip = saved_eip;
+    ctx->regs.esp = saved_esp;
+    ctx->insn_limit = saved_limit;
+    if (clean_ret) {
+        ctx->running = saved_running;
+        ctx->execution = saved_exec;
+    }
+    return ret;
+}
+
+static uint32_t x86_find_or_load_pe32(x86_context* ctx, const char* req_name,
+                                      bool allow_disk_load, uint32_t load_flags,
+                                      bool* out_mapped_pe32) {
+    if (out_mapped_pe32) *out_mapped_pe32 = false;
+    const char* base = x86_mod_basename(req_name);
+    if (!base || !base[0]) return ctx->image_va;
+
+    char base_with_ext[128];
+    if (strchr(base, '.') == nullptr) {
+        snprintf(base_with_ext, sizeof(base_with_ext), "%s.dll", base);
+    } else {
+        snprintf(base_with_ext, sizeof(base_with_ext), "%s", base);
+    }
+
+    trt_image* loaded = trt_images_find(base);
+    if (!loaded && strcmp(base, base_with_ext) != 0)
+        loaded = trt_images_find(base_with_ext);
+    if (loaded && loaded->is_pe32 && loaded->guest_base) {
+        x86_map_pe32_to_ctx(ctx, loaded);
+        if (out_mapped_pe32) *out_mapped_pe32 = true;
+        return loaded->guest_base;
+    }
+
+    if (allow_disk_load && !x86_is_os_or_bridge_module(base_with_ext)) {
+        char host_path[512] = {0};
+        if (strpbrk(req_name, "/\\") != nullptr) {
+            u16 wreq[260];
+            size_t wi = 0;
+            for (; req_name[wi] && wi + 1 < 260; ++wi)
+                wreq[wi] = (u16)(uint8_t)req_name[wi];
+            wreq[wi] = 0;
+            if (trt_vfs_resolve_utf16(wreq, host_path, sizeof(host_path)) != 0)
+                host_path[0] = 0;
+        }
+        if (!host_path[0] &&
+            trt_runtime_find_dll(base, host_path, sizeof(host_path)) != 0) {
+            host_path[0] = 0;
+        }
+        if (!host_path[0] && strcmp(base, base_with_ext) != 0 &&
+            trt_runtime_find_dll(base_with_ext, host_path, sizeof(host_path)) != 0) {
+            host_path[0] = 0;
+        }
+        if (host_path[0]) {
+            const int prev_count = trt_images_count();
+            // Do not pass run_entry=1 on PE32: trt_load_pe's native entry call
+            // assumes host x64 code. Run DllMain in x86 interpreter below.
+            trt_image* img = trt_load_pe(host_path, base_with_ext, 0);
+            if (img && img->is_pe32 && img->guest_base) {
+                const int now_count = trt_images_count();
+                for (int i = prev_count; i < now_count; ++i)
+                    x86_map_pe32_to_ctx(ctx, trt_images_nth(i));
+                x86_map_pe32_to_ctx(ctx, img);
+                // 0x62 = DONT_RESOLVE_DLL_REFERENCES | LOAD_LIBRARY_AS_DATAFILE*
+                if ((load_flags & 0x62u) == 0 && img->entry_rva != 0 && ctx->regs.esp != 0) {
+                    const uint32_t dm_args[3] = { img->guest_base, 1u, 0u };
+                    x86_call_stdcall_guest(ctx, img->guest_base + (uint32_t)img->entry_rva,
+                                           dm_args, 3);
+                }
+                if (out_mapped_pe32) *out_mapped_pe32 = true;
+                return img->guest_base;
+            }
+        }
+    }
+
+    return x86_mod_handle(base_with_ext);
+}
+
+// ---- 32-bit worker threads (CreateThread / _beginthreadex / Wait*) ----
+struct x86_thread_entry {
+    std::mutex mtx;
+    std::condition_variable cv;
+    x86_context* parent = nullptr;
+    uint32_t handle = 0;
+    uint32_t tid = 0;
+    uint32_t entry_va = 0;
+    uint32_t param = 0;
+    uint32_t stack_base = 0;
+    uint32_t stack_size = 0;
+    uint32_t teb_base = 0;
+    uint32_t exit_code = 259u; // STILL_ACTIVE
+    int suspend_count = 0;
+    bool done = false;
+    bool handle_closed = false;
+};
+
+static std::mutex g_x86_thread_mtx;
+static constexpr size_t kX86MaxThreads = 128;
+static std::shared_ptr<x86_thread_entry> g_x86_threads[kX86MaxThreads];
+static uint32_t g_x86_next_thread_handle = 0x5C000001u;
+static std::atomic<uint32_t> g_x86_next_tid{0x4100u};
+
+static std::shared_ptr<x86_thread_entry> x86_find_thread(uint32_t handle) {
+    if (handle < 0x5C000001u) return nullptr;
+    std::lock_guard<std::mutex> lk(g_x86_thread_mtx);
+    for (size_t i = 0; i < kX86MaxThreads; ++i) {
+        if (g_x86_threads[i] && g_x86_threads[i]->handle == handle &&
+            !g_x86_threads[i]->handle_closed) {
+            return g_x86_threads[i];
+        }
+    }
+    return nullptr;
+}
+
+static uint32_t x86_spawn_thread(x86_context* ctx, uint32_t req_stack,
+                                 uint32_t entry_va, uint32_t param,
+                                 uint32_t flags, uint32_t tid_out_va) {
+    if (!ctx || !ctx->mem.base || !entry_va) return 0;
+    const uint32_t stack_sz = (req_stack >= 0x10000u && req_stack <= 0x400000u)
+                                  ? req_stack : 0x10000u;
+    const uint32_t stack_base = x86_guest_alloc(ctx, stack_sz, 1);
+    if (!stack_base) return 0;
+    const uint32_t teb_base = x86_guest_alloc(ctx, 0x1000u, 1);
+    if (!teb_base) {
+        x86_guest_free(ctx, stack_base);
+        return 0;
+    }
+
+    auto st = std::make_shared<x86_thread_entry>();
+    st->parent = ctx;
+    st->tid = g_x86_next_tid.fetch_add(1u);
+    st->entry_va = entry_va;
+    st->param = param;
+    st->stack_base = stack_base;
+    st->stack_size = stack_sz;
+    st->teb_base = teb_base;
+    st->suspend_count = (flags & 0x4u) ? 1 : 0; // CREATE_SUSPENDED
+
+    // Pre-populate guest stack, TEB, and HLT sentinel before spawning host thread.
+    x86_mem_write8(ctx, 0x7FFD0002u, 0xF4);
+    const uint32_t sp = stack_base + stack_sz - 16u;
+    x86_mem_write32(ctx, sp, 0x7FFD0002u);
+    x86_mem_write32(ctx, sp + 4u, param);
+    x86_mem_write32(ctx, teb_base + 0x00u, 0xFFFFFFFFu); // SEH chain end
+    x86_mem_write32(ctx, teb_base + 0x04u, stack_base + stack_sz);
+    x86_mem_write32(ctx, teb_base + 0x08u, stack_base);
+    x86_mem_write32(ctx, teb_base + 0x18u, teb_base);
+    x86_mem_write32(ctx, teb_base + 0x24u, st->tid);
+    x86_mem_write32(ctx, teb_base + 0x30u, 0x7FFDF000u);
+
+    {
+        std::lock_guard<std::mutex> lk(g_x86_thread_mtx);
+        size_t slot = kX86MaxThreads;
+        for (size_t i = 0; i < kX86MaxThreads; ++i) {
+            if (!g_x86_threads[i] || (g_x86_threads[i]->handle_closed && g_x86_threads[i]->done)) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == kX86MaxThreads) {
+            x86_guest_free(ctx, stack_base);
+            x86_guest_free(ctx, teb_base);
+            return 0;
+        }
+        st->handle = g_x86_next_thread_handle++;
+        if (g_x86_next_thread_handle < 0x5C000001u) g_x86_next_thread_handle = 0x5C000001u;
+        g_x86_threads[slot] = st;
+    }
+
+    if (tid_out_va) x86_mem_write32(ctx, tid_out_va, st->tid);
+
+    std::thread([st, sp]() {
+        {
+            std::unique_lock<std::mutex> lk(st->mtx);
+            st->cv.wait(lk, [&] { return st->suspend_count == 0; });
+        }
+        x86_context child = {};
+        child.mem = st->parent->mem;
+        child.image_base = st->parent->image_base;
+        child.image_size = st->parent->image_size;
+        child.image_va = st->parent->image_va;
+        child.jit_enabled = st->parent->jit_enabled;
+        child.log = st->parent->log;
+        child.insn_limit = st->parent->insn_limit ? st->parent->insn_limit : 10000000ULL;
+        child.regs.fpu_cw = 0x037Fu;
+        for (int i = 0; i < 8; ++i) child.regs.fpu_tags[i] = 3;
+        child.regs.fs_base = st->teb_base;
+        child.regs.esp = sp;
+        child.regs.ebp = sp;
+        child.regs.eip = st->entry_va;
+
+        x86_run(&child);
+        if (child.jit_cache) x86_jit_free(&child);
+
+        x86_guest_free(st->parent, st->stack_base);
+        x86_guest_free(st->parent, st->teb_base);
+        {
+            std::lock_guard<std::mutex> lk(st->mtx);
+            st->exit_code = child.regs.eax;
+            st->done = true;
+        }
+        st->cv.notify_all();
+    }).detach();
+
+    return st->handle;
+}
+
+static uint32_t x86_wait_thread_ms(const std::shared_ptr<x86_thread_entry>& st, uint32_t ms) {
+    std::unique_lock<std::mutex> lk(st->mtx);
+    if (st->done) return 0u;
+    if (ms == 0xFFFFFFFFu) {
+        st->cv.wait(lk, [&] { return st->done; });
+        return 0u;
+    }
+    if (st->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return st->done; }))
+        return 0u;
+    return 0x00000102u; // WAIT_TIMEOUT
+}
+
+static int x86_pe32_thread_runtime(x86_context* ctx, const char* module,
+                                   const char* symbol, const uint32_t* args,
+                                   uint32_t* out) {
+    if (sym_eq(symbol, "CreateThread")) {
+        *out = x86_spawn_thread(ctx, args[1], args[2], args[3], args[4], args[5]);
+        return 1;
+    }
+    if ((mod_eq(module, "msvcrt") || mod_eq(module, "ucrtbase")) &&
+        (sym_eq(symbol, "_beginthreadex") || sym_eq(symbol, "_beginthread"))) {
+        if (sym_eq(symbol, "_beginthreadex"))
+            *out = x86_spawn_thread(ctx, args[1], args[2], args[3], args[4], args[5]);
+        else
+            *out = x86_spawn_thread(ctx, args[1], args[0], args[2], 0u, 0u);
+        return 1;
+    }
+    if (sym_eq(symbol, "ExitThread") || sym_eq(symbol, "_endthreadex") ||
+        sym_eq(symbol, "_endthread")) {
+        ctx->running = 0;
+        ctx->execution = X86_EXEC_OK;
+        *out = sym_eq(symbol, "_endthread") ? 0u : args[0];
+        return 1;
+    }
+    if (sym_eq(symbol, "ResumeThread")) {
+        auto st = x86_find_thread(args[0]);
+        if (!st) return 0;
+        int prev = 0;
+        {
+            std::lock_guard<std::mutex> lk(st->mtx);
+            prev = st->suspend_count;
+            if (st->suspend_count > 0) st->suspend_count--;
+        }
+        st->cv.notify_all();
+        *out = (uint32_t)prev;
+        return 1;
+    }
+    if (sym_eq(symbol, "SuspendThread")) {
+        auto st = x86_find_thread(args[0]);
+        if (!st) return 0;
+        std::lock_guard<std::mutex> lk(st->mtx);
+        int prev = st->suspend_count++;
+        *out = (uint32_t)prev;
+        return 1;
+    }
+    if (sym_eq(symbol, "GetExitCodeThread")) {
+        auto st = x86_find_thread(args[0]);
+        if (!st) return 0;
+        uint32_t code = 259u;
+        {
+            std::lock_guard<std::mutex> lk(st->mtx);
+            code = st->done ? st->exit_code : 259u;
+        }
+        if (args[1]) x86_mem_write32(ctx, args[1], code);
+        *out = 1u;
+        return 1;
+    }
+    if (sym_eq(symbol, "WaitForSingleObject") || sym_eq(symbol, "WaitForSingleObjectEx")) {
+        auto st = x86_find_thread(args[0]);
+        if (!st) return 0;
+        *out = x86_wait_thread_ms(st, args[1]);
+        return 1;
+    }
+    if (sym_eq(symbol, "WaitForMultipleObjects")) {
+        const uint32_t count = args[0];
+        const uint32_t arr_va = args[1];
+        const uint32_t wait_all = args[2];
+        const uint32_t ms = args[3];
+        if (count == 0 || count > 64u || !arr_va) return 0;
+        auto first = x86_find_thread(x86_mem_read32(ctx, arr_va));
+        if (!first) return 0;
+        if (wait_all) {
+            for (uint32_t i = 0; i < count; ++i) {
+                auto st = x86_find_thread(x86_mem_read32(ctx, arr_va + i * 4u));
+                if (st) {
+                    const uint32_t wr = x86_wait_thread_ms(st, ms);
+                    if (wr != 0u) { *out = wr; return 1; }
+                }
+            }
+            *out = 0u;
+            return 1;
+        }
+        // Poll briefly for any signaled thread.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        for (;;) {
+            for (uint32_t i = 0; i < count; ++i) {
+                auto st = x86_find_thread(x86_mem_read32(ctx, arr_va + i * 4u));
+                if (st) {
+                    std::lock_guard<std::mutex> lk(st->mtx);
+                    if (st->done) { *out = i; return 1; }
+                }
+            }
+            if (ms != 0xFFFFFFFFu && std::chrono::steady_clock::now() >= deadline) {
+                *out = 0x00000102u;
+                return 1;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    if (sym_eq(symbol, "CloseHandle")) {
+        auto st = x86_find_thread(args[0]);
+        if (!st) return 0;
+        {
+            std::lock_guard<std::mutex> lk(st->mtx);
+            st->handle_closed = true;
+            if (st->suspend_count > 0) {
+                st->suspend_count = 0;
+                st->cv.notify_all();
+            }
+        }
+        *out = 1u;
+        return 1;
+    }
+    if (sym_eq(symbol, "GetCurrentThreadId") && ctx->regs.fs_base) {
+        const uint32_t tid = x86_mem_read32(ctx, ctx->regs.fs_base + 0x24u);
+        if (tid) { *out = tid; return 1; }
+    }
+    return 0;
+}
+
 static int x86_pe32_runtime(x86_context* ctx, const char* module,
                             const char* symbol, const uint32_t* args,
                             uint32_t* out) {
     if (!ctx->mem.base) return 0;  // 64-bit guest: the classic bridges apply
     if (x86_nt_file32(ctx, module, symbol, args, out)) return 1;
+    if (x86_pe32_thread_runtime(ctx, module, symbol, args, out)) return 1;
 
     if (mod_eq(module, "kernel32") && sym_eq(symbol, "ExitProcess")) {
         // An emulated guest can exit without ending the hosting UWP app.
@@ -2213,46 +3232,74 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
         sym_eq(symbol, "GetModuleHandleExA") || sym_eq(symbol, "GetModuleHandleExW")) {
         // GetModuleHandleExA(flags, name, out) reports through a pointer and
         // returns a BOOL; the 1-arg form returns the handle.
-        char name[128] = {0};
+        char name[260] = {0};
         uint32_t h = 0;
-        const int is_ex = symbol[16] != 0;
+        const bool is_ex = symbol[15] == 'E' && symbol[16] == 'x';
+        const bool wide = symbol[strlen(symbol) - 1] == 'W';
         if (!is_ex) {
             if (!args[0]) {
                 h = ctx->image_va;
-            } else if (x86_read_cstr(ctx, args[0], name, sizeof(name))) {
-                h = x86_mod_handle(name);
+            } else if (wide ? x86_read_wstr(ctx, args[0], name, sizeof(name))
+                            : x86_read_cstr(ctx, args[0], name, sizeof(name))) {
+                h = x86_find_or_load_pe32(ctx, name, false, 0u, nullptr);
             }
             *out = h;
             return 1;
         }
-        if (sym_eq(symbol, "GetModuleHandleExA")) {
-            if (args[1]) x86_read_cstr(ctx, args[1], name, sizeof(name));
+        if (args[0] & 0x4u /*GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS*/) {
+            uint32_t addr = args[1];
+            const int n = trt_images_count();
+            for (int i = 0; i < n; ++i) {
+                const trt_image* im = trt_images_nth(i);
+                if (im && im->is_pe32 && im->guest_base && im->size_of_image &&
+                    addr >= im->guest_base &&
+                    addr < im->guest_base + (uint32_t)im->size_of_image) {
+                    h = im->guest_base;
+                    break;
+                }
+            }
+            if (!h && ctx->image_va && addr >= ctx->image_va &&
+                addr < ctx->image_va + (uint32_t)ctx->image_size) {
+                h = ctx->image_va;
+            }
         } else {
-            if (args[1]) x86_read_wstr(ctx, args[1], name, sizeof(name));
+            if (args[1]) {
+                if (wide) x86_read_wstr(ctx, args[1], name, sizeof(name));
+                else x86_read_cstr(ctx, args[1], name, sizeof(name));
+            }
+            h = name[0] ? x86_find_or_load_pe32(ctx, name, false, 0u, nullptr) : ctx->image_va;
         }
-        h = name[0] ? x86_mod_handle(name) : ctx->image_va;
         if (args[2]) x86_mem_write32(ctx, args[2], h);
         *out = h ? 1 : 0;
         return 1;
     }
     if (sym_eq(symbol, "LoadLibraryA") || sym_eq(symbol, "LoadLibraryW") ||
         sym_eq(symbol, "LoadLibraryExA") || sym_eq(symbol, "LoadLibraryExW")) {
-        char name[128] = {0};
+        char name[260] = {0};
         const bool wide = symbol[strlen(symbol) - 1] == 'W';
+        const uint32_t load_flags = (symbol[11] == 'E') ? args[2] : 0u;
         if (wide) x86_read_wstr(ctx, args[0], name, sizeof(name));
         else x86_read_cstr(ctx, args[0], name, sizeof(name));
-        const uint32_t h = x86_mod_handle(name);
-        char line[256];
+        bool mapped_pe32 = false;
+        const uint32_t h = x86_find_or_load_pe32(ctx, name, true, load_flags, &mapped_pe32);
+        char line[320];
         snprintf(line, sizeof(line),
-                 "x86: LoadLibrary(\"%s\") -> handle 0x%08X (32-bit dynamic "
-                 "symbol resolution; a real PE32 DLL image is not mapped yet)",
+                 mapped_pe32
+                     ? "x86: LoadLibrary(\"%s\") -> mapped PE32 image at 0x%08X"
+                     : "x86: LoadLibrary(\"%s\") -> bridge handle 0x%08X",
                  name[0] ? name : "?", h);
         if (ctx->log) ctx->log(line);
         *out = h;
         return 1;
     }
-    if (sym_eq(symbol, "FreeLibrary") || sym_eq(symbol, "FreeLibraryAndExitThread")) {
+    if (sym_eq(symbol, "FreeLibrary")) {
         *out = 1;
+        return 1;
+    }
+    if (sym_eq(symbol, "FreeLibraryAndExitThread")) {
+        ctx->running = 0;
+        ctx->execution = X86_EXEC_OK;
+        *out = args[1];
         return 1;
     }
     if (sym_eq(symbol, "GetProcAddress")) {
@@ -2337,18 +3384,28 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
     }
     if (sym_eq(symbol, "GetModuleFileNameA") || sym_eq(symbol, "GetModuleFileNameW")) {
         const uint32_t hmod = args[0];
-        const char* nm = hmod ? x86_mod_name(hmod) : nullptr;
-        char text[128];
+        const char* nm = nullptr;
+        if (!hmod || hmod == ctx->image_va) {
+            nm = trt_images_name((void*)(uintptr_t)ctx->image_va);
+        } else {
+            trt_image* gimg = trt_images_by_handle((void*)(uintptr_t)hmod);
+            nm = (gimg && gimg->is_pe32)
+                     ? trt_images_name((void*)(uintptr_t)hmod)
+                     : x86_mod_name(hmod);
+        }
+        char text[260];
         snprintf(text, sizeof(text), "%s", nm && nm[0] ? nm : "program.exe");
         const uint32_t cap = args[2];
         const bool wide = symbol[strlen(symbol) - 1] == 'W';
         uint32_t n = 0;
-        for (; text[n] && n + 1 < cap; n++) {
-            if (wide) x86_mem_write16(ctx, args[1] + n * 2, (uint16_t)(uint8_t)text[n]);
-            else x86_mem_write8(ctx, args[1] + n, (uint8_t)text[n]);
+        if (cap > 0) {
+            for (; text[n] && n + 1 < cap; n++) {
+                if (wide) x86_mem_write16(ctx, args[1] + n * 2, (uint16_t)(uint8_t)text[n]);
+                else x86_mem_write8(ctx, args[1] + n, (uint8_t)text[n]);
+            }
+            if (wide) x86_mem_write16(ctx, args[1] + n * 2, 0);
+            else x86_mem_write8(ctx, args[1] + n, 0);
         }
-        if (wide) x86_mem_write16(ctx, args[1] + n * 2, 0);
-        else x86_mem_write8(ctx, args[1] + n, 0);
         *out = n;
         return 1;
     }
@@ -2486,12 +3543,894 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
     return 0;
 }
 
+struct x86_crt_state {
+    uint8_t* mem_tag = nullptr;
+    uint32_t cur_exc_va = 0;
+    uint32_t argc_va = 0;
+    uint32_t argv_va = 0;
+    uint32_t wargv_va = 0;
+    uint32_t env_va = 0;
+    uint32_t wenv_va = 0;
+    uint32_t cmd_a_va = 0;
+    uint32_t cmd_w_va = 0;
+    uint32_t lc_cp_va = 0;
+    uint32_t fpu_cw = 0x0009001Fu;
+    int new_mode = 0;
+    std::recursive_mutex crt_locks[64];
+    std::mutex mtx_tbl_guard;
+    std::unordered_map<uint32_t, std::shared_ptr<std::recursive_mutex>> guest_mtx;
+    std::vector<uint32_t> atexit_fns;
+};
+
+static std::mutex g_x86_crt_states_mtx;
+static std::unordered_map<x86_context*, std::unique_ptr<x86_crt_state>> g_x86_crt_states;
+
+static x86_crt_state& x86_crt_for(x86_context* ctx) {
+    std::lock_guard<std::mutex> lk(g_x86_crt_states_mtx);
+    auto& ptr = g_x86_crt_states[ctx];
+    if (!ptr || ptr->mem_tag != ctx->mem.base) {
+        ptr = std::make_unique<x86_crt_state>();
+        ptr->mem_tag = ctx->mem.base;
+    }
+    return *ptr;
+}
+
+static void x86_crt_ensure_argv(x86_context* ctx, x86_crt_state& st) {
+    if (st.argc_va || !ctx->mem.base) return;
+    const char* raw_cmd = trt_GetCommandLineA();
+    std::string cmd = raw_cmd ? raw_cmd : "guest.exe";
+    std::vector<std::string> args;
+    size_t i = 0;
+    while (i < cmd.size()) {
+        while (i < cmd.size() && (cmd[i] == ' ' || cmd[i] == '\t')) ++i;
+        if (i >= cmd.size()) break;
+        std::string cur;
+        bool in_q = false;
+        while (i < cmd.size()) {
+            char ch = cmd[i++];
+            if (ch == '"') { in_q = !in_q; continue; }
+            if (!in_q && (ch == ' ' || ch == '\t')) break;
+            cur.push_back(ch);
+        }
+        args.push_back(std::move(cur));
+    }
+    if (args.empty()) args.push_back("guest.exe");
+
+    st.cmd_a_va = x86_guest_alloc(ctx, (uint32_t)cmd.size() + 1u, 1);
+    if (st.cmd_a_va) memcpy(ctx->mem.base + st.cmd_a_va, cmd.c_str(), cmd.size() + 1u);
+    st.cmd_w_va = x86_guest_alloc(ctx, ((uint32_t)cmd.size() + 1u) * 2u, 1);
+    if (st.cmd_w_va) {
+        for (size_t k = 0; k <= cmd.size(); ++k)
+            x86_mem_write16(ctx, st.cmd_w_va + (uint32_t)(k * 2u), (uint8_t)cmd[k]);
+    }
+
+    st.argc_va = x86_guest_alloc(ctx, 4u, 1);
+    if (st.argc_va) x86_mem_write32(ctx, st.argc_va, (uint32_t)args.size());
+
+    st.argv_va = x86_guest_alloc(ctx, ((uint32_t)args.size() + 1u) * 4u, 1);
+    st.wargv_va = x86_guest_alloc(ctx, ((uint32_t)args.size() + 1u) * 4u, 1);
+    for (size_t k = 0; k < args.size(); ++k) {
+        uint32_t sa = x86_guest_alloc(ctx, (uint32_t)args[k].size() + 1u, 1);
+        if (sa) memcpy(ctx->mem.base + sa, args[k].c_str(), args[k].size() + 1u);
+        if (st.argv_va) x86_mem_write32(ctx, st.argv_va + (uint32_t)k * 4u, sa);
+
+        uint32_t sw = x86_guest_alloc(ctx, ((uint32_t)args[k].size() + 1u) * 2u, 1);
+        if (sw) {
+            for (size_t j = 0; j <= args[k].size(); ++j)
+                x86_mem_write16(ctx, sw + (uint32_t)(j * 2u), (uint8_t)args[k][j]);
+        }
+        if (st.wargv_va) x86_mem_write32(ctx, st.wargv_va + (uint32_t)k * 4u, sw);
+    }
+
+    static const char* const kEnv[] = {"PATH=C:\\Windows\\System32", "SYSTEMROOT=C:\\Windows", nullptr};
+    st.env_va = x86_guest_alloc(ctx, 3u * 4u, 1);
+    st.wenv_va = x86_guest_alloc(ctx, 3u * 4u, 1);
+    for (int k = 0; k < 2; ++k) {
+        size_t l = strlen(kEnv[k]);
+        uint32_t ea = x86_guest_alloc(ctx, (uint32_t)l + 1u, 1);
+        if (ea) memcpy(ctx->mem.base + ea, kEnv[k], l + 1u);
+        if (st.env_va) x86_mem_write32(ctx, st.env_va + (uint32_t)k * 4u, ea);
+        uint32_t ew = x86_guest_alloc(ctx, ((uint32_t)l + 1u) * 2u, 1);
+        if (ew) {
+            for (size_t j = 0; j <= l; ++j)
+                x86_mem_write16(ctx, ew + (uint32_t)(j * 2u), (uint8_t)kEnv[k][j]);
+        }
+        if (st.wenv_va) x86_mem_write32(ctx, st.wenv_va + (uint32_t)k * 4u, ew);
+    }
+    st.lc_cp_va = x86_guest_alloc(ctx, 4u, 1);
+    if (st.lc_cp_va) x86_mem_write32(ctx, st.lc_cp_va, 65001u);
+}
+
+static bool x86_handle_ci_math(x86_context* ctx, const char* symbol, uint32_t* out) {
+    struct ci1_ent { const char* name; double (*fn)(double); };
+    static const ci1_ent k_ci1[] = {
+        {"_CIexp", ::exp}, {"_CIlog", ::log}, {"_CIlog10", ::log10},
+        {"_CIatan", ::atan}, {"_CIcos", ::cos}, {"_CIasin", ::asin},
+        {"_CIsin", ::sin}, {"_CIacos", ::acos}, {"_CIsqrt", ::sqrt},
+        {"_CItan", ::tan}, {"_CIsinh", ::sinh}, {"_CIcosh", ::cosh},
+        {"_CItanh", ::tanh},
+    };
+    for (const auto& e : k_ci1) {
+        if (sym_eq(symbol, e.name)) {
+            int top = ctx->regs.fpu_top & 7;
+            ctx->regs.fpu[top] = e.fn(ctx->regs.fpu[top]);
+            ctx->regs.fpu_tags[top] = 0;
+            *out = 0;
+            return true;
+        }
+    }
+    struct ci2_ent { const char* name; double (*fn)(double, double); };
+    static const ci2_ent k_ci2[] = {
+        {"_CIpow", ::pow}, {"_CIatan2", ::atan2}, {"_CIfmod", ::fmod},
+    };
+    for (const auto& e : k_ci2) {
+        if (sym_eq(symbol, e.name)) {
+            int t0 = ctx->regs.fpu_top & 7;
+            int t1 = (ctx->regs.fpu_top + 1) & 7;
+            double v1 = ctx->regs.fpu[t1];
+            double v0 = ctx->regs.fpu[t0];
+            ctx->regs.fpu_tags[t0] = 3;
+            ctx->regs.fpu_top = (uint32_t)t1;
+            ctx->regs.fpu[t1] = e.fn(v1, v0);
+            ctx->regs.fpu_tags[t1] = 0;
+            *out = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool x86_handle_libm_sse2(x86_context* ctx, const char* symbol, uint32_t* out) {
+    if (!symbol || strncmp(symbol, "_libm_sse2_", 11) != 0) return false;
+    const char* op = symbol + 11;
+    char base[32];
+    size_t blen = strlen(op);
+    if (blen >= sizeof(base)) return false;
+    memcpy(base, op, blen + 1);
+    if (blen > 8 && strcmp(base + blen - 8, "_precise") == 0) base[blen - 8] = 0;
+
+    struct sse1_ent { const char* name; double (*fn)(double); };
+    static const sse1_ent k_sse1[] = {
+        {"sqrt", ::sqrt}, {"sin", ::sin}, {"cos", ::cos}, {"tan", ::tan},
+        {"asin", ::asin}, {"acos", ::acos}, {"atan", ::atan},
+        {"exp", ::exp}, {"log", ::log}, {"log10", ::log10},
+    };
+    for (const auto& e : k_sse1) {
+        if (strcmp(base, e.name) == 0) {
+            double x = 0.0;
+            memcpy(&x, ctx->regs.xmm[0], 8);
+            double r = e.fn(x);
+            memcpy(ctx->regs.xmm[0], &r, 8);
+            *out = 0;
+            return true;
+        }
+        char fname[32];
+        snprintf(fname, sizeof(fname), "%sf", e.name);
+        if (strcmp(base, fname) == 0) {
+            float x = 0.0f;
+            memcpy(&x, ctx->regs.xmm[0], 4);
+            float r = (float)e.fn((double)x);
+            memcpy(ctx->regs.xmm[0], &r, 4);
+            *out = 0;
+            return true;
+        }
+    }
+    struct sse2_ent { const char* name; double (*fn)(double, double); };
+    static const sse2_ent k_sse2[] = {
+        {"pow", ::pow}, {"atan2", ::atan2}, {"fmod", ::fmod},
+    };
+    for (const auto& e : k_sse2) {
+        if (strcmp(base, e.name) == 0) {
+            double a = 0.0, b = 0.0;
+            memcpy(&a, ctx->regs.xmm[0], 8);
+            memcpy(&b, ctx->regs.xmm[1], 8);
+            double r = e.fn(a, b);
+            memcpy(ctx->regs.xmm[0], &r, 8);
+            *out = 0;
+            return true;
+        }
+        char fname[32];
+        snprintf(fname, sizeof(fname), "%sf", e.name);
+        if (strcmp(base, fname) == 0) {
+            float a = 0.0f, b = 0.0f;
+            memcpy(&a, ctx->regs.xmm[0], 4);
+            memcpy(&b, ctx->regs.xmm[1], 4);
+            float r = (float)e.fn((double)a, (double)b);
+            memcpy(ctx->regs.xmm[0], &r, 4);
+            *out = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t x86_guest_rtti_cast(x86_context* ctx, uint32_t inptr,
+                                    int32_t vf_delta, uint32_t target_type) {
+    if (!inptr || !ctx->mem.base) return 0;
+    uint32_t vptr_obj = (vf_delta != 0 && x86_span_mapped(ctx, (uint32_t)((int32_t)inptr - vf_delta), 4))
+                        ? (uint32_t)((int32_t)inptr - vf_delta) : inptr;
+    if (!x86_span_mapped(ctx, vptr_obj, 4)) return 0;
+    uint32_t vft = x86_mem_read32(ctx, vptr_obj);
+    if (!vft || vft < 4 || !x86_span_mapped(ctx, vft - 4, 4)) return 0;
+    uint32_t col = x86_mem_read32(ctx, vft - 4);
+    if (!col || !x86_span_mapped(ctx, col, 20)) return 0;
+    if (x86_mem_read32(ctx, col) != 0) return 0; // x86 COL signature == 0
+    uint32_t offset = x86_mem_read32(ctx, col + 4);
+    uint32_t complete_obj = inptr - offset;
+    uint32_t chd = x86_mem_read32(ctx, col + 16);
+    if (!chd || !x86_span_mapped(ctx, chd, 16)) return 0;
+    uint32_t num_bases = x86_mem_read32(ctx, chd + 8);
+    uint32_t base_arr = x86_mem_read32(ctx, chd + 12);
+    if (num_bases > 128 || !base_arr || !x86_span_mapped(ctx, base_arr, num_bases * 4))
+        return 0;
+    char want_name[256] = {0};
+    if (target_type && x86_span_mapped(ctx, target_type + 8, 1))
+        x86_read_cstr(ctx, target_type + 8, want_name, sizeof(want_name));
+    for (uint32_t i = 0; i < num_bases; ++i) {
+        uint32_t bc = x86_mem_read32(ctx, base_arr + i * 4);
+        if (!bc || !x86_span_mapped(ctx, bc, 16)) continue;
+        uint32_t td = x86_mem_read32(ctx, bc);
+        bool match = (td == target_type);
+        if (!match && td && want_name[0] && x86_span_mapped(ctx, td + 8, 1)) {
+            char cur_name[256] = {0};
+            x86_read_cstr(ctx, td + 8, cur_name, sizeof(cur_name));
+            match = (strcmp(cur_name, want_name) == 0);
+        }
+        if (match) {
+            int32_t mdisp = (int32_t)x86_mem_read32(ctx, bc + 8);
+            return (uint32_t)((int32_t)complete_obj + mdisp);
+        }
+    }
+    return 0;
+}
+
+static void x86_raise_guest_or_halt(x86_context* ctx, uint32_t code, uint32_t flags,
+                                    uint32_t nparams, const uint32_t* params,
+                                    const char* why) {
+    uint32_t ret_eip = ctx->regs.esp ? x86_mem_read32(ctx, ctx->regs.esp) : ctx->regs.eip;
+    if (x86_raise_seh(ctx, code, flags, ret_eip, nparams, params) == 0) {
+        return; // Guest SEH handled cleanly (may have mutated EIP/ESP).
+    }
+    char msg[192];
+    snprintf(msg, sizeof(msg), "x86: unhandled guest %s 0x%08X at 0x%08X",
+             why, code, ret_eip);
+    if (ctx->log) ctx->log(msg);
+    ctx->execution = X86_EXEC_GUEST_ERROR;
+    ctx->running = 0;
+}
+
+static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
+                                       const char* symbol, const uint32_t* args,
+                                       uint32_t* out) {
+    if (!symbol) return 0;
+
+    // RaiseException: handle entirely inside 32-bit guest SEH, never host OS ::RaiseException.
+    if (mod_eq(module, "kernel32") || mod_eq(module, "kernelbase")) {
+        if (sym_eq(symbol, "RaiseException")) {
+            if (args[0] == 0x406D1388u) { *out = 0; return 1; } // SetThreadName
+            uint32_t n = args[2];
+            if (n > 15u) n = 15u;
+            uint32_t params[15] = {0};
+            if (n && args[3] && x86_span_mapped(ctx, args[3], n * 4u)) {
+                for (uint32_t i = 0; i < n; ++i)
+                    params[i] = x86_mem_read32(ctx, args[3] + i * 4u);
+            } else {
+                n = 0;
+            }
+            x86_raise_guest_or_halt(ctx, args[0], args[1], n, params, "RaiseException");
+            *out = 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    const bool is_crt =
+        mod_eq(module, "msvcrt") || mod_eq(module, "ucrtbase") ||
+        mod_eq(module, "ucrtbased") ||
+        strncasecmp(module, "msvcr", 5) == 0 ||
+        strncasecmp(module, "api-ms-win-crt-", 15) == 0;
+    const bool is_vcrt = strncasecmp(module, "vcruntime140", 12) == 0;
+    const bool is_msvcp = strncasecmp(module, "msvcp", 5) == 0;
+    if (!is_crt && !is_vcrt && !is_msvcp && symbol[0] != '?') return 0;
+
+    if (x86_handle_ci_math(ctx, symbol, out)) return 1;
+    if (x86_handle_libm_sse2(ctx, symbol, out)) return 1;
+
+    if (sym_eq(symbol, "_setjmp") || sym_eq(symbol, "_setjmp3")) {
+        uint32_t env = args[0];
+        if (env && x86_span_mapped(ctx, env, 32)) {
+            uint32_t caller_eip = ctx->regs.esp ? x86_mem_read32(ctx, ctx->regs.esp) : 0;
+            uint32_t caller_esp = ctx->regs.esp ? (ctx->regs.esp + 4u) : 0;
+            uint32_t fs0 = (ctx->regs.fs_base && x86_span_mapped(ctx, ctx->regs.fs_base, 4))
+                           ? x86_mem_read32(ctx, ctx->regs.fs_base) : 0xFFFFFFFFu;
+            x86_mem_write32(ctx, env + 0u, ctx->regs.ebp);
+            x86_mem_write32(ctx, env + 4u, ctx->regs.ebx);
+            x86_mem_write32(ctx, env + 8u, ctx->regs.edi);
+            x86_mem_write32(ctx, env + 12u, ctx->regs.esi);
+            x86_mem_write32(ctx, env + 16u, caller_esp);
+            x86_mem_write32(ctx, env + 20u, caller_eip);
+            x86_mem_write32(ctx, env + 24u, fs0);
+            x86_mem_write32(ctx, env + 28u, 0xFFFFFFFFu);
+        }
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "longjmp")) {
+        uint32_t env = args[0];
+        uint32_t val = args[1] ? args[1] : 1u;
+        if (env && x86_span_mapped(ctx, env, 32)) {
+            uint32_t neip = x86_mem_read32(ctx, env + 20u);
+            uint32_t nesp = x86_mem_read32(ctx, env + 16u);
+            if (neip && x86_span_mapped(ctx, neip, 1) && !trt_pe32_is_trap(neip)) {
+                ctx->regs.ebp = x86_mem_read32(ctx, env + 0u);
+                ctx->regs.ebx = x86_mem_read32(ctx, env + 4u);
+                ctx->regs.edi = x86_mem_read32(ctx, env + 8u);
+                ctx->regs.esi = x86_mem_read32(ctx, env + 12u);
+                ctx->regs.esp = nesp;
+                ctx->regs.eip = neip;
+                uint32_t fs0 = x86_mem_read32(ctx, env + 24u);
+                if (ctx->regs.fs_base && x86_span_mapped(ctx, ctx->regs.fs_base, 4))
+                    x86_mem_write32(ctx, ctx->regs.fs_base, fs0);
+                ctx->regs.eax = val;
+                *out = val;
+                return 1;
+            }
+        }
+        ctx->execution = X86_EXEC_GUEST_ERROR;
+        ctx->running = 0;
+        *out = 0;
+        return 1;
+    }
+
+    if (sym_eq(symbol, "??2@YAPAXI@Z") || sym_eq(symbol, "??_U@YAPAXI@Z")) {
+        *out = x86_guest_alloc(ctx, args[0] ? args[0] : 1u, 0);
+        return 1;
+    }
+    if (sym_eq(symbol, "??3@YAXPAX@Z") || sym_eq(symbol, "??3@YAXPAXI@Z") ||
+        sym_eq(symbol, "??_V@YAXPAX@Z") || sym_eq(symbol, "??_V@YAXPAXI@Z")) {
+        if (args[0]) x86_guest_free(ctx, args[0]);
+        *out = 0;
+        return 1;
+    }
+
+    if (sym_eq(symbol, "_initterm") || sym_eq(symbol, "_initterm_e")) {
+        const bool check_rc = sym_eq(symbol, "_initterm_e");
+        uint32_t cur = args[0], end = args[1];
+        for (; cur < end && ctx->running; cur += 4u) {
+            if (!x86_span_mapped(ctx, cur, 4u)) break;
+            uint32_t fn = x86_mem_read32(ctx, cur);
+            if (!fn || !x86_span_mapped(ctx, fn, 1)) continue;
+            uint32_t rc = x86_call_guest(ctx, fn, nullptr, 0);
+            if (check_rc && rc != 0) { *out = rc; return 1; }
+        }
+        *out = 0;
+        return 1;
+    }
+
+    if (sym_eq(symbol, "_initialize_onexit_table")) {
+        if (args[0] && x86_span_mapped(ctx, args[0], 12)) {
+            uint32_t buf = x86_guest_alloc(ctx, 16u * 4u, 1);
+            x86_mem_write32(ctx, args[0] + 0u, buf);
+            x86_mem_write32(ctx, args[0] + 4u, buf);
+            x86_mem_write32(ctx, args[0] + 8u, buf ? (buf + 16u * 4u) : 0u);
+        }
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_register_onexit_function")) {
+        if (args[0] && x86_span_mapped(ctx, args[0], 12) && args[1]) {
+            uint32_t first = x86_mem_read32(ctx, args[0] + 0u);
+            uint32_t last = x86_mem_read32(ctx, args[0] + 4u);
+            uint32_t end = x86_mem_read32(ctx, args[0] + 8u);
+            if (last + 4u > end) {
+                uint32_t old_bytes = (end > first) ? (end - first) : 0u;
+                uint32_t used_bytes = (last >= first) ? (last - first) : 0u;
+                uint32_t new_bytes = old_bytes ? (old_bytes * 2u) : 64u;
+                uint32_t nbuf = first ? x86_guest_realloc(ctx, first, new_bytes, 1)
+                                      : x86_guest_alloc(ctx, new_bytes, 1);
+                if (nbuf) {
+                    first = nbuf;
+                    last = first + used_bytes;
+                    end = first + new_bytes;
+                    x86_mem_write32(ctx, args[0] + 0u, first);
+                    x86_mem_write32(ctx, args[0] + 4u, last);
+                    x86_mem_write32(ctx, args[0] + 8u, end);
+                }
+            }
+            if (last && last + 4u <= end) {
+                x86_mem_write32(ctx, last, args[1]);
+                x86_mem_write32(ctx, args[0] + 4u, last + 4u);
+                *out = 0;
+                return 1;
+            }
+        }
+        *out = (uint32_t)-1;
+        return 1;
+    }
+    if (sym_eq(symbol, "_execute_onexit_table")) {
+        if (args[0] && x86_span_mapped(ctx, args[0], 12)) {
+            uint32_t first = x86_mem_read32(ctx, args[0] + 0u);
+            uint32_t last = x86_mem_read32(ctx, args[0] + 4u);
+            if (first && first != (uint32_t)-1 && last > first) {
+                for (uint32_t p = last; p > first && ctx->running; ) {
+                    p -= 4u;
+                    uint32_t fn = x86_mem_read32(ctx, p);
+                    if (fn && fn != (uint32_t)-1 && x86_span_mapped(ctx, fn, 1))
+                        x86_call_guest(ctx, fn, nullptr, 0);
+                }
+                x86_mem_write32(ctx, args[0] + 4u, first);
+            }
+        }
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "atexit") || sym_eq(symbol, "_onexit") || sym_eq(symbol, "_crt_atexit")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        if (args[0]) st.atexit_fns.push_back(args[0]);
+        *out = sym_eq(symbol, "_onexit") ? args[0] : 0u;
+        return 1;
+    }
+
+    if (sym_eq(symbol, "__getmainargs") || sym_eq(symbol, "__wgetmainargs")) {
+        const bool wide = sym_eq(symbol, "__wgetmainargs");
+        x86_crt_state& st = x86_crt_for(ctx);
+        x86_crt_ensure_argv(ctx, st);
+        int argc = st.argc_va ? (int)x86_mem_read32(ctx, st.argc_va) : 1;
+        if (args[0] && x86_span_mapped(ctx, args[0], 4)) x86_mem_write32(ctx, args[0], (uint32_t)argc);
+        if (args[1] && x86_span_mapped(ctx, args[1], 4)) x86_mem_write32(ctx, args[1], wide ? st.wargv_va : st.argv_va);
+        if (args[2] && x86_span_mapped(ctx, args[2], 4)) x86_mem_write32(ctx, args[2], wide ? st.wenv_va : st.env_va);
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_configure_narrow_argv") || sym_eq(symbol, "_configure_wide_argv")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        x86_crt_ensure_argv(ctx, st);
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_get_initial_narrow_environment") || sym_eq(symbol, "__p__environ")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        x86_crt_ensure_argv(ctx, st);
+        *out = st.env_va;
+        return 1;
+    }
+    if (sym_eq(symbol, "_get_initial_wide_environment") || sym_eq(symbol, "__p__wenviron")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        x86_crt_ensure_argv(ctx, st);
+        *out = st.wenv_va;
+        return 1;
+    }
+    if (sym_eq(symbol, "__p___argc") || sym_eq(symbol, "__p___argv") ||
+        sym_eq(symbol, "__p___wargv") || sym_eq(symbol, "__p___initenv") ||
+        sym_eq(symbol, "___lc_codepage_func")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        x86_crt_ensure_argv(ctx, st);
+        if (sym_eq(symbol, "__p___argc")) *out = st.argc_va;
+        else if (sym_eq(symbol, "__p___argv")) *out = st.argv_va; // returns ptr-to-argv in __p___argv!
+        else if (sym_eq(symbol, "__p___wargv")) *out = st.wargv_va;
+        else if (sym_eq(symbol, "__p___initenv")) *out = st.env_va;
+        else *out = st.lc_cp_va;
+        if (sym_eq(symbol, "__p___argv") || sym_eq(symbol, "__p___wargv") ||
+            sym_eq(symbol, "__p___initenv")) {
+            uint32_t box = x86_guest_alloc(ctx, 4u, 1);
+            if (box) x86_mem_write32(ctx, box, *out);
+            *out = box;
+        }
+        return 1;
+    }
+    if (sym_eq(symbol, "_get_narrow_winmain_command_line")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        x86_crt_ensure_argv(ctx, st);
+        *out = st.cmd_a_va;
+        return 1;
+    }
+    if (sym_eq(symbol, "_get_wide_winmain_command_line")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        x86_crt_ensure_argv(ctx, st);
+        *out = st.cmd_w_va;
+        return 1;
+    }
+    if (sym_eq(symbol, "__set_app_type") || sym_eq(symbol, "__setusermatherr")) {
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_set_new_mode")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        int old = st.new_mode;
+        st.new_mode = (int)args[0];
+        *out = (uint32_t)old;
+        return 1;
+    }
+    if (sym_eq(symbol, "_controlfp") || sym_eq(symbol, "_controlfp_s")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        if (sym_eq(symbol, "_controlfp")) {
+            uint32_t mask = args[1], val = args[0];
+            st.fpu_cw = (st.fpu_cw & ~mask) | (val & mask);
+            *out = st.fpu_cw;
+        } else {
+            uint32_t mask = args[2], val = args[1];
+            st.fpu_cw = (st.fpu_cw & ~mask) | (val & mask);
+            if (args[0] && x86_span_mapped(ctx, args[0], 4))
+                x86_mem_write32(ctx, args[0], st.fpu_cw);
+            *out = 0;
+        }
+        return 1;
+    }
+    if (sym_eq(symbol, "_lock") || sym_eq(symbol, "_unlock")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        uint32_t idx = args[0] % 64u;
+        if (sym_eq(symbol, "_lock")) st.crt_locks[idx].lock();
+        else st.crt_locks[idx].unlock();
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_XcptFilter")) { *out = 0; return 1; }
+    if (sym_eq(symbol, "signal")) { *out = 0; return 1; }
+
+    if (sym_eq(symbol, "qsort") || sym_eq(symbol, "bsearch")) {
+        const bool is_bsearch = sym_eq(symbol, "bsearch");
+        uint32_t key = is_bsearch ? args[0] : 0u;
+        uint32_t base = is_bsearch ? args[1] : args[0];
+        uint32_t num = is_bsearch ? args[2] : args[1];
+        uint32_t sz = is_bsearch ? args[3] : args[2];
+        uint32_t cmp = is_bsearch ? args[4] : args[3];
+        if (!base || !num || !sz || !cmp || !x86_span_mapped(ctx, cmp, 1)) {
+            *out = 0;
+            return 1;
+        }
+        if (is_bsearch) {
+            uint32_t lo = 0, hi = num;
+            while (lo < hi && ctx->running) {
+                uint32_t mid = lo + (hi - lo) / 2u;
+                uint32_t cargs[2] = { key, base + mid * sz };
+                int32_t r = (int32_t)x86_call_guest(ctx, cmp, cargs, 2);
+                if (r == 0) { *out = cargs[1]; return 1; }
+                if (r < 0) hi = mid; else lo = mid + 1u;
+            }
+            *out = 0;
+            return 1;
+        }
+        std::vector<uint8_t> tmp(sz);
+        uint32_t cur_va = x86_guest_alloc(ctx, sz, 0);
+        if (cur_va) {
+            for (uint32_t gap = num / 2u; gap > 0 && ctx->running; gap /= 2u) {
+                for (uint32_t i = gap; i < num && ctx->running; ++i) {
+                    memcpy(tmp.data(), ctx->mem.base + base + i * sz, sz);
+                    memcpy(ctx->mem.base + cur_va, tmp.data(), sz);
+                    uint32_t j = i;
+                    while (j >= gap && ctx->running) {
+                        uint32_t prev_va = base + (j - gap) * sz;
+                        uint32_t cargs[2] = { prev_va, cur_va };
+                        if ((int32_t)x86_call_guest(ctx, cmp, cargs, 2) <= 0) break;
+                        memcpy(ctx->mem.base + base + j * sz, ctx->mem.base + prev_va, sz);
+                        j -= gap;
+                    }
+                    memcpy(ctx->mem.base + base + j * sz, ctx->mem.base + cur_va, sz);
+                }
+            }
+            x86_guest_free(ctx, cur_va);
+        }
+        *out = 0;
+        return 1;
+    }
+
+    // vcruntime140* runtime & SEH / C++ EH / RTTI
+    if (sym_eq(symbol, "__std_exception_copy")) {
+        if (args[0] && args[1] && x86_span_mapped(ctx, args[0], 8) &&
+            x86_span_mapped(ctx, args[1], 8)) {
+            uint32_t what = x86_mem_read32(ctx, args[0]);
+            uint8_t do_free = x86_mem_read8(ctx, args[0] + 4u);
+            uint32_t out_what = what;
+            if (do_free && what && x86_span_mapped(ctx, what, 1)) {
+                char msg[512] = {0};
+                x86_read_cstr(ctx, what, msg, sizeof(msg));
+                size_t l = strlen(msg);
+                out_what = x86_guest_alloc(ctx, (uint32_t)l + 1u, 1);
+                if (out_what) memcpy(ctx->mem.base + out_what, msg, l + 1u);
+            }
+            x86_mem_write32(ctx, args[1], out_what);
+            x86_mem_write8(ctx, args[1] + 4u, do_free);
+        }
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "__std_exception_destroy")) {
+        if (args[0] && x86_span_mapped(ctx, args[0], 8)) {
+            uint32_t what = x86_mem_read32(ctx, args[0]);
+            uint8_t do_free = x86_mem_read8(ctx, args[0] + 4u);
+            if (do_free && what) x86_guest_free(ctx, what);
+            x86_mem_write32(ctx, args[0], 0);
+            x86_mem_write8(ctx, args[0] + 4u, 0);
+        }
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "__current_exception") || sym_eq(symbol, "__current_exception_context")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        if (!st.cur_exc_va) st.cur_exc_va = x86_guest_alloc(ctx, 8u, 1);
+        *out = sym_eq(symbol, "__current_exception") ? st.cur_exc_va : (st.cur_exc_va + 4u);
+        return 1;
+    }
+    if (sym_eq(symbol, "_except_handler4_common") || sym_eq(symbol, "__CxxFrameHandler3")) {
+        *out = 1u; // ExceptionContinueSearch
+        return 1;
+    }
+    if (sym_eq(symbol, "_CxxThrowException")) {
+        uint32_t params[3] = { 0x19930520u, args[0], args[1] };
+        x86_raise_guest_or_halt(ctx, 0xE06D7363u, 1u, 3u, params, "_CxxThrowException");
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "__std_terminate") || sym_eq(symbol, "_purecall") ||
+        sym_eq(symbol, "?_Throw_C_error@std@@YAXH@Z")) {
+        if (ctx->log) ctx->log("x86: guest called terminate/_purecall/_Throw_C_error");
+        ctx->execution = X86_EXEC_GUEST_ERROR;
+        ctx->running = 0;
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "__RTDynamicCast")) {
+        *out = x86_guest_rtti_cast(ctx, args[0], (int32_t)args[1], args[3]);
+        return 1;
+    }
+    if (sym_eq(symbol, "__RTCastToVoid")) {
+        uint32_t p = args[0];
+        if (!p || !x86_span_mapped(ctx, p, 4)) { *out = 0; return 1; }
+        uint32_t vft = x86_mem_read32(ctx, p);
+        uint32_t col = (vft >= 4 && x86_span_mapped(ctx, vft - 4, 4)) ? x86_mem_read32(ctx, vft - 4) : 0;
+        uint32_t off = (col && x86_span_mapped(ctx, col, 8)) ? x86_mem_read32(ctx, col + 4) : 0;
+        *out = p - off;
+        return 1;
+    }
+    if (sym_eq(symbol, "__RTtypeid")) {
+        uint32_t p = args[0];
+        uint32_t vft = (p && x86_span_mapped(ctx, p, 4)) ? x86_mem_read32(ctx, p) : 0;
+        uint32_t col = (vft >= 4 && x86_span_mapped(ctx, vft - 4, 4)) ? x86_mem_read32(ctx, vft - 4) : 0;
+        *out = (col && x86_span_mapped(ctx, col, 16)) ? x86_mem_read32(ctx, col + 12) : 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "__vcrt_InitializeCriticalSectionEx")) {
+        *out = 1u;
+        return 1;
+    }
+
+    // MSVCP140 concurrency primitives & time
+    if (strncmp(symbol, "_Mtx_", 5) == 0) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        std::shared_ptr<std::recursive_mutex> mtx;
+        {
+            std::lock_guard<std::mutex> lk(st.mtx_tbl_guard);
+            if (sym_eq(symbol, "_Mtx_destroy_in_situ") || sym_eq(symbol, "_Mtx_destroy")) {
+                st.guest_mtx.erase(args[0]);
+                *out = 0;
+                return 1;
+            }
+            auto& sp = st.guest_mtx[args[0]];
+            if (!sp) sp = std::make_shared<std::recursive_mutex>();
+            mtx = sp;
+        }
+        if (sym_eq(symbol, "_Mtx_lock") || sym_eq(symbol, "_Mtx_timedlock")) mtx->lock();
+        else if (sym_eq(symbol, "_Mtx_trylock")) { *out = mtx->try_lock() ? 0u : 1u; return 1; }
+        else if (sym_eq(symbol, "_Mtx_unlock")) mtx->unlock();
+        else if ((sym_eq(symbol, "_Mtx_init") || sym_eq(symbol, "_Mtx_init_in_situ")) &&
+                 sym_eq(symbol, "_Mtx_init") && args[0] && x86_span_mapped(ctx, args[0], 4)) {
+            x86_mem_write32(ctx, args[0], args[0]);
+        }
+        *out = 0;
+        return 1;
+    }
+    if (strncmp(symbol, "_Cnd_", 5) == 0) { *out = 0; return 1; }
+    if (sym_eq(symbol, "_Thrd_yield")) { std::this_thread::yield(); *out = 0; return 1; }
+    if (sym_eq(symbol, "_Thrd_sleep")) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); *out = 0; return 1; }
+    if (sym_eq(symbol, "_Thrd_id")) { *out = 1; return 1; }
+    if (sym_eq(symbol, "_Thrd_hardware_concurrency")) { *out = 4; return 1; }
+    if (sym_eq(symbol, "_Xtime_get_ticks")) {
+        auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        uint64_t ticks = (uint64_t)(ns / 100LL) + 116444736000000000ULL;
+        ctx->regs.edx = (uint32_t)(ticks >> 32);
+        *out = (uint32_t)(ticks & 0xFFFFFFFFu);
+        return 1;
+    }
+
+    // MSVCP140 C++ STL / any unknown ?-mangled import: never jump into 64-bit host C++ DLLs.
+    if (is_msvcp || is_vcrt || symbol[0] == '?') {
+        if (sym_eq(symbol, "?uncaught_exception@std@@YA_NXZ")) { *out = 0; return 1; }
+        if (strncmp(symbol, "?setprecision@std@@", 19) == 0 && args[0] &&
+            x86_span_mapped(ctx, args[0], 12)) {
+            x86_mem_write32(ctx, args[0], 0);
+            x86_mem_write32(ctx, args[0] + 4u, args[1]);
+            x86_mem_write32(ctx, args[0] + 8u, args[2]);
+            *out = args[0];
+            return 1;
+        }
+        if (strstr(symbol, "basic_streambuf") && (strstr(symbol, "?uflow@") || strstr(symbol, "?pbackfail@"))) {
+            *out = (uint32_t)-1;
+            return 1;
+        }
+        if (strstr(symbol, "basic_streambuf") && strstr(symbol, "?sputc@")) {
+            *out = args[0] & 0xFFu;
+            return 1;
+        }
+        if (strstr(symbol, "basic_streambuf") && strstr(symbol, "?sputn@")) {
+            ctx->regs.edx = args[2];
+            *out = args[1];
+            return 1;
+        }
+        if ((strstr(symbol, "fpos") && strstr(symbol, "?seek")) || strstr(symbol, "?tellg@")) {
+            if (args[0] && x86_span_mapped(ctx, args[0], 24)) {
+                memset(ctx->mem.base + args[0], 0, 24);
+                x86_mem_write32(ctx, args[0], (uint32_t)-1);
+                x86_mem_write32(ctx, args[0] + 4u, (uint32_t)-1);
+            }
+            *out = args[0];
+            return 1;
+        }
+        if (strstr(symbol, "codecvt") && (strstr(symbol, "?in@") || strstr(symbol, "?out@"))) {
+            if (args[3] && x86_span_mapped(ctx, args[3], 4)) x86_mem_write32(ctx, args[3], args[1]);
+            if (args[6] && x86_span_mapped(ctx, args[6], 4)) x86_mem_write32(ctx, args[6], args[4]);
+            *out = 3u; // std::codecvt_base::noconv
+            return 1;
+        }
+        if (strstr(symbol, "??0?$basic_") || strstr(symbol, "??6?$basic_ostream") ||
+            strstr(symbol, "?write@") || strstr(symbol, "?flush@") ||
+            strstr(symbol, "?read@") || strstr(symbol, "?seekg@")) {
+            *out = ctx->regs.ecx;
+            return 1;
+        }
+        *out = 0;
+        return 1;
+    }
+
+    return 0;
+}
+
+static int x86_special_shlwapi_and_cef(x86_context* ctx, const char* module,
+                                       const char* symbol, const uint32_t* args,
+                                       uint32_t* out) {
+    if (!symbol) return 0;
+    if (mod_eq(module, "shlwapi") &&
+        (sym_eq(symbol, "StrFormatKBSizeA") || sym_eq(symbol, "StrFormatKBSizeW"))) {
+        uint64_t qdw = (uint64_t)args[0] | ((uint64_t)args[1] << 32);
+        uint32_t buf_va = args[2], cch = args[3];
+        if (buf_va && cch && ctx->mem.base && x86_span_mapped(ctx, buf_va, 1)) {
+            uint64_t kb = (qdw == 0) ? 0ULL : ((qdw + 1023ULL) / 1024ULL);
+            char raw[32], fmt[48], final_buf[64];
+            snprintf(raw, sizeof(raw), "%llu", (unsigned long long)kb);
+            size_t len = strlen(raw), pos = 0;
+            for (size_t i = 0; i < len && pos + 2 < sizeof(fmt); ++i) {
+                if (i > 0 && ((len - i) % 3) == 0) fmt[pos++] = ',';
+                fmt[pos++] = raw[i];
+            }
+            snprintf(final_buf, sizeof(final_buf), "%.*s KB", (int)pos, fmt);
+            if (sym_eq(symbol, "StrFormatKBSizeA")) {
+                size_t cp = strlen(final_buf);
+                if (cp + 1 > cch) cp = cch - 1;
+                memcpy(ctx->mem.base + buf_va, final_buf, cp);
+                x86_mem_write8(ctx, buf_va + (uint32_t)cp, 0);
+            } else {
+                uint32_t k = 0;
+                for (; final_buf[k] && k + 1 < cch; ++k)
+                    x86_mem_write16(ctx, buf_va + k * 2u, (uint8_t)final_buf[k]);
+                x86_mem_write16(ctx, buf_va + k * 2u, 0);
+            }
+        }
+        *out = buf_va;
+        return 1;
+    }
+    if (mod_eq(module, "libcef")) {
+        // Handle 32-bit cef_string_utf16_t/utf8_t {str32, len32, dtor32} safely in guest RAM.
+        if (sym_eq(symbol, "cef_execute_process")) { *out = (uint32_t)-1; return 1; }
+        if (sym_eq(symbol, "cef_log")) { *out = 0; return 1; }
+        if (sym_eq(symbol, "cef_api_hash")) {
+            static const char kHash[] = "cef_tiramisu_pe32";
+            uint32_t va = x86_guest_alloc(ctx, sizeof(kHash), 1);
+            if (va) memcpy(ctx->mem.base + va, kHash, sizeof(kHash));
+            *out = va;
+            return 1;
+        }
+        if (sym_eq(symbol, "cef_string_utf16_clear") || sym_eq(symbol, "cef_string_utf8_clear")) {
+            if (args[0] && x86_span_mapped(ctx, args[0], 12)) {
+                uint32_t p = x86_mem_read32(ctx, args[0]);
+                if (p && x86_mem_read32(ctx, args[0] + 8u) == 0xCEFD702u)
+                    x86_guest_free(ctx, p);
+                x86_mem_write32(ctx, args[0] + 0u, 0);
+                x86_mem_write32(ctx, args[0] + 4u, 0);
+                x86_mem_write32(ctx, args[0] + 8u, 0);
+            }
+            *out = 0;
+            return 1;
+        }
+        if (sym_eq(symbol, "cef_string_userfree_utf16_free")) {
+            if (args[0] && x86_span_mapped(ctx, args[0], 12)) {
+                uint32_t p = x86_mem_read32(ctx, args[0]);
+                if (p && x86_mem_read32(ctx, args[0] + 8u) == 0xCEFD702u)
+                    x86_guest_free(ctx, p);
+                x86_guest_free(ctx, args[0]);
+            }
+            *out = 0;
+            return 1;
+        }
+        if (sym_eq(symbol, "cef_string_utf16_set") && args[2] && x86_span_mapped(ctx, args[2], 12)) {
+            uint32_t oldp = x86_mem_read32(ctx, args[2]);
+            if (oldp && x86_mem_read32(ctx, args[2] + 8u) == 0xCEFD702u) x86_guest_free(ctx, oldp);
+            uint32_t src = args[0], len = args[1], cp = args[3];
+            if (!src || !len) {
+                x86_mem_write32(ctx, args[2], 0);
+                x86_mem_write32(ctx, args[2] + 4u, 0);
+                x86_mem_write32(ctx, args[2] + 8u, 0);
+            } else if (cp) {
+                uint32_t nb = x86_guest_alloc(ctx, (len + 1u) * 2u, 1);
+                if (nb && x86_span_mapped(ctx, src, len * 2u))
+                    memcpy(ctx->mem.base + nb, ctx->mem.base + src, len * 2u);
+                x86_mem_write32(ctx, args[2], nb);
+                x86_mem_write32(ctx, args[2] + 4u, nb ? len : 0u);
+                x86_mem_write32(ctx, args[2] + 8u, 0xCEFD702u);
+            } else {
+                x86_mem_write32(ctx, args[2], src);
+                x86_mem_write32(ctx, args[2] + 4u, len);
+                x86_mem_write32(ctx, args[2] + 8u, 0);
+            }
+            *out = 1;
+            return 1;
+        }
+        if (sym_eq(symbol, "cef_string_utf8_to_utf16") && args[2] && x86_span_mapped(ctx, args[2], 12)) {
+            uint32_t src = args[0], len = args[1];
+            uint32_t nb = (src && len) ? x86_guest_alloc(ctx, (len + 1u) * 2u, 1) : 0u;
+            if (nb && x86_span_mapped(ctx, src, len)) {
+                for (uint32_t i = 0; i < len; ++i)
+                    x86_mem_write16(ctx, nb + i * 2u, x86_mem_read8(ctx, src + i));
+            }
+            x86_mem_write32(ctx, args[2], nb);
+            x86_mem_write32(ctx, args[2] + 4u, nb ? len : 0u);
+            x86_mem_write32(ctx, args[2] + 8u, nb ? 0xCEFD702u : 0u);
+            *out = 1;
+            return 1;
+        }
+        if (sym_eq(symbol, "cef_string_utf16_to_utf8") && args[2] && x86_span_mapped(ctx, args[2], 12)) {
+            uint32_t src = args[0], len = args[1];
+            uint32_t nb = (src && len) ? x86_guest_alloc(ctx, len + 1u, 1) : 0u;
+            if (nb && x86_span_mapped(ctx, src, len * 2u)) {
+                for (uint32_t i = 0; i < len; ++i) {
+                    uint16_t w = x86_mem_read16(ctx, src + i * 2u);
+                    x86_mem_write8(ctx, nb + i, w < 0x80 ? (uint8_t)w : '?');
+                }
+            }
+            x86_mem_write32(ctx, args[2], nb);
+            x86_mem_write32(ctx, args[2] + 4u, nb ? len : 0u);
+            x86_mem_write32(ctx, args[2] + 8u, nb ? 0xCEFD702u : 0u);
+            *out = 1;
+            return 1;
+        }
+        if (sym_eq(symbol, "cef_string_utf16_cmp")) {
+            uint32_t a = args[0], b = args[1];
+            uint32_t la = (a && x86_span_mapped(ctx, a, 8)) ? x86_mem_read32(ctx, a + 4u) : 0u;
+            uint32_t lb = (b && x86_span_mapped(ctx, b, 8)) ? x86_mem_read32(ctx, b + 4u) : 0u;
+            uint32_t sa = la ? x86_mem_read32(ctx, a) : 0u;
+            uint32_t sb = lb ? x86_mem_read32(ctx, b) : 0u;
+            uint32_t m = la < lb ? la : lb;
+            for (uint32_t i = 0; i < m; ++i) {
+                uint16_t ca = x86_mem_read16(ctx, sa + i * 2u);
+                uint16_t cb = x86_mem_read16(ctx, sb + i * 2u);
+                if (ca != cb) { *out = (ca < cb) ? (uint32_t)-1 : 1u; return 1; }
+            }
+            *out = (la < lb) ? (uint32_t)-1 : (la > lb ? 1u : 0u);
+            return 1;
+        }
+        *out = 0;
+        return 1;
+    }
+    return 0;
+}
+
 // Per-thread state the guest expects to be local, not host-global.
 static int special_import(x86_context* ctx, const char* module, const char* symbol,
                           const uint32_t* args, uint32_t* out) {
     // The 32-bit guest needs its OWN runtime loader and allocator semantics;
     // both are answered before any 64-bit bridge sees the call.
     if (x86_pe32_runtime(ctx, module, symbol, args, out)) return 1;
+    if (x86_special_crt_cpp_and_seh(ctx, module, symbol, args, out)) return 1;
+    if (x86_special_shlwapi_and_cef(ctx, module, symbol, args, out)) return 1;
     if (mod_eq(module, "kernel32") || mod_eq(module, "msvcrt")) {
         if (sym_eq(symbol, "GetLastError")) { *out = (uint32_t)ctx->last_error; return 1; }
         if (sym_eq(symbol, "SetLastError")) { ctx->last_error = (int)args[0]; *out = 0; return 1; }
@@ -2540,6 +4479,15 @@ static int special_import(x86_context* ctx, const char* module, const char* symb
             if (sym_eq(symbol, "InterlockedXor")) { uint32_t o = *p; *p ^= args[1]; *out = o; return 1; }
         }
     }
+    if (mod_eq(module, "steam_api") || mod_eq(module, "steam_api64")) {
+        if (sym_eq(symbol, "SteamAPI_GetSteamInstallPath") && ctx->mem.base) {
+            static const char kSteamPath[] = "C:\\Program Files (x86)\\Steam";
+            uint32_t va = x86_guest_alloc(ctx, sizeof(kSteamPath), 1);
+            if (va) memcpy(ctx->mem.base + va, kSteamPath, sizeof(kSteamPath));
+            *out = va;
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -2582,6 +4530,12 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
 
     void* fn = (trap_index >= 0) ? trt_pe32_trap_host_fn(trap_index) : nullptr;
     if (!fn && symbol && symbol[0]) fn = trt_resolve_symbol(module, symbol);
+    if (fn && ((symbol && symbol[0] == '?') ||
+               strncasecmp(module, "msvcp", 5) == 0 ||
+               strncasecmp(module, "vcruntime", 9) == 0)) {
+        // Never invoke 64-bit host CRT/C++ thunks for PE32 callers.
+        fn = nullptr;
+    }
     if (!fn) {
         uint32_t syn_val = (uint32_t)trt_dynamic_deduce_return_val(module, symbol);
         char buf[256];

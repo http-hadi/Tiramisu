@@ -253,6 +253,87 @@ void TRT_GUEST_ABI dx_Vec4Transform(vec4 out, const vec4 v, const mat4 m) {
   out[3] = x*m[3] + y*m[7] + z*m[11] + w*m[15];
 }
 
+void TRT_GUEST_ABI dx_Vec3TransformCoord(vec4 out, const vec4 v, const mat4 m) {
+  if (!out || !v || !m) return;
+  float x = v[0]*m[0] + v[1]*m[4] + v[2]*m[8]  + m[12];
+  float y = v[0]*m[1] + v[1]*m[5] + v[2]*m[9]  + m[13];
+  float z = v[0]*m[2] + v[1]*m[6] + v[2]*m[10] + m[14];
+  float w = v[0]*m[3] + v[1]*m[7] + v[2]*m[11] + m[15];
+  if (w != 0.0f && w != 1.0f) { x /= w; y /= w; z /= w; }
+  out[0] = x; out[1] = y; out[2] = z;
+}
+
+void TRT_GUEST_ABI dx_Vec4Normalize(vec4 out, const vec4 v) {
+  if (!out || !v) return;
+  float len = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2] + v[3]*v[3]);
+  if (len > 1e-12f) {
+    float inv = 1.0f / len;
+    out[0] = v[0]*inv; out[1] = v[1]*inv;
+    out[2] = v[2]*inv; out[3] = v[3]*inv;
+  } else {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+  }
+}
+
+void TRT_GUEST_ABI dx_PlaneTransform(vec4 out, const vec4 p, const mat4 m) {
+  if (!out || !p || !m) return;
+  dx_Vec4Transform(out, p, m);
+}
+
+void TRT_GUEST_ABI dx_PlaneNormalize(vec4 out, const vec4 p) {
+  if (!out || !p) return;
+  float len = sqrtf(p[0]*p[0] + p[1]*p[1] + p[2]*p[2]);
+  if (len > 1e-12f) {
+    float inv = 1.0f / len;
+    out[0] = p[0]*inv; out[1] = p[1]*inv;
+    out[2] = p[2]*inv; out[3] = p[3]*inv;
+  } else {
+    out[0] = out[1] = out[2] = out[3] = 0.0f;
+  }
+}
+
+void TRT_GUEST_ABI dx_MatrixOrthoOffCenterRH(mat4 out, float l, float r,
+                                             float b, float t, float zn,
+                                             float zf) {
+  if (!out) return;
+  memset(out, 0, sizeof(mat4));
+  if (r == l || t == b || zf == zn) return;
+  out[0] = 2.0f / (r - l);
+  out[5] = 2.0f / (t - b);
+  out[10] = 1.0f / (zn - zf);
+  out[12] = (l + r) / (l - r);
+  out[13] = (t + b) / (b - t);
+  out[14] = zn / (zn - zf);
+  out[15] = 1.0f;
+}
+
+void TRT_GUEST_ABI dx_MatrixPerspectiveOffCenterRH(mat4 out, float l, float r,
+                                                   float b, float t, float zn,
+                                                   float zf) {
+  if (!out) return;
+  memset(out, 0, sizeof(mat4));
+  if (r == l || t == b || zf == zn) return;
+  out[0] = (2.0f * zn) / (r - l);
+  out[5] = (2.0f * zn) / (t - b);
+  out[8] = (l + r) / (r - l);
+  out[9] = (t + b) / (t - b);
+  out[10] = zf / (zn - zf);
+  out[11] = -1.0f;
+  out[14] = (zn * zf) / (zn - zf);
+}
+
+void TRT_GUEST_ABI dx_MatrixPerspectiveRH(mat4 out, float w, float h,
+                                          float zn, float zf) {
+  if (!out) return;
+  memset(out, 0, sizeof(mat4));
+  if (w == 0.0f || h == 0.0f || zf == zn) return;
+  out[0] = (2.0f * zn) / w;
+  out[5] = (2.0f * zn) / h;
+  out[10] = zf / (zn - zf);
+  out[11] = -1.0f;
+  out[14] = (zn * zf) / (zn - zf);
+}
+
 // D3DXVec3Normalize(out, v)
 void TRT_GUEST_ABI dx_Vec3Normalize(vec4 out, const vec4 v) {
   const float l = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
@@ -708,6 +789,162 @@ int TRT_GUEST_ABI dx_CreateSprite(void* dev, void** out_sprite) {
   return 0;
 }
 
+u32 TRT_GUEST_ABI dx_GetShaderVersion(const u32* fn) {
+  return fn ? *fn : 0u;
+}
+
+int TRT_GUEST_ABI dx_CompileShader(const char* src, u32 len, const void* defs,
+                                   const void* inc, const char* /*entry*/,
+                                   const char* /*profile*/, u32 flags,
+                                   void** pp_shader, void** pp_err,
+                                   void** pp_ctab) {
+  if (pp_ctab) *pp_ctab = nullptr;
+  return dx_AssembleShader(src, len, defs, inc, flags, pp_shader, pp_err);
+}
+
+// ID3DXMatrixStack (18 COM slots matching d3dx9math.h order)
+struct dx_mat_stack {
+  const void* vtbl;
+  u32 ref;
+  int top;
+  float mats[64][16];
+};
+
+static void ms_ident(float* m) {
+  memset(m, 0, 16 * sizeof(float));
+  m[0] = m[5] = m[10] = m[15] = 1.0f;
+}
+static void ms_mul(float* out, const float* a, const float* b) {
+  float r[16];
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j)
+      r[i * 4 + j] = a[i * 4 + 0] * b[0 * 4 + j] + a[i * 4 + 1] * b[1 * 4 + j] +
+                     a[i * 4 + 2] * b[2 * 4 + j] + a[i * 4 + 3] * b[3 * 4 + j];
+  memcpy(out, r, sizeof(r));
+}
+static i32 TRT_GUEST_ABI ms_QI(void* s, const void*, void** ppv) {
+  if (!ppv) return (i32)0x80070057u;
+  static_cast<dx_mat_stack*>(s)->ref++;
+  *ppv = s;
+  return 0;
+}
+static u32 TRT_GUEST_ABI ms_AR(void* s) { return ++static_cast<dx_mat_stack*>(s)->ref; }
+static u32 TRT_GUEST_ABI ms_Rel(void* s) {
+  auto* ms = static_cast<dx_mat_stack*>(s);
+  if (ms->ref && --ms->ref == 0) { free(ms); return 0; }
+  return ms->ref;
+}
+static i32 TRT_GUEST_ABI ms_Pop(void* s) {
+  auto* ms = static_cast<dx_mat_stack*>(s);
+  if (ms->top > 0) --ms->top;
+  return 0;
+}
+static i32 TRT_GUEST_ABI ms_Push(void* s) {
+  auto* ms = static_cast<dx_mat_stack*>(s);
+  if (ms->top + 1 >= 64) return (i32)0x8007000Eu;
+  memcpy(ms->mats[ms->top + 1], ms->mats[ms->top], 16 * sizeof(float));
+  ms->top++;
+  return 0;
+}
+static i32 TRT_GUEST_ABI ms_LoadIdentity(void* s) {
+  ms_ident(static_cast<dx_mat_stack*>(s)->mats[static_cast<dx_mat_stack*>(s)->top]);
+  return 0;
+}
+static i32 TRT_GUEST_ABI ms_LoadMatrix(void* s, const float* m) {
+  if (!m) return (i32)0x80070057u;
+  auto* ms = static_cast<dx_mat_stack*>(s);
+  memcpy(ms->mats[ms->top], m, 16 * sizeof(float));
+  return 0;
+}
+static i32 TRT_GUEST_ABI ms_MultMatrix(void* s, const float* m) {
+  if (!m) return (i32)0x80070057u;
+  auto* ms = static_cast<dx_mat_stack*>(s);
+  ms_mul(ms->mats[ms->top], ms->mats[ms->top], m);
+  return 0;
+}
+static i32 TRT_GUEST_ABI ms_MultMatrixLocal(void* s, const float* m) {
+  if (!m) return (i32)0x80070057u;
+  auto* ms = static_cast<dx_mat_stack*>(s);
+  ms_mul(ms->mats[ms->top], m, ms->mats[ms->top]);
+  return 0;
+}
+static void ms_build_rot_axis(float* out, const float* ax, float ang) {
+  float x = ax ? ax[0] : 0.f, y = ax ? ax[1] : 0.f, z = ax ? ax[2] : 1.f;
+  float len = sqrtf(x * x + y * y + z * z);
+  if (len > 1e-12f) { x /= len; y /= len; z /= len; }
+  float c = cosf(ang), s = sinf(ang), t = 1.0f - c;
+  ms_ident(out);
+  out[0] = t*x*x + c;   out[1] = t*x*y + s*z; out[2] = t*x*z - s*y;
+  out[4] = t*x*y - s*z; out[5] = t*y*y + c;   out[6] = t*y*z + s*x;
+  out[8] = t*x*z + s*y; out[9] = t*y*z - s*x; out[10] = t*z*z + c;
+}
+static i32 TRT_GUEST_ABI ms_RotateAxis(void* s, const float* ax, float ang) {
+  float r[16]; ms_build_rot_axis(r, ax, ang);
+  return ms_MultMatrix(s, r);
+}
+static i32 TRT_GUEST_ABI ms_RotateAxisLocal(void* s, const float* ax, float ang) {
+  float r[16]; ms_build_rot_axis(r, ax, ang);
+  return ms_MultMatrixLocal(s, r);
+}
+static void ms_build_ypr(float* out, float yaw, float pitch, float roll) {
+  float ry[16], rx[16], rz[16], tmp[16];
+  const float ay[3] = {0, 1, 0}, ax[3] = {1, 0, 0}, az[3] = {0, 0, 1};
+  ms_build_rot_axis(rz, az, roll);
+  ms_build_rot_axis(rx, ax, pitch);
+  ms_build_rot_axis(ry, ay, yaw);
+  ms_mul(tmp, rz, rx);
+  ms_mul(out, tmp, ry);
+}
+static i32 TRT_GUEST_ABI ms_RotateYPR(void* s, float y, float p, float r) {
+  float m[16]; ms_build_ypr(m, y, p, r); return ms_MultMatrix(s, m);
+}
+static i32 TRT_GUEST_ABI ms_RotateYPRLocal(void* s, float y, float p, float r) {
+  float m[16]; ms_build_ypr(m, y, p, r); return ms_MultMatrixLocal(s, m);
+}
+static i32 TRT_GUEST_ABI ms_Scale(void* s, float x, float y, float z) {
+  float m[16]; ms_ident(m); m[0] = x; m[5] = y; m[10] = z;
+  return ms_MultMatrix(s, m);
+}
+static i32 TRT_GUEST_ABI ms_ScaleLocal(void* s, float x, float y, float z) {
+  float m[16]; ms_ident(m); m[0] = x; m[5] = y; m[10] = z;
+  return ms_MultMatrixLocal(s, m);
+}
+static i32 TRT_GUEST_ABI ms_Translate(void* s, float x, float y, float z) {
+  float m[16]; ms_ident(m); m[12] = x; m[13] = y; m[14] = z;
+  return ms_MultMatrix(s, m);
+}
+static i32 TRT_GUEST_ABI ms_TranslateLocal(void* s, float x, float y, float z) {
+  float m[16]; ms_ident(m); m[12] = x; m[13] = y; m[14] = z;
+  return ms_MultMatrixLocal(s, m);
+}
+static float* TRT_GUEST_ABI ms_GetTop(void* s) {
+  auto* ms = static_cast<dx_mat_stack*>(s);
+  return ms->mats[ms->top];
+}
+
+static const void* g_mat_stack_vtbl[18] = {
+    (const void*)&ms_QI, (const void*)&ms_AR, (const void*)&ms_Rel,
+    (const void*)&ms_Pop, (const void*)&ms_Push, (const void*)&ms_LoadIdentity,
+    (const void*)&ms_LoadMatrix, (const void*)&ms_MultMatrix,
+    (const void*)&ms_MultMatrixLocal, (const void*)&ms_RotateAxis,
+    (const void*)&ms_RotateAxisLocal, (const void*)&ms_RotateYPR,
+    (const void*)&ms_RotateYPRLocal, (const void*)&ms_Scale,
+    (const void*)&ms_ScaleLocal, (const void*)&ms_Translate,
+    (const void*)&ms_TranslateLocal, (const void*)&ms_GetTop,
+};
+
+int TRT_GUEST_ABI dx_CreateMatrixStack(u32 /*flags*/, void** pp_stack) {
+  if (!pp_stack) return (int)0x80070057u;
+  auto* ms = (dx_mat_stack*)calloc(1, sizeof(dx_mat_stack));
+  if (!ms) { *pp_stack = nullptr; return (int)0x8007000Eu; }
+  ms->vtbl = g_mat_stack_vtbl;
+  ms->ref = 1;
+  ms->top = 0;
+  ms_ident(ms->mats[0]);
+  *pp_stack = ms;
+  return 0;
+}
+
 int trt_bridge_register_d3dx9(void) {
   static const trt_named_fn k_fns[] = {
       {"D3DXMatrixIdentity", (void*)&dx_MatrixIdentity},
@@ -721,12 +958,19 @@ int trt_bridge_register_d3dx9(void) {
       {"D3DXMatrixPerspectiveFovRH", (void*)&dx_MatrixPerspectiveFovRH},
       {"D3DXMatrixOrthoLH", (void*)&dx_MatrixOrthoLH},
       {"D3DXMatrixOrthoOffCenterLH", (void*)&dx_MatrixOrthoOffCenterLH},
+      {"D3DXMatrixOrthoOffCenterRH", (void*)&dx_MatrixOrthoOffCenterRH},
+      {"D3DXMatrixPerspectiveOffCenterRH", (void*)&dx_MatrixPerspectiveOffCenterRH},
+      {"D3DXMatrixPerspectiveRH", (void*)&dx_MatrixPerspectiveRH},
       {"D3DXMatrixLookAtLH", (void*)&dx_MatrixLookAtLH},
       {"D3DXMatrixInverse", (void*)&dx_MatrixInverse},
       {"D3DXMatrixTranspose", (void*)&dx_MatrixTranspose},
       {"D3DXMatrixAffineTransformation",
        (void*)&dx_MatrixAffineTransformation},
       {"D3DXVec4Transform", (void*)&dx_Vec4Transform},
+      {"D3DXVec3TransformCoord", (void*)&dx_Vec3TransformCoord},
+      {"D3DXVec4Normalize", (void*)&dx_Vec4Normalize},
+      {"D3DXPlaneTransform", (void*)&dx_PlaneTransform},
+      {"D3DXPlaneNormalize", (void*)&dx_PlaneNormalize},
       {"D3DXVec3Normalize", (void*)&dx_Vec3Normalize},
       {"D3DXVec3Cross", (void*)&dx_Vec3Cross},
       {"D3DXVec3Dot", (void*)&dx_Vec3Dot},
@@ -738,9 +982,16 @@ int trt_bridge_register_d3dx9(void) {
        (void*)&dx_CreateTextureFromFileInMemory},
       {"D3DXCreateTexture", (void*)&dx_CreateTexture},
       {"D3DXAssembleShader", (void*)&dx_AssembleShader},
+      {"D3DXGetShaderVersion", (void*)&dx_GetShaderVersion},
+      {"D3DXCompileShader", (void*)&dx_CompileShader},
+      {"D3DXCreateMatrixStack", (void*)&dx_CreateMatrixStack},
       {"D3DXCreateSprite", (void*)&dx_CreateSprite},
   };
   trt_module_register("d3dx9_43.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  trt_module_register("d3dx9_42.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  trt_module_register("d3dx9_41.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
   trt_module_register("d3dx9_40.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

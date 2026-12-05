@@ -27,6 +27,7 @@
 //   - Region/ImageAttributes colour matrices are stored, not applied.
 #include "bridge_gdiplus.h"
 #include "bridge_gdi.h"
+#include "bridge_img.h"
 #include "gdi_raster.h"
 #include "thunk.h"
 #include "trt.h"
@@ -1368,6 +1369,159 @@ i32 TRT_GUEST_ABI gdiplus_GdipBitmapLockBits(void* image, const void* rect,
   return 0;
 }
 
+static i32 gp_bitmap_from_encoded(const u8* bytes, size_t len, void** out_bmp) {
+  if (!out_bmp) return 2;
+  *out_bmp = nullptr;
+  if (!bytes || len < 4) return 2;
+  trt_img dec = {0, 0, nullptr};
+  if (trt_img_parse(bytes, (u32)len, &dec) != 0 || !dec.rgba || !dec.w || !dec.h) {
+    if (dec.rgba) free(dec.rgba);
+    return 7;  // Win32Error / GenericError for unrecognized codec
+  }
+  void* bmp = nullptr;
+  i32 st = gdiplus_GdipCreateBitmapFromScan0((i32)dec.w, (i32)dec.h,
+                                             (i32)(dec.w * 4u), 0x0026200Au,
+                                             nullptr, &bmp);
+  if (st == 0 && bmp) {
+    gp_obj* b = obj_get(bmp, GP_IMAGE);
+    if (b && b->bits) {
+      const size_t npx = (size_t)dec.w * dec.h;
+      for (size_t i = 0; i < npx; ++i) {
+        const u8 r = dec.rgba[i * 4 + 0];
+        const u8 g = dec.rgba[i * 4 + 1];
+        const u8 bl = dec.rgba[i * 4 + 2];
+        const u8 a = dec.rgba[i * 4 + 3];
+        b->bits[i] = ((u32)a << 24) | ((u32)r << 16) | ((u32)g << 8) | bl;
+      }
+    }
+    *out_bmp = bmp;
+  }
+  free(dec.rgba);
+  return st;
+}
+
+extern "C" int trt_vfs_resolve_utf16(const u16* guest_path, char* out, size_t out_cap);
+extern "C" int TRT_GUEST_ABI trt_GetObjectW(void* handle, int cap, void* out);
+extern "C" int TRT_GUEST_ABI trt_GetDIBits(void* hdc, void* hbm, u32 start,
+                                           u32 cLines, void* lpvBits,
+                                           void* lpbmi, u32 usage);
+extern "C" void* TRT_STDCALL trt_CreateIconIndirect(void* piconinfo);
+extern "C" void* TRT_GUEST_ABI trt_CreateCompatibleDC(void* hdc);
+
+i32 TRT_GUEST_ABI gdiplus_GdipCreateBitmapFromFile(const u16* filename,
+                                                   void** bitmap) {
+  if (!filename || !bitmap) return 2;
+  *bitmap = nullptr;
+  char host_path[512] = {0};
+  if (trt_vfs_resolve_utf16(filename, host_path, sizeof(host_path)) != 0 ||
+      !host_path[0]) {
+    size_t i = 0;
+    for (; filename[i] && i + 1 < sizeof(host_path); ++i)
+      host_path[i] = (char)(filename[i] & 0x7Fu);
+    host_path[i] = 0;
+  }
+  FILE* f = fopen(host_path, "rb");
+  if (!f) return 7;
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (sz <= 0 || sz > 64L * 1024L * 1024L) { fclose(f); return 2; }
+  std::vector<u8> buf((size_t)sz);
+  size_t got = fread(buf.data(), 1, buf.size(), f);
+  fclose(f);
+  return gp_bitmap_from_encoded(buf.data(), got, bitmap);
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipCreateBitmapFromStream(void* stream,
+                                                     void** bitmap) {
+  if (!bitmap) return 2;
+  *bitmap = nullptr;
+  if (!stream) return 2;
+  void* const* vtbl = *(void* const**)stream;
+  if (!vtbl) return 2;
+  using istream_seek_t = i32 (TRT_STDCALL*)(void*, i64, u32, u64*);
+  using istream_read_t = i32 (TRT_STDCALL*)(void*, void*, u32, u32*);
+  auto fn_seek = reinterpret_cast<istream_seek_t>(vtbl[5]);
+  auto fn_read = reinterpret_cast<istream_read_t>(vtbl[3]);
+  if (!fn_read) return 2;
+  if (fn_seek) {
+    u64 pos = 0;
+    fn_seek(stream, 0, 0 /*STREAM_SEEK_SET*/, &pos);
+  }
+  std::vector<u8> data;
+  u8 chunk[4096];
+  for (int iter = 0; iter < 16384; ++iter) {
+    u32 got = 0;
+    i32 hr = fn_read(stream, chunk, sizeof(chunk), &got);
+    if (got > 0) data.insert(data.end(), chunk, chunk + got);
+    if (hr != 0 || got < sizeof(chunk)) break;
+  }
+  return gp_bitmap_from_encoded(data.data(), data.size(), bitmap);
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipCreateBitmapFromHBITMAP(void* hbm, void* /*hpal*/,
+                                                      void** bitmap) {
+  if (!hbm || !bitmap) return 2;
+  *bitmap = nullptr;
+  u8 bm[32] = {0};
+  if (trt_GetObjectW(hbm, 24, bm) <= 0) return 2;
+  i32 w = *(const i32*)(bm + 4);
+  i32 h = *(const i32*)(bm + 8);
+  if (w <= 0 || h <= 0) return 2;
+  i32 st = gdiplus_GdipCreateBitmapFromScan0(w, h, w * 4, 0x0026200Au, nullptr, bitmap);
+  if (st != 0 || !*bitmap) return st ? st : 3;
+  gp_obj* b = obj_get(*bitmap, GP_IMAGE);
+  if (b && b->bits) {
+    u8 bmi[40] = {0};
+    *(u32*)(bmi + 0) = 40;
+    *(i32*)(bmi + 4) = w;
+    *(i32*)(bmi + 8) = -h;
+    *(u16*)(bmi + 12) = 1;
+    *(u16*)(bmi + 14) = 32;
+    void* hdc = trt_CreateCompatibleDC(nullptr);
+    trt_GetDIBits(hdc, hbm, 0, (u32)h, b->bits, bmi, 0);
+  }
+  return 0;
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipCreateHICONFromBitmap(void* image, void** hicon) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !hicon) return 2;
+  u8 ii[32] = {0};
+  *(u32*)(ii + 0) = 1u;  // fIcon = TRUE
+  *hicon = trt_CreateIconIndirect(ii);
+  return *hicon ? 0 : 7;
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipGetImagePaletteSize(void* image, i32* size) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !size) return 2;
+  *size = 8;  // sizeof(ColorPalette) header with 0 entries
+  return 0;
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipGetImagePalette(void* image, void* palette, i32 size) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !palette || size < 8) return 2;
+  *(u32*)((u8*)palette + 0) = 0;
+  *(u32*)((u8*)palette + 4) = 0;
+  return 0;
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipGetImagePixelFormat(void* image, i32* format) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !format) return 2;
+  *format = 0x0026200Au;  // PixelFormat32bppARGB
+  return 0;
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipGetImageGraphicsContext(void* image,
+                                                      void** graphics) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !graphics) return 2;
+  return gdiplus_GdipCreateFromHDC(trt_CreateCompatibleDC(nullptr), graphics);
+}
+
 i32 TRT_GUEST_ABI gdiplus_GdipBitmapUnlockBits(void* image, void* data) {
   (void)image;
   (void)data;
@@ -1685,6 +1839,14 @@ int trt_bridge_register_gdiplus(void) {
       {"GdipFillPath", (void*)&gdiplus_GdipFillPath},
       {"GdipDrawPath", (void*)&gdiplus_GdipDrawPath},
       {"GdipCreateBitmapFromScan0", (void*)&gdiplus_GdipCreateBitmapFromScan0},
+      {"GdipCreateBitmapFromFile", (void*)&gdiplus_GdipCreateBitmapFromFile},
+      {"GdipCreateBitmapFromStream", (void*)&gdiplus_GdipCreateBitmapFromStream},
+      {"GdipCreateBitmapFromHBITMAP", (void*)&gdiplus_GdipCreateBitmapFromHBITMAP},
+      {"GdipCreateHICONFromBitmap", (void*)&gdiplus_GdipCreateHICONFromBitmap},
+      {"GdipGetImagePaletteSize", (void*)&gdiplus_GdipGetImagePaletteSize},
+      {"GdipGetImagePalette", (void*)&gdiplus_GdipGetImagePalette},
+      {"GdipGetImagePixelFormat", (void*)&gdiplus_GdipGetImagePixelFormat},
+      {"GdipGetImageGraphicsContext", (void*)&gdiplus_GdipGetImageGraphicsContext},
       {"GdipCloneImage", (void*)&gdiplus_GdipCloneImage},
       {"GdipDisposeImage", (void*)&gdiplus_GdipDisposeImage},
       {"GdipGetImageWidth", (void*)&gdiplus_GdipGetImageWidth},

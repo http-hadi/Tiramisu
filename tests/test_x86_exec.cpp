@@ -1354,6 +1354,154 @@ int main() {
         x86_mem_free(&c);
     }
 
+    printf("== JIT string ops: CLD/STD/REP STOSD/REP MOVSB ==\n");
+    {
+        x86_context c = {};
+        // cld ; mov edi,0x00090000 ; mov eax,0x11223344 ; mov ecx,4 ; rep stosd ;
+        // mov esi,0x00090000 ; mov edi,0x00090100 ; mov ecx,16 ; rep movsb ;
+        // std ; mov edi,0x00090208 ; mov al,0x7A ; stosb ; cld ; hlt
+        static const uint8_t jit_str[] = {
+            0xFC,
+            0xBF, 0x00, 0x00, 0x09, 0x00,
+            0xB8, 0x44, 0x33, 0x22, 0x11,
+            0xB9, 0x04, 0x00, 0x00, 0x00,
+            0xF3, 0xAB,
+            0xBE, 0x00, 0x00, 0x09, 0x00,
+            0xBF, 0x00, 0x01, 0x09, 0x00,
+            0xB9, 0x10, 0x00, 0x00, 0x00,
+            0xF3, 0xA4,
+            0xFD,
+            0xBF, 0x08, 0x02, 0x09, 0x00,
+            0xB0, 0x7A,
+            0xAA,
+            0xFC,
+            0xF4
+        };
+        x86_cpu_init(&c);
+        x86_mem_commit(&c, 0x00010000, 0x10000);
+        x86_mem_commit(&c, 0x00090000, 0x10000);
+        x86_mem_commit(&c, 0x00100000, 0x10000);
+        memcpy(c.mem.base + 0x10000, jit_str, sizeof(jit_str));
+        c.regs.esp = 0x0010F000;
+        c.regs.eip = 0x10000;
+        c.jit_enabled = 1;
+        c.insn_limit = 100000;
+        x86_run(&c);
+        x86_jit_stats st{};
+        x86_jit_get_stats(&c, &st);
+        CHECK(st.decoded >= 1, "JIT compiled CLD/STD/REP STOSD/REP MOVSB into basic block");
+        CHECK(c.regs.ecx == 0 && !(c.regs.eflags & X86_DF),
+              "JIT REP finished ECX=0 and CLD cleared DF");
+        CHECK(x86_mem_read32(&c, 0x0009000C) == 0x11223344u,
+              "JIT REP STOSD filled destination dwords");
+        CHECK(x86_mem_read32(&c, 0x0009010C) == 0x11223344u &&
+                  x86_mem_read8(&c, 0x00090208) == 0x7Au,
+              "JIT REP MOVSB copied bytes and STD/STOSB wrote at EDI");
+        x86_mem_free(&c);
+    }
+
+    printf("== JIT integer ops: shifts, IMUL, CDQ, XCHG, BSWAP, NEG/DIV parity ==\n");
+    {
+        // cdq (with neg eax), bswap, xchg, shl/sar/rol, imul, neg, div
+        static const uint8_t jit_int[] = {
+            0xB8, 0x00, 0x00, 0x00, 0x80,             // mov eax, 0x80000000
+            0x99,                                     // cdq -> edx=0xFFFFFFFF
+            0xBB, 0x78, 0x56, 0x34, 0x12,             // mov ebx, 0x12345678
+            0x0F, 0xCB,                               // bswap ebx -> 0x78563412
+            0x93,                                     // xchg eax, ebx -> eax=0x78563412, ebx=0x80000000
+            0xC1, 0xE0, 0x04,                         // shl eax, 4
+            0xC1, 0xF8, 0x02,                         // sar eax, 2
+            0x6B, 0xC8, 0x03,                         // imul ecx, eax, 3
+            0xF7, 0xD9,                               // neg ecx
+            0x99,                                     // cdq (prepare edx:eax for idiv)
+            0xB8, 0x64, 0x00, 0x00, 0x00,             // mov eax, 100
+            0x31, 0xD2,                               // xor edx, edx
+            0xBE, 0x07, 0x00, 0x00, 0x00,             // mov esi, 7
+            0xF7, 0xF6,                               // div esi -> eax=14, edx=2
+            0xF4
+        };
+        x86_context interp{}, jitc{};
+        run_prog(&interp, jit_int, sizeof(jit_int), 0, 100000);
+        run_prog(&jitc, jit_int, sizeof(jit_int), 1, 100000);
+        x86_jit_stats st{};
+        x86_jit_get_stats(&jitc, &st);
+        CHECK(st.decoded >= 1, "JIT compiled extended integer block");
+        CHECK(jitc.regs.eax == interp.regs.eax &&
+                  jitc.regs.ebx == interp.regs.ebx &&
+                  jitc.regs.ecx == interp.regs.ecx &&
+                  jitc.regs.edx == interp.regs.edx &&
+                  jitc.regs.eflags == interp.regs.eflags,
+              "JIT integer/shift/imul/neg/div matches interpreter bit-for-bit");
+        x86_mem_free(&interp);
+        x86_mem_free(&jitc);
+    }
+
+    printf("== PE32 worker threads: CreateThread -> ResumeThread -> WaitForSingleObject -> GetExitCodeThread ==\n");
+    {
+        x86_context c = {};
+        x86_cpu_init(&c);
+        x86_mem_commit(&c, 0x00010000, 0x10000);
+        x86_mem_commit(&c, 0x00090000, 0x10000);
+        x86_mem_commit(&c, 0x00100000, 0x10000);
+        c.jit_enabled = 1;
+        c.insn_limit = 100000;
+
+        // DWORD WINAPI worker(LPVOID p): mov eax, [esp+4]; add eax, 7; mov [0x90000], eax; ret 4
+        static const uint8_t worker_fn[] = {
+            0x8B, 0x44, 0x24, 0x04,                   // mov eax, [esp+4]
+            0x83, 0xC0, 0x07,                         // add eax, 7
+            0x89, 0x05, 0x00, 0x00, 0x09, 0x00,       // mov [0x90000], eax
+            0xC2, 0x04, 0x00                          // ret 4
+        };
+        memcpy(c.mem.base + 0x10000, worker_fn, sizeof(worker_fn));
+        x86_mem_write32(&c, 0x90000, 0u);
+
+        int nargs = -1, is_cdecl = -1;
+        c.regs.esp = 0x0010F000;
+        x86_mem_write32(&c, c.regs.esp, 0xDEADBEEFu);
+        x86_mem_write32(&c, c.regs.esp + 4u, 0u);          // attrs
+        x86_mem_write32(&c, c.regs.esp + 8u, 0u);          // stack
+        x86_mem_write32(&c, c.regs.esp + 12u, 0x10000u);   // lpStartAddress
+        x86_mem_write32(&c, c.regs.esp + 16u, 35u);        // lpParameter
+        x86_mem_write32(&c, c.regs.esp + 20u, 0x4u);       // CREATE_SUSPENDED
+        x86_mem_write32(&c, c.regs.esp + 24u, 0x00090010u);// lpTid
+        const uint32_t ht = x86_dispatch_import(&c, -1, "kernel32.dll", "CreateThread", &nargs, &is_cdecl);
+        CHECK(ht >= 0x5C000001u && nargs == 6 && !is_cdecl,
+              "CreateThread(CREATE_SUSPENDED) allocates tracked thread handle");
+        CHECK(x86_mem_read32(&c, 0x00090010u) >= 0x4100u && x86_mem_read32(&c, 0x90000) == 0u,
+              "suspended worker has valid TID and has not run yet");
+
+        c.regs.esp = 0x0010F000;
+        x86_mem_write32(&c, c.regs.esp, 0xDEADBEEFu);
+        x86_mem_write32(&c, c.regs.esp + 4u, ht);
+        const uint32_t prev_susp = x86_dispatch_import(&c, -1, "kernel32.dll", "ResumeThread", &nargs, &is_cdecl);
+        CHECK(prev_susp == 1u, "ResumeThread decrements suspend count from 1 to 0");
+
+        c.regs.esp = 0x0010F000;
+        x86_mem_write32(&c, c.regs.esp, 0xDEADBEEFu);
+        x86_mem_write32(&c, c.regs.esp + 4u, ht);
+        x86_mem_write32(&c, c.regs.esp + 8u, 5000u);
+        const uint32_t wr = x86_dispatch_import(&c, -1, "kernel32.dll", "WaitForSingleObject", &nargs, &is_cdecl);
+        CHECK(wr == 0u && x86_mem_read32(&c, 0x90000) == 42u,
+              "WaitForSingleObject joins worker thread after computing 35+7=42");
+
+        c.regs.esp = 0x0010F000;
+        x86_mem_write32(&c, c.regs.esp, 0xDEADBEEFu);
+        x86_mem_write32(&c, c.regs.esp + 4u, ht);
+        x86_mem_write32(&c, c.regs.esp + 8u, 0x00090014u);
+        const uint32_t ok_code = x86_dispatch_import(&c, -1, "kernel32.dll", "GetExitCodeThread", &nargs, &is_cdecl);
+        CHECK(ok_code == 1u && x86_mem_read32(&c, 0x00090014u) == 42u,
+              "GetExitCodeThread returns worker EAX exit code 42");
+
+        c.regs.esp = 0x0010F000;
+        x86_mem_write32(&c, c.regs.esp, 0xDEADBEEFu);
+        x86_mem_write32(&c, c.regs.esp + 4u, ht);
+        const uint32_t closed = x86_dispatch_import(&c, -1, "kernel32.dll", "CloseHandle", &nargs, &is_cdecl);
+        CHECK(closed == 1u, "CloseHandle releases tracked thread handle");
+
+        x86_mem_free(&c);
+    }
+
     printf("\nRESULT: %s (%d failures)\n", g_fail ? "FAIL" : "ALL PASS", g_fail);
     return g_fail ? 1 : 0;
 }

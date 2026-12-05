@@ -20,8 +20,11 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace {
+
+std::mutex g_heap_mtx;
 
 constexpr uint32_t kArenaBase = 0x20000000u;
 // Loader-owned image ranges are skipped below.
@@ -131,19 +134,7 @@ uint32_t carve(x86_context* ctx, uint32_t need) {
   return va;
 }
 
-}  // namespace
-
-// ---- public ---------------------------------------------------------------
-
-// Struct declared in x86_cpu.h; repeated here so this file also builds
-// against an older header (the corpus harness compiles files directly).
-struct x86_heap_stats;
-
-void x86_guest_heap_reset(void) {
-  g_heap = heap_state();
-}
-
-uint32_t x86_guest_alloc(x86_context* ctx, uint32_t bytes, int zero) {
+uint32_t alloc_unlocked(x86_context* ctx, uint32_t bytes, int zero) {
   if (!ctx || !ctx->mem.base) return 0;
   if (bytes == 0) bytes = 1;
   const uint32_t need = align8(bytes) + kHdrSize;
@@ -165,7 +156,7 @@ uint32_t x86_guest_alloc(x86_context* ctx, uint32_t bytes, int zero) {
   return payload;
 }
 
-int x86_guest_free(x86_context* ctx, uint32_t ptr) {
+int free_unlocked(x86_context* ctx, uint32_t ptr) {
   if (!ctx || !ptr) return 0;
   if (!valid_block(ctx, ptr)) {
     char line[160];
@@ -183,23 +174,48 @@ int x86_guest_free(x86_context* ctx, uint32_t ptr) {
   return 1;
 }
 
+}  // namespace
+
+// ---- public ---------------------------------------------------------------
+
+// Struct declared in x86_cpu.h; repeated here so this file also builds
+// against an older header (the corpus harness compiles files directly).
+struct x86_heap_stats;
+
+void x86_guest_heap_reset(void) {
+  std::lock_guard<std::mutex> lock(g_heap_mtx);
+  g_heap = heap_state();
+}
+
+uint32_t x86_guest_alloc(x86_context* ctx, uint32_t bytes, int zero) {
+  std::lock_guard<std::mutex> lock(g_heap_mtx);
+  return alloc_unlocked(ctx, bytes, zero);
+}
+
+int x86_guest_free(x86_context* ctx, uint32_t ptr) {
+  std::lock_guard<std::mutex> lock(g_heap_mtx);
+  return free_unlocked(ctx, ptr);
+}
+
 uint32_t x86_guest_realloc(x86_context* ctx, uint32_t ptr, uint32_t bytes,
                            int zero) {
+  std::lock_guard<std::mutex> lock(g_heap_mtx);
   if (!ctx || !ctx->mem.base) return 0;
-  if (!ptr) return x86_guest_alloc(ctx, bytes, zero);
-  if (!valid_block(ctx, ptr)) return x86_guest_alloc(ctx, bytes, zero);
+  if (!ptr) return alloc_unlocked(ctx, bytes, zero);
+  if (!valid_block(ctx, ptr)) return alloc_unlocked(ctx, bytes, zero);
   const uint32_t hdr_va = ptr - kHdrSize;
   const uint32_t have = hdr_at(ctx, hdr_va)->size - kHdrSize;
   if (bytes <= have) return ptr;  // in place
-  const uint32_t fresh = x86_guest_alloc(ctx, bytes, zero);
+  const uint32_t fresh = alloc_unlocked(ctx, bytes, zero);
   if (!fresh) return 0;
   memcpy(ctx->mem.base + fresh, ctx->mem.base + ptr, have);
   if (zero) memset(ctx->mem.base + fresh + have, 0, bytes - have);
-  x86_guest_free(ctx, ptr);
+  free_unlocked(ctx, ptr);
   return fresh;
 }
 
 uint32_t x86_guest_blocksize(x86_context* ctx, uint32_t ptr) {
+  std::lock_guard<std::mutex> lock(g_heap_mtx);
   if (!ctx || !valid_block(ctx, ptr)) return 0;
   return hdr_at(ctx, ptr - kHdrSize)->size - kHdrSize;
 }
@@ -210,6 +226,7 @@ int x86_guest_ptr_in_arena(uint32_t ptr) {
 
 void x86_guest_heap_stats(x86_heap_stats* out) {
   if (!out) return;
+  std::lock_guard<std::mutex> lock(g_heap_mtx);
   out->arena_base = kArenaBase;
   out->arena_end = kArenaEnd;
   out->bump = g_heap.bump;

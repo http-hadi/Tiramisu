@@ -1639,6 +1639,119 @@ int TRT_STDCALL trt_SetHandleInformation(void* h, u32 mask, u32 flags) {
   return 1;
 }
 
+int TRT_STDCALL trt_CompareObjectHandles(void* h1, void* h2) {
+  if (!h1 || !h2) {
+    trt_SetLastError(6);
+    return 0;
+  }
+  return (h1 == h2) ? 1 : 0;
+}
+
+int TRT_STDCALL trt_CancelSynchronousIo(void* h_thread) {
+  (void)h_thread;
+  trt_SetLastError(1168);  // ERROR_NOT_FOUND (no pending synchronous I/O)
+  return 0;
+}
+
+int TRT_STDCALL trt_GetProcessHandleCount(void* h_proc, u32* count_out) {
+  if (!count_out) { trt_SetLastError(87); return 0; }
+  const uintptr_t p = (uintptr_t)h_proc;
+  if (p == (uintptr_t)-1 || p == 0xFFFFFFFFu) {
+    *count_out = 16u;
+    return 1;
+  }
+  trt_SetLastError(6);
+  return 0;
+}
+
+int TRT_STDCALL trt_lstrcmpW(const u16* a, const u16* b) {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  while (*a && *a == *b) { ++a; ++b; }
+  return (*a < *b) ? -1 : ((*a > *b) ? 1 : 0);
+}
+
+int TRT_STDCALL trt_lstrcmpiW(const u16* a, const u16* b) {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  auto lc = [](u16 c) -> u16 { return (c >= 'A' && c <= 'Z') ? (u16)(c - 'A' + 'a') : c; };
+  while (*a && lc(*a) == lc(*b)) { ++a; ++b; }
+  const u16 ca = lc(*a), cb = lc(*b);
+  return (ca < cb) ? -1 : ((ca > cb) ? 1 : 0);
+}
+
+int TRT_STDCALL trt_lstrcmpA(const char* a, const char* b) {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  return strcmp(a, b);
+}
+
+int TRT_STDCALL trt_lstrcmpiA(const char* a, const char* b) {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  auto lc = [](unsigned char c) -> unsigned char {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c - 'A' + 'a') : c;
+  };
+  while (*a && lc((unsigned char)*a) == lc((unsigned char)*b)) { ++a; ++b; }
+  const unsigned char ca = lc((unsigned char)*a), cb = lc((unsigned char)*b);
+  return (ca < cb) ? -1 : ((ca > cb) ? 1 : 0);
+}
+
+u32 TRT_STDCALL trt_SearchPathW(const u16* path_w, const u16* file_w, const u16* ext_w,
+                                u32 buf_len, u16* buf, u16** file_part) {
+  (void)path_w;
+  if (file_part) *file_part = nullptr;
+  if (!file_w || !file_w[0]) { trt_SetLastError(87); return 0; }
+  char file8[512]{}, ext8[64]{};
+  size_t fi = 0;
+  while (file_w[fi] && fi + 1 < sizeof(file8)) { file8[fi] = (char)(u8)file_w[fi]; ++fi; }
+  file8[fi] = 0;
+  if (ext_w && ext_w[0] && !strchr(file8, '.')) {
+    size_t ei = 0;
+    while (ext_w[ei] && ei + 1 < sizeof(ext8)) { ext8[ei] = (char)(u8)ext_w[ei]; ++ei; }
+    ext8[ei] = 0;
+    if (fi + ei < sizeof(file8)) memcpy(file8 + fi, ext8, ei + 1);
+  }
+  char host[1024]{};
+  if (trt_runtime_find_dll(file8, host, sizeof(host)) != 0) {
+    trt_SetLastError(2);  // ERROR_FILE_NOT_FOUND
+    return 0;
+  }
+  char guest[540];
+  snprintf(guest, sizeof(guest), "Z:\\%s", file8);
+  const u32 need = (u32)strlen(guest);
+  if (!buf || buf_len <= need) return need + 1;
+  for (u32 i = 0; i <= need; ++i) buf[i] = (u16)(unsigned char)guest[i];
+  if (file_part) *file_part = buf + 3;
+  return need;
+}
+
+u32 TRT_STDCALL trt_SearchPathA(const char* path_a, const char* file_a, const char* ext_a,
+                                u32 buf_len, char* buf, char** file_part) {
+  (void)path_a;
+  if (file_part) *file_part = nullptr;
+  if (!file_a || !file_a[0]) { trt_SetLastError(87); return 0; }
+  char file8[512]{};
+  snprintf(file8, sizeof(file8), "%s%s", file_a,
+           (ext_a && ext_a[0] && !strchr(file_a, '.')) ? ext_a : "");
+  char host[1024]{};
+  if (trt_runtime_find_dll(file8, host, sizeof(host)) != 0) {
+    trt_SetLastError(2);
+    return 0;
+  }
+  char guest[540];
+  snprintf(guest, sizeof(guest), "Z:\\%s", file8);
+  const u32 need = (u32)strlen(guest);
+  if (!buf || buf_len <= need) return need + 1;
+  memcpy(buf, guest, need + 1);
+  if (file_part) *file_part = buf + 3;
+  return need;
+}
+
 int TRT_STDCALL trt_GetDiskFreeSpaceExW(const u16* dir, u64* avail, u64* total,
                                         u64* free_bytes) {
   (void)dir;
@@ -4113,6 +4226,19 @@ static const trt_named_fn k_gap_fns[] = {
   {"TransactNamedPipe", (void*)&trt_TransactNamedPipe},
   {"QueryFullProcessImageNameW", (void*)&trt_QueryFullProcessImageNameW},
   {"QueryFullProcessImageNameA", (void*)&trt_QueryFullProcessImageNameA},
+  {"Process32FirstW", (void*)&trt_ToolhelpNext_fail},
+  {"Process32NextW", (void*)&trt_ToolhelpNext_fail},
+  {"Process32First", (void*)&trt_ToolhelpNext_fail},
+  {"Process32Next", (void*)&trt_ToolhelpNext_fail},
+  {"CompareObjectHandles", (void*)&trt_CompareObjectHandles},
+  {"CancelSynchronousIo", (void*)&trt_CancelSynchronousIo},
+  {"GetProcessHandleCount", (void*)&trt_GetProcessHandleCount},
+  {"SearchPathW", (void*)&trt_SearchPathW},
+  {"SearchPathA", (void*)&trt_SearchPathA},
+  {"lstrcmpW", (void*)&trt_lstrcmpW},
+  {"lstrcmpiW", (void*)&trt_lstrcmpiW},
+  {"lstrcmpA", (void*)&trt_lstrcmpA},
+  {"lstrcmpiA", (void*)&trt_lstrcmpiA},
 };
 
 // registered by trt_bridge_register_kernel32 after the core table
@@ -4124,10 +4250,12 @@ void trt_gap_register(void) {
   // merge into kernel32 + kernelbase (same table, same merge path)
   extern void trt_module_register(const char* name, trt_route route,
                                   const trt_named_fn* fns, int count);
+  extern void trt_k32_handles_register(void);
   trt_module_register("kernel32.dll", TRT_ROUTE_BUILTIN, k_gap_fns,
                       (int)(sizeof(k_gap_fns) / sizeof(k_gap_fns[0])));
   trt_module_register("kernelbase.dll", TRT_ROUTE_BUILTIN, k_gap_fns,
                       (int)(sizeof(k_gap_fns) / sizeof(k_gap_fns[0])));
+  trt_k32_handles_register();
 }
 
 }  // extern "C"

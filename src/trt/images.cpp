@@ -1,6 +1,7 @@
 // tiramisu/src/trt/images.cpp
 // Guest image registry, on-demand DLL loading, and the Win64 call helper.
 #include "images.h"
+#include "apiset.h"
 #include "pe_exports.h"
 #include "thunk.h"
 #include "x86_32.h"
@@ -536,10 +537,24 @@ const char* trt_images_synth_name(void* handle) {
 
 static bool is_forced_builtin_module(const char* name) {
   const char* base = base_name(name);
-  return ieq(base, "steam_api64.dll") ||
-         ieq(base, "steam_api.dll") ||
-         ieq(base, "amd_ags_x64.dll") ||
-         ieq(base, "amd_ags_x86.dll");
+  if (!base || !base[0]) return false;
+  // Never map OS API-set contract stub DLLs from disk (they only forward to
+  // kernel32/kernelbase/combase/ucrtbase, which apiset.cpp routes to bridges).
+  if (trt_apiset_is_contract(base)) return true;
+  static const char* const k_forced[] = {
+      "steam_api64", "steam_api", "amd_ags_x64", "amd_ags_x86",
+      "kernel32", "kernelbase", "ntdll", "user32", "gdi32",
+      "advapi32", "ole32", "oleaut32", "comctl32", "shell32",
+      "shlwapi", "ws2_32", "crypt32", "bcrypt", "sechost",
+      "rpcrt4", "combase", "dxgi", "d3d11", "d3d12",
+      "d3d10", "version", "winmm",
+  };
+  for (const char* mod : k_forced) {
+    char with_ext[32];
+    snprintf(with_ext, sizeof(with_ext), "%s.dll", mod);
+    if (ieq(base, mod) || ieq(base, with_ext)) return true;
+  }
+  return false;
 }
 
 // Try to load a DLL the game ships with us (from the game's directory).
@@ -598,8 +613,10 @@ static void* resolve_guest_symbol(const char* module, const char* symbol,
                module, symbol ? symbol : "#ordinal");
       trt_core_log(line);
       g_load_graph->failed_cycle = true;
+      return nullptr;
     }
-    return nullptr;
+    return optional ? trt_resolve_export(module, symbol, ordinal)
+                    : trt_resolve_module(nullptr, module, symbol, ordinal);
   }
 
   // Respect the loaded image and normal sibling DLL search in either path.

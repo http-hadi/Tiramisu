@@ -682,6 +682,9 @@ static int x86_trap_dispatch(x86_context* ctx) {
     uint32_t result = x86_dispatch_import(ctx, index, mod, sym, &nargs, &cdecl_call);
     ctx->regs.eax = result;
     if (!ctx->running) return 1;
+    // longjmp / handled RaiseException (x86_raise_seh == 0) update EIP/ESP
+    // directly away from the trap address; resume there instead of popping.
+    if (!trt_pe32_is_trap(ctx->regs.eip)) return 1;
     uint32_t ret = x86_mem_read32(ctx, ctx->regs.esp);
     // TRT_X86_LOG_TRAPS=1 prints one line per import dispatch. The stack
     // pointer is the interesting part: a wrong stdcall arity shows up as a

@@ -1763,6 +1763,15 @@ i32 TRT_GUEST_ABI mf_MFCreateSourceResolver(void** out_resolver) {
 
 }  // namespace
 
+static i32 TRT_GUEST_ABI mf_MFPCreateMediaPlayer(const u16* url, int async,
+                                                 u32 opts, void* cb, void* hwnd,
+                                                 void** pp_player) {
+  (void)url; (void)async; (void)opts; (void)cb; (void)hwnd;
+  if (pp_player) *pp_player = nullptr;
+  trt_core_log("mfplay: MFPCreateMediaPlayer -> MF_E_UNSUPPORTED_SERVICE");
+  return (i32)0xC00D36B2u;
+}
+
 extern "C" int trt_bridge_register_mf(void) {
   static const trt_named_fn k_mfplat[] = {
       {"MFStartup", (void*)&mf_MFStartup},
@@ -1816,5 +1825,11 @@ extern "C" int trt_bridge_register_mf(void) {
   };
   trt_module_register("dxva2.dll", TRT_ROUTE_BUILTIN, k_dxva2,
                       (int)(sizeof(k_dxva2) / sizeof(k_dxva2[0])));
+
+  static const trt_named_fn k_mfplay[] = {
+      {"MFPCreateMediaPlayer", (void*)&mf_MFPCreateMediaPlayer},
+  };
+  trt_module_register("mfplay.dll", TRT_ROUTE_BUILTIN, k_mfplay,
+                      (int)(sizeof(k_mfplay) / sizeof(k_mfplay[0])));
   return 0;
 }

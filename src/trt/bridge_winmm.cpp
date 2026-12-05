@@ -371,6 +371,36 @@ u32 TRT_GUEST_ABI trt_PlaySoundW(const u16* name, void*, u32 flags) {
   return 1;  // pretend handled so the engine does not retry forever
 }
 
+u32 TRT_GUEST_ABI trt_mciSendStringA(const char* cmd, char* ret, u32 ret_len,
+                                     void* hwnd) {
+  u16 wcmd[512] = {0};
+  u16 wret[512] = {0};
+  if (cmd) {
+    size_t i = 0;
+    for (; cmd[i] && i + 1 < 512; ++i) wcmd[i] = (u8)cmd[i];
+  }
+  const u32 r = trt_mciSendStringW(cmd ? wcmd : nullptr,
+                                   (ret && ret_len) ? wret : nullptr,
+                                   (ret && ret_len < 512) ? ret_len : 511u, hwnd);
+  if (ret && ret_len) {
+    u32 i = 0;
+    for (; wret[i] && i + 1 < ret_len; ++i)
+      ret[i] = (wret[i] < 0x80) ? (char)wret[i] : '?';
+    ret[i] = 0;
+  }
+  return r;
+}
+
+u32 TRT_GUEST_ABI trt_PlaySoundA(const char* name, void* mod, u32 flags) {
+  if (!name || ((uintptr_t)name >> 16) == 0 || (flags & 0x0004u /*SND_MEMORY*/)) {
+    return trt_PlaySoundW((const u16*)name, mod, flags);
+  }
+  u16 wname[260] = {0};
+  size_t i = 0;
+  for (; name[i] && i + 1 < 260; ++i) wname[i] = (u8)name[i];
+  return trt_PlaySoundW(wname, mod, flags);
+}
+
 // ---- waveIn: one REAL capture device ------------------------------------
 // waveInGetNumDevs()==0 was the most-imported winmm gap in the whole corpus
 // (7 PEs) and it makes engines disable voice capture entirely - a mic-driven
@@ -980,10 +1010,12 @@ int trt_bridge_register_winmm(void) {
       {"joyReleaseCapture", (void*)&trt_joyReleaseCapture},
       {"joyConfigChanged", (void*)&trt_joyConfigChanged},
       {"mciSendStringW", (void*)&trt_mciSendStringW},
+      {"mciSendStringA", (void*)&trt_mciSendStringA},
       {"mciSendCommandA", (void*)&trt_mciSendCommandA},
       {"mciSendCommandW", (void*)&trt_mciSendCommandW},
       {"GetProfileStringW", (void*)&trt_GetProfileStringW},
       {"PlaySoundW", (void*)&trt_PlaySoundW},
+      {"PlaySoundA", (void*)&trt_PlaySoundA},
   };
   trt_module_register("winmm.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

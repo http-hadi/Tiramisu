@@ -969,6 +969,25 @@ void log_guest_memory(const char* stage) {
 }
 
 // ---------------- guest launch ----------------
+#ifdef _WIN32
+static int launch_seh_filter(EXCEPTION_POINTERS* ep, u32* code_out, uintptr_t* addr_out) {
+  if (ep && ep->ExceptionRecord) {
+    if (code_out) *code_out = static_cast<u32>(ep->ExceptionRecord->ExceptionCode);
+    if (addr_out) *addr_out = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+  }
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static bool launch_seh_call(void (*fn)(void*), void* ctx, u32* code_out, uintptr_t* addr_out) {
+  __try {
+    fn(ctx);
+    return true;
+  } __except (launch_seh_filter(GetExceptionInformation(), code_out, addr_out)) {
+    return false;
+  }
+}
+#endif
+
 struct guest_run_result {
   int map_rc;
   char detail[256];
@@ -2160,7 +2179,36 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     snprintf(line, sizeof(line), "trt: launching %s (%zu bytes)", resolved_exe_path.c_str(),
              buf.size());
     longan::log_line(line);
+#ifdef _WIN32
+    struct map_args_t {
+      decltype(&be) be;
+      decltype(runtime_rs) rs;
+      const u8* data;
+      size_t size;
+      decltype(&img) out;
+      int rc;
+    } ma{&be, runtime_rs, buf.data(), buf.size(), &img, TRT_ERR_BAD_PE};
+    u32 map_seh_code = 0;
+    uintptr_t map_seh_addr = 0;
+    if (!launch_seh_call(
+            [](void* p) {
+              auto* m = static_cast<map_args_t*>(p);
+              m->rc = trt_map_pe(m->be, m->rs, m->data, m->size, m->out);
+            },
+            &ma, &map_seh_code, &map_seh_addr)) {
+      char errline[192];
+      snprintf(errline, sizeof(errline),
+               "host: trt_map_pe raised host SEH 0x%08x at 0x%llx",
+               map_seh_code, (unsigned long long)map_seh_addr);
+      longan::log_line(errline);
+      checkpoint_outcome(longan::launch_outcome::host_fault, map_seh_code);
+      r.map_rc = TRT_ERR_BAD_PE;
+    } else {
+      r.map_rc = ma.rc;
+    }
+#else
     r.map_rc = trt_map_pe(&be, runtime_rs, buf.data(), buf.size(), &img);
+#endif
   }
   log_guest_memory("after image load");
   if (r.map_rc != TRT_OK) {
@@ -2201,8 +2249,42 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     x86_cpu_init(&xctx);
     xctx.log = &uwp_log;
     checkpoint_phase(longan::launch_phase::x86_execution);
+#ifdef _WIN32
+    struct run_args_t {
+      decltype(&xctx) ctx;
+      decltype(img->base) base;
+      decltype(img->size_of_image) size;
+      decltype(img->guest_base) guest_base;
+      decltype(img->entry_rva) entry_rva;
+      decltype(img) image;
+      int rc;
+    } ra{&xctx, img->base, img->size_of_image,
+         img->guest_base, img->entry_rva, img, X86_EXEC_GUEST_ERROR};
+    u32 run_seh_code = 0;
+    uintptr_t run_seh_addr = 0;
+    int rc = X86_EXEC_GUEST_ERROR;
+    if (!launch_seh_call(
+            [](void* p) {
+              auto* x = static_cast<run_args_t*>(p);
+              x->rc = x86_run_pe32(x->ctx, x->base, x->size,
+                                   x->guest_base, x->entry_rva,
+                                   0x00100000, 0x00100000, x->image);
+            },
+            &ra, &run_seh_code, &run_seh_addr)) {
+      char errline[224];
+      snprintf(errline, sizeof(errline),
+               "host: x86_run_pe32 raised host SEH 0x%08x at 0x%llx (eip=0x%08x)",
+               run_seh_code, (unsigned long long)run_seh_addr, xctx.regs.eip);
+      longan::log_line(errline);
+      checkpoint_outcome(longan::launch_outcome::host_fault, run_seh_code);
+      rc = X86_EXEC_GUEST_ERROR;
+    } else {
+      rc = ra.rc;
+    }
+#else
     int rc = x86_run_pe32(&xctx, img->base, img->size_of_image,
                           img->guest_base, img->entry_rva, 0x00100000, 0x00100000, img);
+#endif
     if (rc != X86_EXEC_OK) {
       r.map_rc = TRT_ERR_PE32_EXECUTION;
       snprintf(r.detail, sizeof(r.detail), "x86 stopped with status %d at EIP %08X",

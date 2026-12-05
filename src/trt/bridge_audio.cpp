@@ -684,6 +684,12 @@ int TRT_GUEST_ABI trt_CreateFX(const u8*, void** out, const void*, u32) {
   *out = x;
   return S_OK_;
 }
+int TRT_GUEST_ABI trt_CreateAudioReverb(void** out) {
+  return trt_CreateFX(nullptr, out, nullptr, 0);
+}
+int TRT_GUEST_ABI trt_CreateAudioVolumeMeter(void** out) {
+  return trt_CreateFX(nullptr, out, nullptr, 0);
+}
 
 } // namespace
 
@@ -730,6 +736,8 @@ int trt_bridge_register_audio(void) {
       {"X3DAudioInitialize", (void*)&trt_X3DAudioInitialize},
       {"X3DAudioCalculate", (void*)&trt_X3DAudioCalculate},
       {"CreateFX", (void*)&trt_CreateFX},
+      {"CreateAudioReverb", (void*)&trt_CreateAudioReverb},
+      {"CreateAudioVolumeMeter", (void*)&trt_CreateAudioVolumeMeter},
       {"trt_audio_note_submit", (void*)&trt_audio_note_submit},
       {"trt_audio_note_start", (void*)&trt_audio_note_start},
   };
@@ -757,6 +765,8 @@ int trt_bridge_register_audio(void) {
 
   static const trt_named_fn k_fx_fns[] = {
       {"CreateFX", (void*)&trt_CreateFX},
+      {"CreateAudioReverb", (void*)&trt_CreateAudioReverb},
+      {"CreateAudioVolumeMeter", (void*)&trt_CreateAudioVolumeMeter},
   };
   static const char* const k_fx_dlls[] = {
       "xapofx1_5.dll", "xapofx1_4.dll", "xapofx1_3.dll",

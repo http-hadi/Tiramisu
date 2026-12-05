@@ -504,6 +504,13 @@ int TRT_STDCALL trt_EnumResourceNamesW(void* hmod, const u16* type_w,
   return 1;  // enumerated all
 }
 
+int TRT_STDCALL trt_EnumResourceNamesA(void* hmod, const char* type_a,
+                                       void* callback, i64 param) {
+  const uintptr_t v = (uintptr_t)type_a;
+  if (!type_a || (v >> 16) != 0) return 0;
+  return trt_EnumResourceNamesW(hmod, (const u16*)type_a, callback, param);
+}
+
 // LoadStringW(HINSTANCE, uID, LPWSTR buf, int cch) -> chars copied, 0 miss.
 // String tables live in RT_STRING: blocks of 16 (uID/16 = block name id,
 // each entry is a length-prefixed wide string). Real format, no faking.
@@ -561,6 +568,7 @@ static const trt_named_fn k_res_fns[] = {
     {"UnlockResource", (void*)&trt_UnlockResource},
     {"FreeResource", (void*)&trt_FreeResource},
     {"EnumResourceNamesW", (void*)&trt_EnumResourceNamesW},
+    {"EnumResourceNamesA", (void*)&trt_EnumResourceNamesA},
     {"LoadStringW", (void*)&trt_LoadStringW},
 };
 

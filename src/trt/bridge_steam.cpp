@@ -241,6 +241,14 @@ int TRT_GUEST_ABI trt_SteamGameServer_Init(u32 ip, u16 steam_port, u16 game_port
   }
   return 1;
 }
+int TRT_GUEST_ABI trt_SteamInternal_GameServer_Init_V2(
+    u32 ip, u16 game_port, u16 query_port, int server_mode,
+    const char* version, const char* /*iface_versions*/, char* err_out) {
+  if (err_out) err_out[0] = 0;
+  trt_SteamGameServer_Init(ip, 0, game_port, query_port, server_mode, version);
+  return 0;  // k_ESteamAPIInitResult_OK
+}
+u32 TRT_GUEST_ABI trt_SteamGameServer_GetIPCCallCount(void) { return 0; }
 void TRT_GUEST_ABI trt_SteamGameServer_Shutdown(void) {
   std::lock_guard<std::mutex> lk(g_gameserver.mu);
   if (!g_gameserver.initialized) return;
@@ -3532,6 +3540,10 @@ int trt_bridge_register_steam(void) {
       // The server role has its own state: see gameserver_state above.
       {"SteamGameServer_Init", (void*)&trt_SteamGameServer_Init},
       {"SteamGameServer_InitSafe", (void*)&trt_SteamGameServer_Init},
+      {"SteamInternal_GameServer_Init_V2",
+       (void*)&trt_SteamInternal_GameServer_Init_V2},
+      {"SteamGameServer_GetIPCCallCount",
+       (void*)&trt_SteamGameServer_GetIPCCallCount},
       {"SteamGameServer_GetHSteamPipe", (void*)&trt_SteamGameServer_GetHSteamPipe},
       {"SteamGameServer_GetHSteamUser", (void*)&trt_SteamGameServer_GetHSteamUser},
       {"SteamGameServer_RunCallbacks", (void*)&trt_SteamGameServer_RunCallbacks},

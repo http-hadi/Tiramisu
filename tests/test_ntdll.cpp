@@ -476,6 +476,48 @@ int main(int argc, char** argv) {
     }
   }
 
+  // ---- Strict handle isolation + Process32 + CompareObjectHandles checks
+  {
+    typedef u32(TRT_GUEST_ABI * nt_qobj_fn)(void*, u32, void*, u32, u32*);
+    typedef u32(TRT_GUEST_ABI * nt_sobj_fn)(void*, u32, void*, u32);
+    typedef int(TRT_STDCALL * cmp_hdl_fn)(void*, void*);
+    typedef int(TRT_STDCALL * p32_fn)(void*, void*);
+
+    auto* qobj = (nt_qobj_fn)trt_resolve_module(nullptr, "ntdll.dll", "NtQueryObject", 0);
+    auto* sobj = (nt_sobj_fn)trt_resolve_module(nullptr, "ntdll.dll", "NtSetInformationObject", 0);
+    auto* cmph = (cmp_hdl_fn)trt_resolve_module(nullptr, "kernel32.dll", "CompareObjectHandles", 0);
+    auto* p32f = (p32_fn)trt_resolve_module(nullptr, "kernel32.dll", "Process32FirstW", 0);
+    CHECK(qobj && sobj && cmph && p32f,
+          "NtQueryObject/NtSetInformationObject/CompareObjectHandles/Process32FirstW registered");
+    if (qobj && sobj) {
+      u32 rlen = 0;
+      u8 info[32]{};
+      void* fake_tag = (void*)(uintptr_t)0x5B001234u;
+      void* bad_tag = (void*)(uintptr_t)0x1234u;
+      CHECK(qobj(fake_tag, 4 /*ObjectHandleFlagInformation*/, info, 2, &rlen) == 0 && rlen == 2,
+            "NtQueryObject(ObjectHandleFlagInformation) handles tagged Tiramisu handles safely");
+      CHECK(qobj(bad_tag, 4, info, 2, &rlen) == 0xC0000008u,
+            "NtQueryObject rejects arbitrary invalid handle with STATUS_INVALID_HANDLE");
+      u8 flag_buf[2] = {1, 0};
+      CHECK(sobj(fake_tag, 4, flag_buf, sizeof(flag_buf)) == 0 &&
+                sobj(bad_tag, 4, flag_buf, sizeof(flag_buf)) == 0xC0000008u,
+            "NtSetInformationObject isolates tagged vs invalid handles");
+    }
+    if (cmph) {
+      void* h1 = (void*)(uintptr_t)0x77700001u;
+      void* h2 = (void*)(uintptr_t)0x77700002u;
+      CHECK(cmph(h1, h1) == 1 && cmph(h1, h2) == 0 &&
+                cmph((void*)(uintptr_t)-1, (void*)(uintptr_t)-1) == 1,
+            "CompareObjectHandles checks Tiramisu/pseudo handles without OS call");
+    }
+    if (p32f) {
+      u8 pe32w[568]{};
+      *(u32*)pe32w = sizeof(pe32w);
+      CHECK(p32f((void*)(uintptr_t)0x1, pe32w) == 0,
+            "Process32FirstW returns 0 safely instead of failing stub");
+    }
+  }
+
   printf(failures ? "\nRESULT: %d FAILURES\n" : "\nRESULT: ALL PASS\n",
          failures);
   return failures ? 1 : 0;
