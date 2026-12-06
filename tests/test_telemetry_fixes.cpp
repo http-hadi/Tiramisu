@@ -151,10 +151,10 @@ static void test_crt_descriptor_ownership() {
   auto close_file = resolve_fn<int(TRT_STDCALL*)(void*)>("kernel32.dll", "CloseHandle");
   auto get_error = resolve_fn<u32(TRT_STDCALL*)()>("kernel32.dll", "GetLastError");
   auto wine_ver = resolve_fn<const char*(TRT_GUEST_ABI*)()>("ntdll.dll", "wine_get_version");
-  CHECK(wine_ver != nullptr, "ntdll!wine_get_version resolves");
+  check(wine_ver != nullptr, "ntdll!wine_get_version resolves");
   if (wine_ver) {
     const char* v = wine_ver();
-    CHECK(v != nullptr && v[0] != '\0', "wine_get_version returns a version string");
+    check(v != nullptr && v[0] != '\0', "wine_get_version returns a version string");
   }
   auto nt_close = resolve_fn<u32(TRT_GUEST_ABI*)(void*)>("ntdll.dll", "NtClose");
   auto adopt = resolve_fn<i32(TRT_GUEST_ABI*)(i64, i32)>("msvcrt.dll", "_open_osfhandle");

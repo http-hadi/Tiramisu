@@ -110,6 +110,7 @@ SPEC_FOR_MODULE = {
     "dxgi": "dxgi",
     "dxva2": "dxva2",
     "gdi32": "gdi32",
+    "gdiplus": "gdiplus",
     "gameinput": "gameinput",
     "hid": "hid",
     "imm32": "imm32",
