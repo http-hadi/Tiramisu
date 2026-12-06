@@ -4133,6 +4133,7 @@ struct tiramisu_host
     ULONGLONG next_dashboard_report = 0;
     bool dashboard_drawing = true;
     g_boot_ms = (ULONGLONG)GetTickCount64();
+    std::string reportable_game;
     while (!g_shutdown.load()) {
       // Heartbeat (item 10): a line every 60 s so a wedged app is
       // distinguishable from a quiet one in tiramisu.log. Wall clock, not
@@ -4175,7 +4176,6 @@ struct tiramisu_host
                     mm_was_y = false, mm_was_dl = false, mm_was_dr = false,
                     mm_was_w = false, mm_was_s = false, mm_was_ak = false,
                     mm_was_d = false, guest_was_running = false;
-    std::string reportable_game;
         static ULONGLONG mm_next_wheel_ms = 0;
         static int mm_wheel_direction = 0;
         static ULONGLONG mm_last_motion_ms = 0;

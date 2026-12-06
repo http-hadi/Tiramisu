@@ -4641,11 +4641,17 @@ void ui_feedback_review() {
   g_feedback.page = feedback_page::review;
   g_feedback.focus = g_feedback.game.empty() ? 0 : 1;
   g_feedback.notice.clear();
+  const auto model = telemetry_console_family(detect_console_generation());
+  g_feedback.metadata = L"Included · Build " + utf8_to_wstring(telemetry_app_version()) +
+                        L" · Console " + utf8_to_wstring(model);
 }
 
 void ui_feedback_back() {
   if (g_feedback.sending) return;
-  if (g_feedback.page == feedback_page::review) {
+  if (g_feedback.page == feedback_page::games) {
+    g_feedback.page = feedback_page::review;
+    g_feedback.focus = 2;
+  } else if (g_feedback.page == feedback_page::review) {
     g_feedback.page = feedback_page::compose;
     g_feedback.focus = k_feedback_keys + 2;
     g_feedback.notice.clear();
@@ -4682,8 +4688,13 @@ void ui_feedback_activate() {
       if (focus == 1) {
         ui_feedback_back();
       } else if (focus == 2) {
-        g_feedback.attach = !g_feedback.attach;
-        g_feedback.submission_id.clear();
+        if (g_feedback.result.empty()) {
+          g_feedback.page = feedback_page::games;
+          g_feedback.focus = 0;
+        } else {
+          g_feedback.attach = !g_feedback.attach;
+          g_feedback.submission_id.clear();
+        }
       } else {
         feedback_input input;
         input.kind = g_feedback.kind;
@@ -4696,6 +4707,14 @@ void ui_feedback_activate() {
         g_feedback.sending = telemetry_send_feedback_async(input, g_feedback.submission_id);
         g_feedback.notice = g_feedback.sending ? L"Sending feedback…" : L"Another submission is in progress.";
       }
+      break;
+    case feedback_page::games:
+      g_feedback.game = focus > 0 && focus <= static_cast<int>(g_games.size()) ?
+          telemetry_leaf_name(wstring_to_utf8(g_games[focus - 1].name)) : std::string{};
+      g_feedback.attach = !g_feedback.game.empty();
+      g_feedback.submission_id.clear();
+      g_feedback.page = feedback_page::review;
+      g_feedback.focus = 2;
       break;
     case feedback_page::closed: return;
   }

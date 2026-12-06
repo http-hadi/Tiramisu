@@ -37,7 +37,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.System.Profile.h>
 #include <winrt/Windows.Web.Http.h>
-#include <winrt/Windows.Web.Http.Filters.h>
+#include <Windows.Web.Http.Filters.h>
 #else
 #include <dirent.h>
 #include <errno.h>
@@ -627,9 +627,15 @@ bool telemetry_send_feedback_async(const feedback_input& input, std::string& id)
         using namespace winrt::Windows::Web::Http;
         using namespace winrt::Windows::Foundation;
         using winrt::Windows::Storage::Streams::UnicodeEncoding;
-        Filters::HttpBaseProtocolFilter filter;
-        filter.AllowAutoRedirect(false);
-        HttpClient client(filter);
+        // The SDK ships the ABI for the filter even in projections that do not
+        // include the HttpBaseProtocolFilter runtime class.
+        const auto factory = winrt::get_activation_factory<winrt::Windows::Foundation::IActivationFactory>(
+            RuntimeClass_Windows_Web_Http_Filters_HttpBaseProtocolFilter);
+        const auto filter = factory.ActivateInstance<winrt::Windows::Foundation::IInspectable>();
+        const auto options = filter.as<::ABI::Windows::Web::Http::Filters::IHttpBaseProtocolFilter>();
+        winrt::check_hresult(options->put_AllowAutoRedirect(false));
+        winrt::check_hresult(options->put_AllowUI(false));
+        HttpClient client(filter.as<Filters::IHttpFilter>());
         HttpRequestMessage request(HttpMethod::Post(),
                                    Uri(winrt::to_hstring(telemetry_endpoint_url() + "/feedback")));
         request.Content(HttpStringContent(winrt::to_hstring(json), UnicodeEncoding::Utf8,

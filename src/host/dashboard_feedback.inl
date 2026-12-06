@@ -1,11 +1,12 @@
 // Native feedback composer. All state here belongs to the launcher UI thread.
-enum class feedback_page { closed, failure, category, compose, review };
+enum class feedback_page { closed, failure, category, compose, review, games };
 
 struct dashboard_feedback {
   feedback_page page = feedback_page::closed;
   feedback_kind kind = feedback_kind::feature;
   std::wstring text;
   std::string game, result, launch_id, submission_id;
+  std::wstring metadata;
   std::wstring notice;
   bool attach = false;
   bool sending = false;
@@ -14,6 +15,7 @@ struct dashboard_feedback {
 dashboard_feedback g_feedback;
 constexpr int k_feedback_columns = 10;
 constexpr int k_feedback_keys = 40;
+constexpr int k_feedback_visible_games = 5;
 constexpr wchar_t k_feedback_keyboard[] = L"1234567890qwertyuiopasdfghjkl'zxcvbnm,.?";
 static_assert(std::size(k_feedback_keyboard) == k_feedback_keys + 1);
 
@@ -24,7 +26,10 @@ bool feedback_can_review() {
 int feedback_button_count() {
   if (g_feedback.page == feedback_page::compose) return k_feedback_keys + 4;
   if (g_feedback.page == feedback_page::category) return 3;
-  if (g_feedback.page == feedback_page::review) return g_feedback.game.empty() ? 2 : 3;
+  if (g_feedback.page == feedback_page::review)
+    return g_feedback.kind == feedback_kind::bug ? 3 : 2;
+  if (g_feedback.page == feedback_page::games)
+    return static_cast<int>(g_games.size()) + 1;
   return 2;
 }
 
@@ -38,6 +43,10 @@ feedback_rect feedback_panel() {
 feedback_rect feedback_button(const feedback_rect& panel, int i) {
   const float left = panel.x + sx(42), width = panel.w - sx(84);
   const float gap = sx(10);
+  if (g_feedback.page == feedback_page::games) {
+    const int offset = std::max(0, g_feedback.focus - k_feedback_visible_games);
+    return {left, panel.y + sy(174 + (i - offset) * 65), width, sy(54)};
+  }
   if (g_feedback.page == feedback_page::compose && i < k_feedback_keys) {
     const float pitch = (width + gap) / k_feedback_columns;
     return {left + pitch * (i % k_feedback_columns),
@@ -63,7 +72,10 @@ const wchar_t* feedback_button_label(int i) {
     case feedback_page::review:
       if (i == 0) return g_feedback.sending ? L"Sending…" : L"Send feedback";
       if (i == 1) return L"Edit message";
+      if (g_feedback.result.empty()) return L"Choose game";
       return g_feedback.attach ? L"Remove launch details" : L"Include launch details";
+    case feedback_page::games:
+      return i == 0 ? L"No game" : g_games[i - 1].name.c_str();
     default: return L"";
   }
 }
@@ -79,13 +91,16 @@ void draw_feedback() {
   const bool review = g_feedback.page == feedback_page::review;
   const bool failure = g_feedback.page == feedback_page::failure;
   const wchar_t* title = failure ? L"Game closed with an error" :
-      review ? L"Review feedback" :
+      review ? (g_feedback.kind == feedback_kind::bug ? L"Review bug report" :
+                                                       L"Review feature request") :
+      g_feedback.page == feedback_page::games ? L"Choose a game" :
       compose ? (g_feedback.kind == feedback_kind::bug ? L"Report a bug" : L"Request a feature") :
       L"Send feedback";
   text_out(g_f_h2, x, y + sy(34), w, sy(50), title, g_br_white);
   g_ctx->DrawLine({x, y + sy(93)}, {x + w, y + sy(93)}, g_br_border, sc(1));
   const wchar_t* description = failure ? L"Send the Tiramisu team a report about this run." :
       review ? L"Check what will be sent to the Tiramisu team." :
+      g_feedback.page == feedback_page::games ? L"Select the affected game from your library." :
       compose ? (g_feedback.kind == feedback_kind::bug ?
           L"What happened, and what did you expect?" : L"What would you like Tiramisu to do?") :
       L"Choose what you would like to share with the Tiramisu team.";
@@ -100,7 +115,7 @@ void draw_feedback() {
     std::wstring shown = tail ? L"…" : L"";
     shown += g_feedback.text.substr(tail);
     if (shown.empty()) shown = L"Type or use the on-screen keyboard";
-    text_out(g_f_body, x + sx(16), box_y + sy(12), w - sx(32), box_h - sy(24),
+    text_out(review ? g_f_small : g_f_body, x + sx(16), box_y + sy(12), w - sx(32), box_h - sy(24),
              shown.c_str(), g_feedback.text.empty() ? g_br_dim : g_br_white);
   }
   if (compose) {
@@ -112,19 +127,16 @@ void draw_feedback() {
   if (failure || review) {
     const float details_y = y + sy(review ? 424 : 178);
     if (review) {
-      const std::string build = telemetry_app_version();
-      const auto model = telemetry_console_family(detect_console_generation());
-      const auto metadata = L"Included · Build " + utf8_to_wstring(build) + L" · Console " +
-                            utf8_to_wstring(model);
-      text_out(g_f_small, x, details_y, w, sy(27), metadata.c_str(), g_br_accent);
+      text_out(g_f_small, x, details_y, w, sy(27), g_feedback.metadata.c_str(), g_br_accent);
     }
     if (failure || g_feedback.attach) {
       const float offset = review ? sy(28) : 0;
       const auto game = utf8_to_wstring(g_feedback.game);
       const auto result = utf8_to_wstring(g_feedback.result);
       text_out_line(g_f_body, x, details_y + offset, w, sy(29), game.c_str(), g_br_white);
-      text_out_line(g_f_small, x, details_y + offset + sy(31), w, sy(24),
-                    result.c_str(), g_br_sub);
+      if (!result.empty())
+        text_out_line(g_f_small, x, details_y + offset + sy(31), w, sy(24),
+                      result.c_str(), g_br_sub);
       if (review && !g_feedback.launch_id.empty()) {
         text_out(g_f_small, x, details_y + sy(83), w, sy(25),
                  L"Includes a reference to the existing automatic report.", g_br_dim);
@@ -140,7 +152,11 @@ void draw_feedback() {
              g_br_sub);
   }
 
-  for (int i = 0; i < feedback_button_count(); ++i) {
+  const bool games = g_feedback.page == feedback_page::games;
+  const int first = games ? std::max(0, g_feedback.focus - k_feedback_visible_games) : 0;
+  const int end = games ? std::min(feedback_button_count(), first + k_feedback_visible_games + 1) :
+                         feedback_button_count();
+  for (int i = first; i < end; ++i) {
     const auto button = feedback_button(panel, i);
     const bool focus = i == g_feedback.focus || ptr_in(button.x, button.y, button.w, button.h);
     const bool primary = (review || failure) && i == 0 && !g_feedback.sending;
@@ -166,7 +182,11 @@ void draw_feedback() {
 void feedback_click(float x, float y) {
   if (g_feedback.sending) return;
   const auto panel = feedback_panel();
-  for (int i = 0; i < feedback_button_count(); ++i) {
+  const bool games = g_feedback.page == feedback_page::games;
+  const int first = games ? std::max(0, g_feedback.focus - k_feedback_visible_games) : 0;
+  const int end = games ? std::min(feedback_button_count(), first + k_feedback_visible_games + 1) :
+                         feedback_button_count();
+  for (int i = first; i < end; ++i) {
     const auto b = feedback_button(panel, i);
     if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) {
       g_feedback.focus = i;
