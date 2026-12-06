@@ -190,3 +190,50 @@ state for the lightning glyph. A wired XInput report shows USB. With only the
 XInput battery level available, the bar shows the reported level. The Series S
 preview displayed 60 FPS and KB+M. The offline dashboard suite checks input
 selection and battery percentage conversion.
+
+## Native drawing workload
+
+The dashboard reuses up to 512 single-line DirectWrite layouts. The cache
+includes the text, font, bounds, and alignment, so changes to labels and
+resizing produce fresh layouts. A changing log cannot grow the cache
+indefinitely. The Wi-Fi outline and common gradients also use retained
+resources. A page entrance drops its opacity layer as soon as it is fully
+opaque, while its position and scale continue to animate.
+
+Procedural background bytecode compiles on a worker. The dashboard draws
+against a solid background until compilation finishes, then creates the
+Direct3D resources on the render thread. A compilation failure falls back
+to the classic background and records the failure in the log.
+
+Xbox One, One S and One X use linear filtering for cover art. With adaptive
+quality enabled, their Blur Reveal uses the existing page fade and translation
+without the full-page Gaussian blur. Turning off adaptive quality restores
+the blur on those models. These settings apply to the dashboard renderer.
+
+The offline dashboard regression suite passed 48,662 runs in 180 seconds,
+and the console profile suite passed all 93 checks.
+
+### Series S measurements
+
+The signed private packages used the same 1920 × 1080 swapchain, VSync,
+appearance settings and 13 fixture entries. The 111-second baseline used
+paired Tab input. The 115-second updated run used paired pointer clicks and
+verified the selected tab in each capture. An earlier updated run stayed on
+Steam during the keyboard script despite receiving Tab events. The pointer
+run covered all five dashboard pages and returned to Home after launching
+the PE fixture.
+
+| Sampled host metric | 0.2.35.0 baseline | Updated |
+| --- | ---: | ---: |
+| Median presents per second | 59.9 | 59.9 |
+| Worst startup interval | 500.8 ms | 213.7 ms |
+| Startup window p95 | 60 ms | 51 ms |
+| Startup intervals above 50 ms | 2 | 3 |
+| Worst sampled interval after startup | 23.7 ms | 18.2 ms |
+| Post-startup intervals above 50 ms | 0 | 0 |
+
+The launcher sampled one-second windows about every ten seconds. The
+remaining cold-start hitch and events between those windows need further
+measurement. The updated package rendered with the One, One S, One X and
+Series X profile overrides on the Series S. Each model still needs its own
+hardware run with real cover art, an active transfer and a return from a game.
