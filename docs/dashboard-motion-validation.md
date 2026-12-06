@@ -176,3 +176,17 @@ renderer uploads decoded frames before the Direct2D draw batch, reuses the
 video bitmap, and shows Home if the upload fails. The original Tiramisu logo
 has its own cached bitmap in the top-right status button. The settings
 round-trip and browser logo interaction passed, and the UWP host linked.
+
+## Top-right dashboard status
+
+The status bar keeps the Home grid's right-column dimensions. Its middle shows
+measured dashboard presents per second and the active input type. Steam
+download progress still takes priority while a transfer is active. The clock,
+Wi-Fi shortcut and original logo retain their positions in the bar.
+
+Controller battery reads run on a background worker. When the active gamepad
+reports capacity, the bar shows a percentage. It uses the platform's charging
+state for the lightning glyph. A wired XInput report shows USB. With only the
+XInput battery level available, the bar shows the reported level. The Series S
+preview displayed 60 FPS and KB+M. The offline dashboard suite checks input
+selection and battery percentage conversion.
