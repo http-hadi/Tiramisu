@@ -32,14 +32,20 @@ The signed `0.2.37.2` private preview ran a nine-step PE64 fixture on Series S.
 It verified an AES known-answer vector and round trip, RSA public-key
 encryption, DER output, native loader hits and misses, Winsock ordinal
 formatting and WinMM's input result. The host logged the missing fixture
-symbol with `STATUS_PROCEDURE_NOT_FOUND`, then returned OK and restored the
-console's regular dashboard. The affected titles were absent from this
-console. WEBFISHING and the Unity exits still require replay on systems with
-the games installed.
+symbol with `STATUS_PROCEDURE_NOT_FOUND`. The OpenGL fixture also returned
+its full pass mask after creating a D3D11-backed WGL context. The regular
+dashboard was restored after both runs.
+
+Offline, the compatibility suite passed 394 checks, the telemetry suite
+passed 77, and the OpenGL suite passed 50. PE32 checks cover the four-byte
+loader result, the guest address returned by Winsock, and DER encoding from a
+32-bit blob. The ABI audit found zero new gaps. The affected games were
+absent from the accessible console. WEBFISHING and the Unity exits still
+require replay on systems with the games installed.
 
 ## Earlier snapshot
 
-The final read-only feed contained 982 records. The 225 received December 6 UTC ran through 11:07:20.376 UTC. Those records contain 11 host-fault launches, five guest-fault launches, and twelve stack-bearing crash rows. A launch row and crash row can describe the same attempt. The other records contain 184 returns and thirteen guest exits. The seven records added after the initial review all reported returns. A return records an execution outcome. Rendering and gameplay need separate evidence.
+The earlier read-only snapshot contained 982 records. The 225 received December 6 UTC ran through 11:07:20.376 UTC. Those records contain 11 host-fault launches, five guest-fault launches, and twelve stack-bearing crash rows. A launch row and crash row can describe the same attempt. The other records contain 184 returns and thirteen guest exits. The seven records added after the initial review all reported returns. A return records an execution outcome. Rendering and gameplay need separate evidence.
 
 The source baseline is `b728226` and the public build under test in the newest fault records is `0.2.32.0`. The raw feed and console identifiers are kept outside the repository.
 
