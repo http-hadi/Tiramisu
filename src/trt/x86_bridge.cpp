@@ -57,7 +57,9 @@ static int lookup_cdecl(const char* module, const char* symbol);
 static int mod_eq(const char* a, const char* b);
 static int sym_eq(const char* a, const char* b);
 static bool x86_kernel_module(const char* module);
+static bool x86_ansi_crt(const char* module);
 static bool x86_nt_span(x86_context* ctx, u32 address, u32 count);
+extern "C" int trt_toolhelp_module32_x86(u32 snapshot, void* entry, bool wide, bool first);
 static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
                                 const char* symbol, const uint32_t* args,
                                 int nargs);
@@ -201,6 +203,8 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
 
 static int special_import(x86_context* ctx, const char* module, const char* symbol,
                           const uint32_t* args, uint32_t* out);
+static bool x86_guest_string_copy(x86_context* ctx, const char* module, const char* symbol,
+                                 const uint32_t* args, uint32_t* out);
 static int x86_create_process(x86_context* ctx, const char* module, const char* symbol,
                               const u32* args, u32* out);
 
@@ -213,11 +217,12 @@ static bool x86_vc10_guest_export(const char* symbol) {
 // Resolve then call (public entry used by the older direct-call path).
 uint32_t x86_call_bridge(x86_context* ctx, const char* module, const char* symbol,
                          uint32_t* args, int nargs) {
-    uint32_t process_result = 0;
-    if (nargs == 10 && x86_create_process(ctx, module, symbol, args, &process_result))
-        return process_result;
+    uint32_t result = 0;
+    if (nargs == 2 && x86_guest_string_copy(ctx, module, symbol, args, &result))
+        return result;
+    if (nargs == 10 && x86_create_process(ctx, module, symbol, args, &result))
+        return result;
     if (mod_eq(module, "msvcr100")) {
-        uint32_t result = 0;
         if (x86_vc10_guest_export(symbol) && special_import(ctx, module, symbol, args, &result))
             return result;
         if (ctx->log) ctx->log("x86_bridge: unsupported PE32 VC10 direct call");
@@ -621,6 +626,13 @@ static bool decode_msvc_mangled_abi(const char* sym, int* cdecl_out, int* nargs_
 }
 
 // ---- Argument count database for common Windows APIs ----
+static bool x86_toolhelp_module_export(const char* module, const char* symbol) {
+    return symbol && strncmp(symbol, "Module32", 8) == 0 && x86_kernel_module(module) &&
+        (sym_eq(symbol, "Module32First") || sym_eq(symbol, "Module32Next") ||
+         sym_eq(symbol, "Module32FirstA") || sym_eq(symbol, "Module32NextA") ||
+         sym_eq(symbol, "Module32FirstW") || sym_eq(symbol, "Module32NextW"));
+}
+
 // Maps "module!symbol" -> number of arguments (for __stdcall)
 static int lookup_arg_count(const char* module, const char* symbol) {
     const char* module_in = module;  // before the alias rewrites below
@@ -633,6 +645,9 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         else if (sym_eq(symbol, "CloseHandle") || sym_eq(symbol, "SetLastError")) launcher_arity = 1;
         else if (sym_eq(symbol, "GetLastError")) launcher_arity = 0;
         if (launcher_arity >= 0 && x86_kernel_module(module)) return launcher_arity;
+        if ((sym_eq(symbol, "strcpy") || sym_eq(symbol, "strcat")) && x86_ansi_crt(module)) return 2;
+        if (sym_eq(symbol, "lstrcpyA") && x86_kernel_module(module)) return 2;
+        if (x86_toolhelp_module_export(module, symbol)) return 2;
         const char* at = strrchr(symbol, '@');
         if (at && at > symbol && at[1] >= '0' && at[1] <= '9') {
             int bytes = atoi(at + 1);
@@ -2505,6 +2520,11 @@ static int mod_eq(const char* a, const char* b) {
     return la == lb && ieq_n(a, b, la);
 }
 static int sym_eq(const char* a, const char* b) { return strcmp(a, b) == 0; }
+static bool x86_ansi_crt(const char* module) {
+    return module && (mod_eq(module, "msvcrt") || mod_eq(module, "ucrtbase") ||
+        mod_eq(module, "ucrtbased") || strncasecmp(module, "msvcr", 5) == 0 ||
+        strncasecmp(module, "api-ms-win-crt-", 15) == 0);
+}
 
 // __cdecl / variadic exports: the CALLER cleans the stack, so the trap
 // dispatcher pops only the return address.
@@ -3368,6 +3388,18 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
                             const char* symbol, const uint32_t* args,
                             uint32_t* out) {
     if (!ctx->mem.base) return 0;  // 64-bit guest: the classic bridges apply
+    if (x86_toolhelp_module_export(module, symbol)) {
+        const bool wide = symbol[strlen(symbol) - 1] == 'W';
+        const u32 size = wide ? 1064u : 548u;
+        if (!x86_nt_span(ctx, args[1], size)) {
+            ctx->last_error = 87; // ERROR_INVALID_PARAMETER
+            *out = 0;
+            return 1;
+        }
+        *out = trt_toolhelp_module32_x86(args[0], ctx->mem.base + args[1], wide, symbol[8] == 'F');
+        if (!*out) ctx->last_error = (int)trt_GetLastError();
+        return 1;
+    }
     if (x86_nt_file32(ctx, module, symbol, args, out)) return 1;
     if (x86_pe32_thread_runtime(ctx, module, symbol, args, out)) return 1;
 
@@ -3974,6 +4006,61 @@ static void x86_raise_guest_or_halt(x86_context* ctx, uint32_t code, uint32_t fl
     if (ctx->log) ctx->log(msg);
     ctx->execution = X86_EXEC_GUEST_ERROR;
     ctx->running = 0;
+}
+
+// Scan without letting a host string routine cross the guest reservation or
+// commit memory on behalf of a malformed string argument.
+static bool x86_ansi_string_end(x86_context* ctx, u32 start, u64* end) {
+    constexpr u64 arena_end = 1ull << 32;
+    *end = start;
+    if (!ctx->mem.base || !start) return false;
+    for (; *end < arena_end;) {
+        const u32 address = (u32)*end;
+        if (!x86_page_mapped(ctx, address >> X86_PAGE_SHIFT)) return false;
+        const size_t length = X86_PAGE_SIZE - (address & (X86_PAGE_SIZE - 1));
+        const u8* page = ctx->mem.base + address;
+        const auto* nul = static_cast<const u8*>(memchr(page, 0, length));
+        if (nul) {
+            *end += (size_t)(nul - page);
+            return true;
+        }
+        *end += length;
+    }
+    return false;
+}
+
+static bool x86_guest_string_copy(x86_context* ctx, const char* module, const char* symbol,
+                                 const uint32_t* args, uint32_t* out) {
+    if (!symbol) return false;
+    const bool append = sym_eq(symbol, "strcat");
+    const bool win32_copy = sym_eq(symbol, "lstrcpyA") && x86_kernel_module(module);
+    const bool crt_copy = (append || sym_eq(symbol, "strcpy")) && x86_ansi_crt(module);
+    if (!win32_copy && !crt_copy) return false;
+
+    const auto fail = [&](u32 operation, u64 address) {
+        *out = 0;
+        if (!win32_copy) {
+            const u32 params[] = {operation, (u32)address};
+            x86_raise_guest_or_halt(ctx, 0xC0000005u, 0, 2, params, symbol);
+        }
+        return true;
+    };
+
+    u64 dest = args[0];
+    if (append && !x86_ansi_string_end(ctx, args[0], &dest)) return fail(0, dest);
+    u64 source_end;
+    if (!x86_ansi_string_end(ctx, args[1], &source_end)) return fail(0, source_end);
+    const u64 count = source_end - args[1] + 1;
+    constexpr u64 arena_end = 1ull << 32;
+    if (!dest || dest + count > arena_end) return fail(1, dest ? arena_end : 0);
+    for (u64 page = dest; page < dest + count; page = (page | (X86_PAGE_SIZE - 1)) + 1) {
+        if (!x86_page_mapped(ctx, (u32)page >> X86_PAGE_SHIFT)) return fail(1, page);
+    }
+    memmove(ctx->mem.base + dest, ctx->mem.base + args[1], (size_t)count);
+    for (u64 page = dest; page < dest + count; page = (page | (X86_PAGE_SIZE - 1)) + 1)
+        x86_note_code_write(ctx, (u32)page);
+    *out = args[0];
+    return true;
 }
 
 static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
@@ -4606,6 +4693,7 @@ static int special_import(x86_context* ctx, const char* module, const char* symb
     // The 32-bit guest needs its OWN runtime loader and allocator semantics;
     // both are answered before any 64-bit bridge sees the call.
     if (x86_create_process(ctx, module, symbol, args, out)) return 1;
+    if (x86_guest_string_copy(ctx, module, symbol, args, out)) return 1;
     if (x86_pe32_runtime(ctx, module, symbol, args, out)) return 1;
     if (x86_special_crt_cpp_and_seh(ctx, module, symbol, args, out)) return 1;
     if (x86_special_shlwapi_and_cef(ctx, module, symbol, args, out)) return 1;

@@ -2119,9 +2119,11 @@ int TRT_STDCALL trt_K32GetProcessMemoryInfo(void* proc, void* pmc_in, u32 cb) {
 // The snapshot handle is a tagged record handle (bridge_mem.cpp pattern:
 // tag in the high half, slot+1 in the low half) with stable slots so a
 // closed snapshot never renumbers a live one.
+extern "C++" {
 namespace {
 struct snap_module {
   void* base;
+  u32 guest_base;
   u32 size;
   void* handle;
   char name[128];
@@ -2145,63 +2147,54 @@ snap_rec* snap_at(void* h) {
   return g_snaps[(size_t)(idx - 1)].get();
 }
 
-u32 snap_slot_alloc(snap_rec* rec) {
+u32 snap_slot_alloc(std::unique_ptr<snap_rec> rec) {
   for (size_t i = 0; i < g_snaps.size(); ++i) {
     if (!g_snaps[i]) {
-      g_snaps[i].reset(rec);
+      g_snaps[i] = std::move(rec);
       return (u32)i;
     }
   }
   if (g_snaps.size() >= 0xFFFF) return 0xFFFFFFFFu;  // table full
-  g_snaps.push_back(std::unique_ptr<snap_rec>(rec));
+  g_snaps.push_back(std::move(rec));
   return (u32)(g_snaps.size() - 1);
 }
 
-// MODULEENTRY32W (x64): dwSize@0 th32ModuleID@4 th32ProcessID@8
-// GlblcntUsage@12 ProccntUsage@16 modBaseAddr@24 modBaseSize@32 hModule@40
-// WCHAR szModule[256]@48 WCHAR szExePath[260]@568 -> 1080 bytes.
-// MODULEENTRY32A: same head, char szModule[256]@48 char szExePath[260]@308
-// -> 564 bytes.
-void snap_fill_w(void* entry, u32 pid, const snap_module& m) {
-  u8* p = (u8*)entry;
-  *(u32*)(p + 0) = 1080;
-  *(u32*)(p + 4) = 1;  // th32ModuleID: legacy, any nonzero
-  *(u32*)(p + 8) = pid;
-  *(u32*)(p + 12) = 1;  // GlblcntUsage
-  *(u32*)(p + 16) = 1;  // ProccntUsage
-  *(void**)(p + 24) = m.base;
-  *(u32*)(p + 32) = m.size;
-  *(void**)(p + 40) = m.handle;
-  u16* name = (u16*)(p + 48);
-  u32 i = 0;
-  for (; m.name[i] && i < 255; ++i) name[i] = (u16)(u8)m.name[i];
-  name[i] = 0;
-  u16* path = (u16*)(p + 48 + 256 * 2);
-  for (i = 0; m.path[i] && i < 259; ++i) path[i] = (u16)(u8)m.path[i];
-  path[i] = 0;
+template<class Pointer, class Char>
+struct module_entry {
+  u32 size, module_id, pid, global_refs, process_refs;
+  Pointer base;
+  u32 image_size;
+  Pointer handle;
+  Char name[256], path[260];
+};
+
+static_assert(sizeof(module_entry<u64, char>) == 568);
+static_assert(sizeof(module_entry<u64, u16>) == 1080);
+static_assert(sizeof(module_entry<u32, char>) == 548);
+static_assert(sizeof(module_entry<u32, u16>) == 1064);
+
+template<class Pointer, class Char>
+void snap_fill(void* entry, u32 pid, const snap_module& m) {
+  module_entry<Pointer, Char> result;
+  memset(&result, 0, sizeof(result));
+  result.size = sizeof(result);
+  result.module_id = result.global_refs = result.process_refs = 1;
+  result.pid = pid;
+  result.image_size = m.size;
+  if constexpr (sizeof(Pointer) == 4) {
+    result.base = result.handle = m.guest_base;
+  } else {
+    result.base = (uintptr_t)m.base;
+    result.handle = (uintptr_t)m.handle;
+  }
+  for (size_t i = 0; i < 255 && m.name[i]; ++i) result.name[i] = (Char)(u8)m.name[i];
+  for (size_t i = 0; i < 259 && m.path[i]; ++i) result.path[i] = (Char)(u8)m.path[i];
+  memcpy(entry, &result, sizeof(result));
 }
 
-void snap_fill_a(void* entry, u32 pid, const snap_module& m) {
-  u8* p = (u8*)entry;
-  *(u32*)(p + 0) = 564;
-  *(u32*)(p + 4) = 1;
-  *(u32*)(p + 8) = pid;
-  *(u32*)(p + 12) = 1;
-  *(u32*)(p + 16) = 1;
-  *(void**)(p + 24) = m.base;
-  *(u32*)(p + 32) = m.size;
-  *(void**)(p + 40) = m.handle;
-  char* name = (char*)(p + 48);
-  u32 i = 0;
-  for (; m.name[i] && i < 255; ++i) name[i] = m.name[i];
-  name[i] = 0;
-  char* path = (char*)(p + 48 + 256);
-  for (i = 0; m.path[i] && i < 259; ++i) path[i] = m.path[i];
-  path[i] = 0;
-}
-
-int module32_walk(void* snap, void* entry, u32 want_size, int wide,
-                  int first) {
+template<class Pointer, class Char>
+int module32_walk(void* snap, void* entry, bool first) {
+  constexpr u32 want_size = sizeof(module_entry<Pointer, Char>);
   char line[256];
   if (!entry) {
     trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
@@ -2217,7 +2210,8 @@ int module32_walk(void* snap, void* entry, u32 want_size, int wide,
     trt_SetLastError(6);  // ERROR_INVALID_HANDLE
     return 0;
   }
-  const u32 dwsize = *(u32*)entry;
+  u32 dwsize;
+  memcpy(&dwsize, entry, sizeof(dwsize));
   if (dwsize != want_size) {
     snprintf(line, sizeof(line),
              "kernel32: Module32%s -> FALSE (entry dwSize=%u, want %u — "
@@ -2228,23 +2222,25 @@ int module32_walk(void* snap, void* entry, u32 want_size, int wide,
     return 0;
   }
   if (first) rec->cursor = 0;
+  if constexpr (sizeof(Pointer) == 4) {
+    while (rec->cursor < rec->mods.size() && !rec->mods[rec->cursor].guest_base)
+      ++rec->cursor;
+  }
   if (rec->cursor >= rec->mods.size()) {
     trt_SetLastError(18);  // ERROR_NO_MORE_FILES: the clean walk terminator
     return 0;
   }
   const snap_module& m = rec->mods[rec->cursor];
-  if (wide)
-    snap_fill_w(entry, rec->pid, m);
-  else
-    snap_fill_a(entry, rec->pid, m);
+  snap_fill<Pointer, Char>(entry, rec->pid, m);
   ++rec->cursor;
   snprintf(line, sizeof(line),
            "kernel32: Module32%s%s -> %s base=%p size=0x%x",
-           first ? "First" : "Next", wide ? "W" : "A", m.name, m.base, m.size);
+           first ? "First" : "Next", sizeof(Char) == 2 ? "W" : "A", m.name, m.base, m.size);
   LOG(line);
   return 1;
 }
 }  // namespace
+}  // extern "C++"
 
 void* TRT_STDCALL trt_CreateToolhelp32Snapshot(u32 flags, u32 pid) {
   char line[256];
@@ -2268,7 +2264,7 @@ void* TRT_STDCALL trt_CreateToolhelp32Snapshot(u32 flags, u32 pid) {
       trt_SetLastError(5);
       return (void*)(uintptr_t)-1;
     }
-    snap_rec* rec = new snap_rec;
+    auto rec = std::make_unique<snap_rec>();
     rec->pid = self;
     rec->cursor = 0;
     rec->mods.reserve((size_t)n);
@@ -2278,6 +2274,7 @@ void* TRT_STDCALL trt_CreateToolhelp32Snapshot(u32 flags, u32 pid) {
       snap_module m;
       memset(&m, 0, sizeof(m));
       m.base = im->base;
+      m.guest_base = im->is_pe32 ? im->guest_base : 0;
       m.size = (u32)im->size_of_image;
       m.handle = trt_images_handle(im);
       const char* nm = trt_images_nth_name(i);
@@ -2294,7 +2291,9 @@ void* TRT_STDCALL trt_CreateToolhelp32Snapshot(u32 flags, u32 pid) {
       if (!m.name[0]) snprintf(m.name, sizeof(m.name), "module%d", i);
       rec->mods.push_back(m);
     }
-    const u32 slot = snap_slot_alloc(rec);
+    const u32 count = (u32)rec->mods.size();
+    std::lock_guard<std::mutex> lk(g_snaps_mu);
+    const u32 slot = snap_slot_alloc(std::move(rec));
     if (slot == 0xFFFFFFFFu) {
       LOG("kernel32: CreateToolhelp32Snapshot -> INVALID_HANDLE_VALUE "
           "(snapshot table full)");
@@ -2305,7 +2304,7 @@ void* TRT_STDCALL trt_CreateToolhelp32Snapshot(u32 flags, u32 pid) {
     snprintf(line, sizeof(line),
              "kernel32: CreateToolhelp32Snapshot(SNAPMODULE) -> 0x%llx "
              "(%u guest modules from the image registry)",
-             (unsigned long long)h, (u32)rec->mods.size());
+             (unsigned long long)h, count);
     LOG(line);
     return (void*)(uintptr_t)h;
   }
@@ -2317,16 +2316,22 @@ void* TRT_STDCALL trt_CreateToolhelp32Snapshot(u32 flags, u32 pid) {
 }
 
 int TRT_STDCALL trt_Module32FirstW(void* snap, void* entry) {
-  return module32_walk(snap, entry, 1080, 1, 1);
+  return module32_walk<u64, u16>(snap, entry, true);
 }
 int TRT_STDCALL trt_Module32NextW(void* snap, void* entry) {
-  return module32_walk(snap, entry, 1080, 1, 0);
+  return module32_walk<u64, u16>(snap, entry, false);
 }
 int TRT_STDCALL trt_Module32FirstA(void* snap, void* entry) {
-  return module32_walk(snap, entry, 564, 0, 1);
+  return module32_walk<u64, char>(snap, entry, true);
 }
 int TRT_STDCALL trt_Module32NextA(void* snap, void* entry) {
-  return module32_walk(snap, entry, 564, 0, 0);
+  return module32_walk<u64, char>(snap, entry, false);
+}
+
+int trt_toolhelp_module32_x86(u32 snap, void* entry, bool wide, bool first) {
+  void* handle = (void*)(uintptr_t)snap;
+  return wide ? module32_walk<u32, u16>(handle, entry, first)
+              : module32_walk<u32, char>(handle, entry, first);
 }
 
 int TRT_STDCALL trt_CloseToolhelp32Snapshot(void* snap) {
@@ -4230,6 +4235,8 @@ static const trt_named_fn k_gap_fns[] = {
   {"FreeConsole", (void*)&trt_FreeConsole},
   {"Module32FirstW", (void*)&trt_Module32FirstW},
   {"Module32NextW", (void*)&trt_Module32NextW},
+  {"Module32First", (void*)&trt_Module32FirstA},
+  {"Module32Next", (void*)&trt_Module32NextA},
   {"Module32FirstA", (void*)&trt_Module32FirstA},
   {"Module32NextA", (void*)&trt_Module32NextA},
   {"CloseToolhelp32Snapshot", (void*)&trt_CloseToolhelp32Snapshot},

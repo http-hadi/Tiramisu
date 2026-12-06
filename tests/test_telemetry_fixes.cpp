@@ -10,6 +10,7 @@
 #include "../src/trt/trt.h"
 #include "../src/trt/x86_cpu.h"
 #include "../src/trt/bridge_reg.h"
+#include "../src/trt/images.h"
 
 #include <cerrno>
 #include <chrono>
@@ -296,7 +297,7 @@ static void test_abi_and_pe32_crt() {
         "StrFormatKBSizeA PE32 64-bit arg ABI");
 
   // Exercise live x86_dispatch_import paths on a guest context.
-  x86_context ctx;
+  x86_context ctx{};
   x86_cpu_init(&ctx);
   check(x86_mem_commit(&ctx, 0x00010000u, 0x40000u) == 0, "commit guest code/stack");
   ctx.regs.esp = 0x0003F000u;
@@ -672,6 +673,133 @@ static void model_launcher_child(const char* exe, const char* cmdline, int* pid)
          strcmp(cmdline, "launcher-fixture.exe --probe") == 0 ? 7300 : -1;
 }
 
+static void test_toolhelp_module_walk() {
+  const char* kernel = "kernel32.dll";
+  auto load_module = resolve_fn<void*(TRT_STDCALL*)(const char*)>(kernel, "GetModuleHandleA");
+  auto get_export = resolve_fn<void*(TRT_STDCALL*)(void*, const char*)>(kernel, "GetProcAddress");
+  auto close = resolve_fn<int(TRT_STDCALL*)(void*)>(kernel, "CloseHandle");
+  auto last_error = resolve_fn<u32(TRT_STDCALL*)()>(kernel, "GetLastError");
+  check(load_module && get_export && close && last_error, "resolve dynamic module snapshot primitives");
+  if (!load_module || !get_export || !close || !last_error) return;
+  auto library = load_module("kernel32legacy.dll");
+  auto create = reinterpret_cast<void*(TRT_STDCALL*)(u32, u32)>(get_export(library, "CreateToolhelp32Snapshot"));
+  using walk_fn = int (TRT_STDCALL *)(void*, void*);
+  auto first = reinterpret_cast<walk_fn>(get_export(library, "Module32First"));
+  auto next = reinterpret_cast<walk_fn>(get_export(library, "Module32Next"));
+  auto first_w = reinterpret_cast<walk_fn>(get_export(library, "Module32FirstW"));
+  check(library && create && first && next && first_w, "resolve Unity's unsuffixed Toolhelp exports dynamically");
+  if (!library || !create || !first || !next || !first_w) return;
+
+  trt_image image{};
+  image.base = reinterpret_cast<u8*>(0x140000000ull);
+  image.size_of_image = 0x4000;
+  trt_images_register_main(&image, "sample.exe");
+  const auto snapshot = create(8u, 0);
+  check(snapshot && snapshot != reinterpret_cast<void*>(uintptr_t(-1)), "snapshot records the registered guest image");
+  struct {
+    u32 size;
+    u8 output[564];
+    u32 sentinel;
+  } entry{};
+  entry.size = 564;
+  check(!first(snapshot, &entry) && last_error() == 87, "PE64 ANSI Module32First rejects the unpadded size");
+  entry.size = 568;
+  entry.sentinel = 0xA5A5A5A5u;
+  u64 base = 0;
+  int first_ok = first(snapshot, &entry);
+  memcpy(&base, entry.output + 20, sizeof(base));
+  check(first_ok && entry.size == 568 && base == 0x140000000ull &&
+            strcmp((const char*)entry.output + 44, "sample.exe") == 0 && entry.sentinel == 0xA5A5A5A5u,
+        "PE64 ANSI Module32First fills the 568-byte layout and leaves the next field intact");
+  check(!next(snapshot, &entry) && last_error() == 18, "Module32Next terminates at the end of the snapshot");
+  u32 wide[270] = {1080};
+  check(first_w(snapshot, wide) && wide[12] == 0x00610073u, "wide snapshot restarts with a UTF-16 name");
+  check(close(snapshot) && !first(snapshot, &entry) && last_error() == 6,
+        "CloseHandle retires a snapshot and subsequent walks return ERROR_INVALID_HANDLE");
+  trt_images_reset();
+
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  if (!ctx.mem.base) { check(false, "reserve PE32 snapshot test address space"); return; }
+  image.is_pe32 = true;
+  image.guest_base = 0x00400000u;
+  trt_images_register_main(&image, "sample32.exe");
+  const auto snapshot32 = create(8u, 0);
+  ctx.regs.esp = 0x10000u;
+  const u32 buffer = 0x20000u;
+  x86_mem_write32(&ctx, buffer, 548u);
+  x86_mem_write32(&ctx, buffer + 548, 0xA5A5A5A5u);
+  x86_mem_write32(&ctx, ctx.regs.esp + 4, (u32)(uintptr_t)snapshot32);
+  x86_mem_write32(&ctx, ctx.regs.esp + 8, buffer);
+  int nargs = 0, cdecl = 0;
+  check(x86_dispatch_import(&ctx, -1, kernel, "Module32First", &nargs, &cdecl) &&
+            nargs == 2 && !cdecl && x86_mem_read32(&ctx, buffer + 20) == image.guest_base &&
+            x86_mem_read32(&ctx, buffer + 28) == image.guest_base &&
+            x86_mem_read32(&ctx, buffer + 548) == 0xA5A5A5A5u,
+        "PE32 Module32First uses a 548-byte output and returns guest module addresses");
+  x86_mem_write32(&ctx, buffer, 1064u);
+  check(x86_dispatch_import(&ctx, -1, kernel, "Module32FirstW", &nargs, &cdecl) &&
+            x86_mem_read16(&ctx, buffer + 32) == 's', "PE32 wide Module32First uses a 1064-byte output");
+  close(snapshot32);
+  x86_mem_free(&ctx);
+  trt_images_reset();
+}
+
+static void test_pe32_ansi_strings() {
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  check(ctx.mem.base != nullptr, "reserve PE32 string test address space");
+  if (!ctx.mem.base) return;
+  ctx.regs.esp = 0x30000u;
+  ctx.regs.eip = 0xF0000010u;
+  const u32 source = 0x20FFEu, dest = 0x22FFEu;
+  const char name[] = "valve", extension[] = ".dll";
+  memcpy(ctx.mem.base + source, name, sizeof(name));
+  memcpy(ctx.mem.base + source + 16, extension, sizeof(extension));
+
+  int nargs = 0, is_cdecl = 0;
+  const auto call = [&](const char* dll, const char* name, u32 d, u32 s) {
+    ctx.running = 1;
+    ctx.execution = X86_EXEC_OK;
+    x86_mem_write32(&ctx, ctx.regs.esp, 0x10000);
+    x86_mem_write32(&ctx, ctx.regs.esp + 4, d);
+    x86_mem_write32(&ctx, ctx.regs.esp + 8, s);
+    return x86_dispatch_import(&ctx, -1, dll, name, &nargs, &is_cdecl);
+  };
+
+  unsigned code_page = dest >> X86_PAGE_SHIFT;
+  ctx.code_pages[code_page >> 6] |= 1ull << (code_page & 63);
+  unsigned old_epoch = ctx.code_epoch;
+  u32 result = call("msvcrt.dll", "strcpy", dest, source);
+  check(result == dest && nargs == 2 && is_cdecl, "PE32 strcpy returns the guest VA with cdecl ABI");
+  check(memcmp(ctx.mem.base + dest, name, sizeof(name)) == 0 && ctx.code_epoch > old_epoch,
+        "PE32 strcpy copies across a page and invalidates translated code");
+  // Use the returned destination exactly as a guest chaining these calls would.
+  if (result == dest) {
+    check(call("api-ms-win-crt-string-l1-1-0.dll", "strcat", result, source + 16) == dest &&
+              nargs == 2 && is_cdecl && memcmp(ctx.mem.base + dest, "valve.dll", 10) == 0,
+          "PE32 CRT string API-set appends to the guest destination");
+  }
+  check(call("kernel32legacy.dll", "lstrcpyA", dest, source) == dest && nargs == 2 && !is_cdecl,
+        "PE32 Win32 string copy returns a guest VA with stdcall ABI");
+  check(call("kernel32.dll", "lstrcpyA", 0, source) == 0 && ctx.running,
+        "PE32 lstrcpyA returns NULL for an invalid destination");
+
+  if (result == dest) {
+    constexpr u32 end = 0xFFFFFFFDu;
+    memcpy(ctx.mem.base + end, "xyz", 3);
+    check(call("msvcrt.dll", "strcpy", end, source) == 0 && !ctx.running &&
+              ctx.execution == X86_EXEC_GUEST_ERROR && memcmp(ctx.mem.base + end, "xyz", 3) == 0,
+          "PE32 CRT copy past the reservation faults in the guest before writing");
+    check(call("msvcrt.dll", "strcpy", dest, end) == 0 && !ctx.running &&
+              ctx.execution == X86_EXEC_GUEST_ERROR,
+          "PE32 CRT copy rejects an unterminated source at the reservation boundary");
+    check(call("kernel32.dll", "lstrcpyA", end, source) == 0 && ctx.running,
+          "PE32 Win32 copy rejects the same destination without stopping the guest");
+  }
+  x86_mem_free(&ctx);
+}
+
 static void test_pe32_launcher(unsigned soak_seconds = 0) {
   constexpr u32 ansi_app = 0x21000, ansi_cmd = 0x21100, wide_app = 0x21200;
   constexpr u32 startup = 0x22000, info = 0x23000;
@@ -811,6 +939,8 @@ int main(int argc, char** argv) {
   test_crt_descriptor_ownership();
   test_shell_settings();
   test_abi_and_pe32_crt();
+  test_pe32_ansi_strings();
+  test_toolhelp_module_walk();
   test_game_api_resolutions();
   test_d3dx10_matrix_math();
 

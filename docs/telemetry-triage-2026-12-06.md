@@ -1,0 +1,35 @@
+# Xbox crash triage, December 6, 2026
+
+The read-only feed returned 975 records. The 218 received December 6 UTC ran through 06:31:17.184 UTC. Those records contain 11 host-fault launches, five guest-fault launches, and twelve stack-bearing crash rows. A launch row and crash row can describe the same attempt. The other records contain 177 returns and thirteen guest exits. A return records an execution outcome. Rendering and gameplay need separate evidence.
+
+The source baseline is `b728226` and the public build under test in the newest fault records is `0.2.32.0`. The raw feed and console identifiers are kept outside the repository.
+
+## Runtime changes
+
+### Unity module snapshots
+
+Three RACCOIN records and one each for Lethal Company and Granny Forsaken on `0.2.32.0` share `STATUS_INVALID_HANDLE` at `ntdll.dll+0x1642aa` and the same two kernel32legacy stack frames. Two older Hollow Knight Silksong reports match that signature.
+
+In RACCOIN's UnityPlayer DLL, the reported return address `+0xa2af47` follows a call through the pointer returned for `Module32First`. The module lookup also resolves `CreateToolhelp32Snapshot` and `Module32Next`. The bridge supplied a guest snapshot handle, while the unsuffixed ANSI functions could resolve to native Windows. The native function could not read the guest handle. The guest passes a 568-byte `MODULEENTRY32` for the call.
+
+The shared Toolhelp bridge now exports the two public ANSI names and writes the correct four Windows structure sizes. PE32 module walks use guest addresses, validate the output span, and skip native-only images. Snapshot publication and closure use the same table lock. The regression uses dynamic kernel32legacy lookup, reads the recorded guest image, tests cursor reset and exhaustion, checks untouched memory after the output, and verifies that a closed handle returns `ERROR_INVALID_HANDLE`.
+
+### PE32 string-copy failures
+
+Eight Half-Life records on `0.2.31.0` show a host access violation at `tiramisu.exe+0x8b0da2` during x86 execution. In the public package's executable, this location is the destination store in the native ANSI string-copy routine. These records lack the last reached import and guest call stack. The static VCRUNTIME140 imports listed in the reports are already recognized by the PE32 dispatcher and do not identify the caller.
+
+The PE32 bridge returned a truncated host pointer from copy and concatenation calls that return the destination. A subsequent call could use that value as a guest address. The shared patch keeps `strcpy`, `strcat`, and `lstrcpyA` in guest memory, returns the guest pointer, and preserves cdecl or stdcall arity. It checks both spans before writing and invalidates affected translated code. Invalid CRT arguments follow guest exception handling. Win32 `lstrcpyA` returns NULL on failure. The regression chains the returned pointer into an API-set string call and exercises page crossings and the end of the guest reservation. A fresh Half-Life run will establish whether this is the reported caller.
+
+## Remaining fault groups
+
+| Records | Signature | Evidence still needed |
+| --- | --- | --- |
+| 7 | Unity invalid handle on RACCOIN, Lethal Company, Granny Forsaken, and Hollow Knight Silksong | Confirm that each uses the repaired module walk and passes it on Xbox. Load and play a real scene to catch the next blocker. |
+| 8 | Half-Life PE32 host string-copy access violation | Re-run the exact binary and capture the last reached bridge call, guest stack, module, and faulting address if startup still fails. |
+| 8 | Four Cuphead launch/crash pairs in `launcher.exe+0xda270` on `0.2.30.0` | Identify whether Steam metadata, a saved choice, or folder discovery selected the launcher. Previous direct Cuphead gameplay refers to `Cuphead.exe`. Verify both documented launch paths before changing launcher selection. |
+| 1 | Buckshot Roulette native device-path fault at `d3d11on12.dll+0x4336c` on `0.2.32.0` | Collect a stack, active backend and its last resource operation. This row recorded zero presents and no failing graphics call. |
+| 1 | God of War native entry access violation on `0.2.30.0` | Repeat with the verified CRT depot and the original bundled middleware. The old row's unresolved CRT and middleware symbols do not identify a reached failing call. |
+| 1 | Hotline Miami 2 PE32 access violation on `0.2.27.0` | Retest the x87 math and x86 exception fixes already in the runtime, then identify the first new failure. |
+| 2 | One Brawlhalla launch/crash pair in `Adobe AIR.dll+0x1a0009` on `0.2.26.0` | Retest the DDE and module-resolution changes. Capture the first invalid argument or unresolved call in the AIR path if it still fails. |
+
+For console validation, keep the shipped version and executable hash with each run. Verify rendered menus and player input, then test a real level, audio and save/reload where the title supports them. A clean API fixture covers the runtime behavior it exercises.
