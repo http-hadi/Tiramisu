@@ -527,6 +527,99 @@ int main(int argc, char** argv) {
     del_obj_arb(apr);
     del_obj_arb(ash);
 
+    // Legacy OpenGL 1.x entry points (WEBFISHING / SimCity 4)
+    {
+      const char* legacy_names[] = {
+        "glColor3b", "glColor3bv", "glColor3d", "glColor3dv",
+        "glColor3i", "glColor3iv", "glColor3s", "glColor3sv",
+        "glColor3ubv", "glColor3ui", "glColor3uiv", "glColor3us", "glColor3usv",
+        "glColor4b", "glColor4bv", "glColor4d", "glColor4dv",
+        "glColor4i", "glColor4iv", "glColor4s", "glColor4sv",
+        "glColor4ui", "glColor4uiv", "glColor4us", "glColor4usv",
+        "glNormal3b", "glNormal3bv", "glNormal3d", "glNormal3dv",
+        "glNormal3i", "glNormal3iv", "glNormal3s", "glNormal3sv",
+        "glIndexd", "glIndexdv", "glIndexf", "glIndexfv",
+        "glIndexi", "glIndexiv", "glIndexs", "glIndexsv",
+        "glEdgeFlag", "glEdgeFlagv", "glRasterPos2d", "glBitmap",
+        "glLogicOp", "glFogCoordf", "glFogCoordfv", "glFogCoordd", "glFogCoorddv",
+        "glPointParameterf", "glPointParameterfv", "glPointParameteri", "glPointParameteriv",
+        "glLoadTransposeMatrixf", "glLoadTransposeMatrixd",
+        "glMultTransposeMatrixf", "glMultTransposeMatrixd",
+        "glMultiTexCoord4f", "glMultiTexCoord4fv", "glMultiTexCoord4d", "glMultiTexCoord4dv",
+        "glMultiTexCoord4i", "glMultiTexCoord4iv", "glMultiTexCoord4s", "glMultiTexCoord4sv",
+        "glGetTexParameterfv", "glGetTexLevelParameterfv",
+        "glAreTexturesResident", "glPrioritizeTextures",
+      };
+      bool all_ok = true;
+      for (const char* nm : legacy_names) {
+        if (!gpa(nm)) { all_ok = false; break; }
+      }
+      CHECK(all_ok, "legacy GL 1.x entry points resolve via wglGetProcAddress");
+
+      using p_gentex = void (TRT_GUEST_ABI*)(u32, u32*);
+      using p_bindtex = void (TRT_GUEST_ABI*)(u32, u32);
+      using p_texpi = void (TRT_GUEST_ABI*)(u32, u32, int);
+      using p_gettexpfv = void (TRT_GUEST_ABI*)(u32, u32, float*);
+      using p_gettexlpfv = void (TRT_GUEST_ABI*)(u32, int, u32, float*);
+      using p_ares = u32 (TRT_GUEST_ABI*)(u32, const u32*, u8*);
+      using p_prio = void (TRT_GUEST_ABI*)(u32, const u32*, const float*);
+      using p_c3b = void (TRT_GUEST_ABI*)(int8_t, int8_t, int8_t);
+      using p_c4d = void (TRT_GUEST_ABI*)(double, double, double, double);
+      using p_n3s = void (TRT_GUEST_ABI*)(i16, i16, i16);
+      using p_idxf = void (TRT_GUEST_ABI*)(float);
+      using p_ef = void (TRT_GUEST_ABI*)(u8);
+      using p_rp2d = void (TRT_GUEST_ABI*)(double, double);
+      using p_bmp = void (TRT_GUEST_ABI*)(u32, u32, float, float, float, float, const u8*);
+      using p_lop = void (TRT_GUEST_ABI*)(u32);
+      using p_fogf = void (TRT_GUEST_ABI*)(float);
+      using p_ppf = void (TRT_GUEST_ABI*)(u32, float);
+      using p_ltmf = void (TRT_GUEST_ABI*)(const float*);
+      using p_mtc4sv = void (TRT_GUEST_ABI*)(u32, const i16*);
+
+      auto gentex = (p_gentex)gpa("glGenTextures");
+      auto bindtex = (p_bindtex)gpa("glBindTexture");
+      auto texpi = (p_texpi)gpa("glTexParameteri");
+      auto gettexpfv = (p_gettexpfv)gpa("glGetTexParameterfv");
+      auto gettexlpfv = (p_gettexlpfv)gpa("glGetTexLevelParameterfv");
+      auto ares = (p_ares)gpa("glAreTexturesResident");
+      auto prio = (p_prio)gpa("glPrioritizeTextures");
+
+      ((p_c3b)gpa("glColor3b"))(10, 20, 30);
+      ((p_c4d)gpa("glColor4d"))(0.1, 0.2, 0.3, 1.0);
+      ((p_n3s)gpa("glNormal3s"))(0, 0, 32767);
+      ((p_idxf)gpa("glIndexf"))(1.0f);
+      ((p_ef)gpa("glEdgeFlag"))(1);
+      ((p_rp2d)gpa("glRasterPos2d"))(0.0, 0.0);
+      ((p_bmp)gpa("glBitmap"))(0, 0, 0.0f, 0.0f, 1.0f, 2.0f, nullptr);
+      ((p_lop)gpa("glLogicOp"))(0x1503);
+      ((p_fogf)gpa("glFogCoordf"))(0.5f);
+      ((p_ppf)gpa("glPointParameterf"))(0x8126u, 1.0f);
+      float id4[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+      ((p_ltmf)gpa("glLoadTransposeMatrixf"))(id4);
+      i16 tc4[4] = {0, 0, 0, 32767};
+      ((p_mtc4sv)gpa("glMultiTexCoord4sv"))(0x84C0u, tc4);
+
+      constexpr u32 texture_2d = 0x0DE1u;
+      constexpr u32 min_filter = 0x2801u;
+      constexpr int nearest = 0x2600;
+      u32 tid = 0;
+      gentex(1, &tid);
+      u8 res = 0;
+      u32 all_res = ares(1, &tid, &res);
+      CHECK(all_res == 1 && res == 1, "glAreTexturesResident reports generated texture resident");
+      float pr = 0.5f;
+      prio(1, &tid, &pr);
+
+      bindtex(texture_2d, tid);
+      texpi(texture_2d, min_filter, nearest);
+      float minf_out = 0.0f;
+      gettexpfv(texture_2d, min_filter, &minf_out);
+      CHECK(minf_out == (float)nearest, "glGetTexParameterfv returns GL_NEAREST");
+      float w_out = -1.0f;
+      gettexlpfv(texture_2d, 0, 0x1000u, &w_out);
+      CHECK(w_out >= 0.0f, "glGetTexLevelParameterfv returns width");
+    }
+
     mkcur(nullptr, nullptr);
     delctx(ctx);
   }
