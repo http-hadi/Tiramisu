@@ -4762,7 +4762,7 @@ static int special_import(x86_context* ctx, const char* module, const char* symb
 }
 
 extern "C" void* trt_pe32_trap_host_fn(int index);
-extern "C" u32 trt_pe32_missing_import(void);
+extern "C" char trt_pe32_missing_import_marker;
 
 // Test/introspection hook: is this import __cdecl (caller cleans)?
 extern "C" int x86_is_cdecl(const char* module, const char* symbol) {
@@ -4784,7 +4784,7 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
     int cdecl_call = lookup_cdecl(module, symbol);
     int nargs = lookup_arg_count(module, symbol);
     void* fn = (trap_index >= 0) ? trt_pe32_trap_host_fn(trap_index) : nullptr;
-    const bool missing = fn == (void*)&trt_pe32_missing_import;
+    const bool missing = fn == &trt_pe32_missing_import_marker;
     if (missing) fn = nullptr;
 
     uint32_t result = 0;
