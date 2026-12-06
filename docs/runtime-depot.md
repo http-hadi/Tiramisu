@@ -7,6 +7,45 @@ binding decision when it sees the actual export and the current host. Delayed
 imports can be optional. Dependencies found with `LoadLibrary` at runtime may
 be absent from the static graph.
 
+## What happens when you press Play
+
+Tiramisu mounts the selected folder or disc and applies enabled game overrides.
+The synthesizer reads the executable the loader will use, including the
+architecture, normal imports, reachable DLLs and delay imports. An explicit
+Steam AppID selects the matching record in `data/game-needs.json`. Installs
+without an AppID can match by title, alias or executable name. An unrecognized
+AppID keeps the observed PE profile without inheriting a different game’s notes.
+
+The catalog incorporates the Steam and Lutris research snapshot on Mineplex,
+with reviewed PCGamingWiki and SteamDB references. The generated table retains
+the links and presents recipe-derived runtime names and bridge hints alongside
+the detected imports. A Windows or Wine recipe can describe a different game
+build, and its runtime names alone do not establish a requirement for this
+install. The console consumes these records as data. It provisions only files
+listed in the hash-pinned runtime depot catalog.
+
+The launch report, preflight verdict and selected image’s import diagnostics
+are written under `LocalState/profiles/<title-key>/.tiramisu` during Play.
+This works for read-only installs and distinguishes the actual overlay
+executable from the base executable. The loader still uses the mounted game
+for its assets and keeps game-provided DLLs ahead of the depot.
+
+## Sources for on-demand provisioning
+
+After preparing the verified DirectX depot, upload it under
+`LocalState/runtime-depot-source`, retaining its `x86` and `x64` subfolders.
+For a privately managed HTTPS copy of the same layout, put the base URL on the
+first line of `LocalState/runtime-depot-source.txt`. A launch without a
+configured HTTPS source still works with local staged and cached files.
+
+The launch worker checks startup imports first, then delay imports and
+cataloged runtime hints. It fetches only missing catalog entries and verifies
+the DLL format, architecture and pinned SHA-256 digest before atomically
+publishing each file in `LocalState/runtime-depot`. HTTPS requests have a
+shared seven-second deadline and reject redirects. The actual loader also
+checks the file before mapping it. The report distinguishes a verified depot
+entry from one that still needs staging.
+
 Build the existing offline tools with `tools/build-test.sh`, then export the
 registry for the build you are testing.
 

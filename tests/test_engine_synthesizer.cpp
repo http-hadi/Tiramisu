@@ -1458,7 +1458,7 @@ int main() {
     std::filesystem::create_directories(overlay);
     std::filesystem::create_directories(reports);
     const auto altered = overlay + "/Engine.exe";
-    make_pe_with_imports(altered, 0x10b, {"d3dcompiler_42.dll", "opengl32.dll"});
+    make_pe_with_imports(altered, 0x10b, {"opengl32.dll", "d3dcompiler_42.dll"});
     trt_mounted_launch launch{
         "Mounted title", root.c_str(), "bin/Engine.exe", altered.c_str(),
         reports.c_str(), 3146520, false,
