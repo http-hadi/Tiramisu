@@ -12,6 +12,8 @@
 #include "trt.h"
 #include "thunk.h"
 #include "dynamic_api.h"
+#include "apiset.h"
+#include "images.h"
 #include "bridge_d3d.h"
 #include "bridge_d3d12.h"
 #include "bridge_d3d9.h"
@@ -281,12 +283,27 @@ bool write_profile_json(const std::string& base_dir,
     fprintf(pf, "  \"dependencies\": [");
     bool first = true;
     for (const auto& dependency : p->dependencies) {
+      const char* contract = trt_apiset_target(dependency.module.c_str());
+      const char* target = contract ? contract : dependency.module.c_str();
+      const char* provider = "runtime_resolution";
+      if (dependency.probe == trt_import_probe::bundled) provider = "bundled_candidate";
+      else if (trt_runtime_depot_has_source(target)) provider = "directx_june_2010";
+      else {
+        switch (trt_module_catalog_route(target)) {
+          case TRT_ROUTE_BUILTIN: provider = "bridge_candidate"; break;
+          case TRT_ROUTE_SYSTEM: provider = "host_candidate"; break;
+          case TRT_ROUTE_STUB: provider = "placeholder"; break;
+          default: break;
+        }
+      }
       fprintf(pf, "%s\n    {\"requester\":\"%s\",\"module\":\"%s\","
-                  "\"candidate\":\"%s\",\"startup\":%s,\"probe\":\"%s\"}",
+                  "\"candidate\":\"%s\",\"startup\":%s,\"probe\":\"%s\","
+                  "\"provider\":\"%s\",\"api_set_target\":\"%s\"}",
               first ? "" : ",", json_escape(dependency.requester).c_str(),
               json_escape(dependency.module).c_str(),
               json_escape(dependency.candidate).c_str(),
-              dependency.startup ? "true" : "false", import_probe_name(dependency.probe));
+              dependency.startup ? "true" : "false", import_probe_name(dependency.probe),
+              provider, contract ? contract : "");
       first = false;
     }
     fprintf(pf, "%s],\n  \"dependency_edges_omitted\": %zu,\n",
@@ -1997,6 +2014,13 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
         m.find("battleye") != std::string::npos ||
         m.find("beclient") != std::string::npos) {
       ac.push_back(m);
+    }
+    if (trt_runtime_depot_has_source(m.c_str()) && !on_disk(m)) {
+      char path[1024];
+      if (trt_runtime_find_depot_dll(m.c_str(), path, sizeof(path)) == 0)
+        note(m + " has a DirectX June 2010 depot candidate for this architecture");
+      else
+        note(m + " can be supplied by the DirectX June 2010 runtime depot");
     }
     if (trt_module_route(m.c_str()) != TRT_ROUTE_STUB) continue;
     if (on_disk(m)) continue;  // the game's own binary, never a stub

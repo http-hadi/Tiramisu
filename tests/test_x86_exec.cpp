@@ -24,6 +24,7 @@ extern "C" int x86_arg_count(const char* module, const char* symbol);
 extern "C" int trt_pe32_is_trap(uint32_t guest_va);
 extern "C" uint32_t trt_pe32_bind_dynamic(const char* module, const char* symbol,
                                           uint32_t ordinal, void* host_fn);
+extern "C" uint32_t trt_pe32_missing_import(void);
 extern "C" void x86_set_hotloop_limit(uint64_t limit);
 
 static void put_cstr(x86_context* ctx, uint32_t addr, const char* s) {
@@ -462,6 +463,21 @@ int main() {
         uint32_t miss = x86_dispatch_import(&ctx, -1, "kernel32", "GetProcAddress",
                                             &nargs, &cdecl_call);
         CHECK(miss == 0, "an unresolved symbol returns 0 (no fake pointer)");
+
+        const uint32_t blocked = trt_pe32_bind_dynamic("test_missing.dll", "Unimplemented", 0,
+                                    (void*)&trt_pe32_missing_import);
+        const int saved_running = ctx.running;
+        const auto saved_execution = ctx.execution;
+        const auto saved_regs = ctx.regs;
+        ctx.running = 1;
+        ctx.regs.eip = blocked;
+        x86_step(&ctx);
+        CHECK(!ctx.running && ctx.execution == X86_EXEC_UNHANDLED_TRAP &&
+                  ctx.regs.eip == blocked && ctx.regs.esp == saved_regs.esp,
+              "reaching a missing PE32 import stops without guessing stack cleanup");
+        ctx.running = saved_running;
+        ctx.execution = saved_execution;
+        ctx.regs = saved_regs;
     }
 
     printf("== guest arena allocator (32-bit heap) ==\n");

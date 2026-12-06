@@ -237,6 +237,8 @@ typedef struct trt_named_fn {
 void trt_module_register(const char* name, trt_route route,
                           const trt_named_fn* fns, int fn_count);
 trt_route trt_module_route(const char* name);
+// Built-in registry lookup without reading per-title shims or loading DLLs.
+trt_route trt_module_catalog_route(const char* name);
 // Override the implementation class of an already-registered symbol.
 // Bridges call this at boot for functions whose behavior is recorded or
 // named-silent. Returns 1 when the symbol was found and marked.

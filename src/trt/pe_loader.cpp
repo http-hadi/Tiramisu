@@ -491,6 +491,7 @@ struct pe32_trap_binding {
   int is_delay;      // 1 = delay-import binding (fail-visible at load)
 };
 static std::vector<pe32_trap_binding> g_pe32_traps;
+extern "C" u32 trt_pe32_missing_import(void);
 
 static bool pe32_mod_ieq(const char* a, const char* b) {
   while (*a && *b) {
@@ -512,12 +513,14 @@ static int pe32_trap_alloc(const char* module, const char* symbol, u16 ordinal,
   for (auto& t : g_pe32_traps) {
     if (!pe32_mod_ieq(t.module, module)) continue;
     if (symbol && t.symbol[0] && strcmp(t.symbol, symbol) == 0) {
-      if (!t.host_fn && host_fn) t.host_fn = host_fn;  // upgrade delay stub
+      if ((!t.host_fn || t.host_fn == (void*)&trt_pe32_missing_import) && host_fn)
+        t.host_fn = host_fn;
       *out_trap = t.trap_va;
       return 0;
     }
     if (!symbol && !t.symbol[0] && t.ordinal == ordinal) {
-      if (!t.host_fn && host_fn) t.host_fn = host_fn;
+      if ((!t.host_fn || t.host_fn == (void*)&trt_pe32_missing_import) && host_fn)
+        t.host_fn = host_fn;
       *out_trap = t.trap_va;
       return 0;
     }
@@ -559,10 +562,8 @@ static int pe32_bind_value(void* host_fn, const char* module,
   return 0;
 }
 
-// Blanket-0 stub for an import the bridge surface does not implement yet.
-// Binding it keeps the image mappable so the boot ladder can name the next
-// real gap, instead of refusing to load the whole executable. Every use is
-// logged by name at load time (never a silent fake success).
+// Marker for a missing import. Keep the PE mappable for unused imports, and
+// distinguish an actual call from a bridge that legitimately returns zero.
 extern "C" u32 trt_pe32_missing_import(void) { return 0; }
 
 extern "C" int trt_pe32_trap_count(void) {
@@ -1471,7 +1472,7 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
           // guest reaches its own code and the ladder names the next blocker.
           char line[256];
           snprintf(line, sizeof(line),
-                   "trt: PE32 import %s!%s is a NAMED GAP (bound to a 0-returning stub)",
+                   "trt: PE32 import %s!%s is a NAMED GAP (guarded if reached)",
                    mod_name, sym_name ? sym_name : "#ordinal");
           logf_be(be, line);
           fn = (void*)&trt_pe32_missing_import;

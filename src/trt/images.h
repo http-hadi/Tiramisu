@@ -18,6 +18,11 @@ extern "C" {
 // The runtime context: backend, resolver, and where the game's own DLLs
 // live on the host filesystem.
 void trt_runtime_init(const trt_backend* be, const char* search_dir);
+// Set by the host before mapping the main image. Resolve cataloged guest
+// DLLs from <host_dir>/x86 or <host_dir>/x64 after normal guest locations.
+void trt_runtime_set_depot(const char* host_dir, u16 guest_machine);
+int trt_runtime_depot_has_source(const char* module);
+int trt_runtime_find_depot_dll(const char* module, char* out, size_t cap);
 // Secondary game DLL directory when the executable lives below the mount root.
 void trt_runtime_set_content_root(const char* host_dir);
 // The equivalent lookup for a mounted image. Materializes a requested root DLL.

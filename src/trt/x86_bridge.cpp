@@ -4674,6 +4674,7 @@ static int special_import(x86_context* ctx, const char* module, const char* symb
 }
 
 extern "C" void* trt_pe32_trap_host_fn(int index);
+extern "C" u32 trt_pe32_missing_import(void);
 
 // Test/introspection hook: is this import __cdecl (caller cleans)?
 extern "C" int x86_is_cdecl(const char* module, const char* symbol) {
@@ -4694,6 +4695,24 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
 
     int cdecl_call = lookup_cdecl(module, symbol);
     int nargs = lookup_arg_count(module, symbol);
+    void* fn = (trap_index >= 0) ? trt_pe32_trap_host_fn(trap_index) : nullptr;
+    const bool missing = fn == (void*)&trt_pe32_missing_import;
+    if (missing) fn = nullptr;
+
+    uint32_t result = 0;
+    const bool handled = special_import(ctx, module, symbol, args, &result) != 0;
+    if (missing && !handled) {
+        // A guessed return or stdcall cleanup can leave a corrupt guest stack.
+        char buf[256];
+        snprintf(buf, sizeof(buf), "x86_bridge: reached unresolved import %s!%s; guest stopped",
+                 module, symbol && symbol[0] ? symbol : "#ordinal");
+        if (ctx->log) ctx->log(buf);
+        *out_nargs = 0;
+        *out_cdecl = 0;
+        ctx->running = 0;
+        ctx->execution = X86_EXEC_UNHANDLED_TRAP;
+        return 0;
+    }
     if (nargs < 0) {
         nargs = trt_dynamic_deduce_arg_count(module, symbol);
         char buf[256];
@@ -4703,14 +4722,12 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
         if (ctx->log) ctx->log(buf);
     }
 
-    uint32_t result = 0;
-    if (special_import(ctx, module, symbol, args, &result)) {
+    if (handled) {
         *out_nargs = nargs;
         *out_cdecl = cdecl_call;
         return result;
     }
 
-    void* fn = (trap_index >= 0) ? trt_pe32_trap_host_fn(trap_index) : nullptr;
     if (!fn && symbol && symbol[0]) fn = trt_resolve_symbol(module, symbol);
     if (fn && ((symbol && symbol[0] == '?') ||
                mod_eq(module, "msvcr100") ||

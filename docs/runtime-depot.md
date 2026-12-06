@@ -1,0 +1,70 @@
+# Compatibility catalog and runtime depot
+
+The engine synthesizer follows a game's ordinary imports and reachable delay
+imports. `.tiramisu/profile.json` records each dependency's requester, candidate
+DLL, architecture check, API Set target and provider hint. The loader makes the
+binding decision when it sees the actual export and the current host. Delayed
+imports can be optional. Dependencies found with `LoadLibrary` at runtime may
+be absent from the static graph.
+
+Build the existing offline tools with `tools/build-test.sh`, then export the
+registry for the build you are testing.
+
+```sh
+tests/out/pc2xb --catalog > compatibility-catalog.tsv
+```
+
+The catalog lists bridge exports, candidate host exports, implementation
+classifications and the x86 stack slots and cleanup convention recorded in the
+dispatcher. An implemented entry is a claim from the code. Windows behavior,
+graphics support, COM interfaces and game compatibility need their own tests.
+Native PE32 and PE64 DLLs use the guest ABI of their own image.
+
+## Prepare the DirectX runtime depot
+
+On a PC with Python 3.11 or newer and `cabextract`, run this command. Use
+`--archive` to supply a copy of the Microsoft download you already have.
+
+```sh
+python3 tools/stage-runtime-depot.py runtime-depot
+```
+
+The tool downloads Microsoft's June 2010 DirectX redistributable, checks its
+SHA-256 digest, extracts selected CAB contents without running the installer,
+then validates each resulting DLL. The initial catalog covers
+`d3dcompiler_42.dll`, `d3dx10_40.dll`, `d3dx10_41.dll`, `d3dx10_42.dll` and
+`d3dx11_42.dll`, with both x86 and x64 builds.
+[Microsoft DirectX redistributable](https://www.microsoft.com/en-us/download/details.aspx?id=8109)
+
+Upload the resulting directory to the Tiramisu package's `LocalState` using
+Xbox Device Portal. The resulting paths are `LocalState/runtime-depot/x86`
+and `LocalState/runtime-depot/x64`. Tiramisu then selects the appropriate DLL
+automatically when a game requires it. Use the executable's architecture,
+even when the console CPU is x64. The game directory and existing built-in
+routes have priority. The loader verifies the selected depot binary's PE
+header, DLL flag and pinned hash before mapping it. Native dependencies loaded
+for an x86 or x64 process must match that process's machine type.
+
+At launch, the preflight notes which known modules can come from the depot.
+`tiramisu.log` records a supplied DLL, a checksum rejection or a machine
+mismatch. An unresolved regular PE32 import can remain unused. If the guest
+calls it and the x86 dispatcher has no implementation, the runtime stops the
+guest at the import and reports the module and symbol.
+
+Add future depot providers through a reviewed source with versioned package
+and file digests and separate x86 and x64 validation. Add missing Win32,
+DirectX, and middleware behavior to the engine registry and regression suite.
+Service availability, host GPU functionality, Windows drivers and application
+isolation require platform support beyond a DLL catalog.
+
+## Validation
+
+The offline build exported 7,510 catalog rows and passed the synthesizer,
+x86 execution, PE32 loading and ABI conformance suites. The loader mapped the
+ten official DLLs and resolved a named export from each, with guest
+initialization disabled. A one-minute soak repeated that check 368 times, for
+3,680 successful DLL loads and export resolutions.
+Tests cover a wrong-architecture guest DLL, a same-architecture depot DLL
+with an unexpected checksum, guest DLL precedence, and an unresolved x86
+call leaving the guest stack untouched. The staging tool also rejected a
+same-size input with the wrong archive digest and left the output unpublished.

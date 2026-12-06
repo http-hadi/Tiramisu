@@ -1062,6 +1062,59 @@ int main() {
           "preflight persists dependency evidence in the launch profile");
   }
 
+  printf("== Runtime depot source and architecture isolation ==\n");
+  {
+    char directory[] = "tests/out/test_runtime_depot_XXXXXX";
+    CHECK(mkdtemp(directory), "created isolated runtime depot fixture");
+    const std::string root = directory, depot = root + "/depot", game = root + "/game";
+    std::filesystem::create_directories(depot + "/x86");
+    std::filesystem::create_directories(depot + "/x64");
+    std::filesystem::create_directory(game);
+    const std::string module = "d3dcompiler_42.dll";
+    make_fake_pe(depot + "/x86/" + module, TRT_PE_OPT32_MAGIC);
+    make_fake_pe(depot + "/x64/" + module, TRT_PE_OPT64_MAGIC);
+    make_fake_pe(depot + "/x86/user32.dll", TRT_PE_OPT32_MAGIC);
+    make_fake_pe(game + "/Wrong.dll", TRT_PE_OPT64_MAGIC);
+    trt_runtime_init(&be, game.c_str());
+    trt_runtime_set_depot(depot.c_str(), TRT_PE_MACHINE_I386);
+    char path[1024];
+    CHECK(trt_runtime_find_dll("D3DCompiler_42", path, sizeof(path)) == 0 &&
+              path == depot + "/x86/" + module,
+          "PE32 resolves only its architecture's cataloged DLL");
+    CHECK(trt_runtime_find_dll("user32.dll", path, sizeof(path)) != 0 &&
+              trt_runtime_find_dll("../x86/d3dcompiler_42.dll", path, sizeof(path)) != 0,
+          "depot refuses an uncataloged module or path-qualified request");
+    CHECK(!trt_load_pe((game + "/Wrong.dll").c_str(), "Wrong.dll", 0),
+          "the active PE32 process refuses a PE64 dependency");
+    const std::string fake = depot + "/x86/" + module;
+    {
+      std::fstream dll(fake, std::ios::binary | std::ios::in | std::ios::out);
+      dll.seekp(0x80 + 23);
+      dll.put(0x20);  // Mark the correct architecture fixture as a DLL.
+    }
+    CHECK(!trt_load_pe(fake.c_str(), module.c_str(), 0),
+          "a correctly named and shaped DLL with an unexpected digest cannot load");
+    trt_runtime_set_depot(depot.c_str(), TRT_PE_MACHINE_X64);
+    CHECK(trt_runtime_find_dll(module.c_str(), path, sizeof(path)) == 0 &&
+              path == depot + "/x64/" + module,
+          "PE64 selects the x64 DLL");
+    make_fake_pe(game + "/" + module, TRT_PE_OPT64_MAGIC);
+    CHECK(trt_runtime_find_dll(module.c_str(), path, sizeof(path)) == 0 &&
+              path == game + "/" + module,
+          "the game-supplied DLL takes precedence over a depot copy");
+    make_pe_with_imports(game + "/Game.exe", 0x20b, {"d3dx10_42.dll"});
+    trt_engine_profile profile;
+    CHECK(trt_synthesize_engine(game.c_str(), "Game.exe", &profile),
+          "the synthesizer accepts the cataloged runtime dependency");
+    std::ifstream plan(game + "/.tiramisu/profile.json");
+    const std::string json((std::istreambuf_iterator<char>(plan)), {});
+    CHECK(json.find("\"provider\":\"directx_june_2010\"") != std::string::npos,
+          "the dependency report names the exact redistributable source");
+    trt_runtime_init(&be, nullptr);
+    CHECK(trt_runtime_find_dll(module.c_str(), path, sizeof(path)) != 0,
+          "runtime reinitialization clears the previous title's depot and architecture");
+  }
+
   printf("== 20. Comprehensive Engine Profiles & Title Tweaks ==\n");
   {
     // A. TPM Base Services (tbs.dll) & Crash Reporter dynamic deductions

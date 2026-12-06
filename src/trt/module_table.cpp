@@ -832,6 +832,10 @@ int trt_module_export_at(int index, char* module, int module_cap, char* symbol,
 
 trt_route trt_module_route(const char* name) {
   load_shims_if_needed();
+  return trt_module_catalog_route(name);
+}
+
+trt_route trt_module_catalog_route(const char* name) {
   const int mi = find_module(name);
   return mi < 0 ? TRT_ROUTE_MISSING : g_modules[mi].route;
 }

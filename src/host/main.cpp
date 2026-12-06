@@ -2042,16 +2042,26 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     longan::log_line(xl_msg);
   }
   // This is the click-to-play provisioning point: the profile above is
-  // translated into registered graphics/audio/middleware bridges and a
-  // fail-visible stub for every imported module the catalog does not know.
-  // It runs before trt_runtime_init/guest mapping, so the first import bind
-  // already sees the synthesized surface.
+  // translated into registered graphics/audio/middleware bridges. Runtime
+  // search paths are installed before preflight and the first import bind.
   char status_synth[256];
   snprintf(status_synth, sizeof(status_synth), "Provisioning: %s (%s / %s)",
            name.c_str(), trt_graphics_api_name(synth_prof.preferred_gfx),
            trt_audio_middleware_name(synth_prof.preferred_audio));
   set_guest_status(status_synth);
   trt_autonomous_provision_runtime(&be, &synth_prof);
+
+  const size_t exe_sl = exe_path.find_last_of("/\\");
+  const std::string exe_dir =
+      (exe_sl == std::string::npos) ? game_dir : exe_path.substr(0, exe_sl);
+  trt_runtime_init(&be, exe_dir.c_str());
+  if (image_mounted)
+    trt_runtime_set_content_image_drive(guest_exe.front());
+  else if (_stricmp(exe_dir.c_str(), game_dir.c_str()) != 0)
+    trt_runtime_set_content_root(game_dir.c_str());
+  trt_runtime_set_depot((g_local_state + "\\runtime-depot").c_str(),
+      synth_prof.is_pe32 ? TRT_PE_MACHINE_I386 : (synth_prof.is_pe64 ? TRT_PE_MACHINE_X64 : 0));
+  trt_resolver* runtime_rs = trt_runtime_resolver();
 
   // Launch preflight: resolve the profile just provisioned against what this
   // host can actually do, so the wall is named once here instead of surfacing
@@ -2080,18 +2090,6 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     }
     set_guest_status(pl);
   }
-
-  const size_t exe_sl = exe_path.find_last_of("/\\");
-  const std::string exe_dir =
-      (exe_sl == std::string::npos) ? game_dir : exe_path.substr(0, exe_sl);
-  // the runtime knows where the game's own DLLs live, and resolves imports
-  // through the guest-image registry (a game's own DLLs beat the system's)
-  trt_runtime_init(&be, exe_dir.c_str());
-  if (image_mounted)
-    trt_runtime_set_content_image_drive(guest_exe.front());
-  else if (_stricmp(exe_dir.c_str(), game_dir.c_str()) != 0)
-    trt_runtime_set_content_root(game_dir.c_str());
-  trt_resolver* runtime_rs = trt_runtime_resolver();
 
   bool is_managed = synth_prof.is_managed;
   if (!is_managed) {
@@ -2315,8 +2313,13 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
 #endif
     if (rc != X86_EXEC_OK) {
       r.map_rc = TRT_ERR_PE32_EXECUTION;
-      snprintf(r.detail, sizeof(r.detail), "x86 stopped with status %d at EIP %08X",
-               rc, xctx.regs.eip);
+      const char* import = x86_last_import_name();
+      if (rc == X86_EXEC_UNHANDLED_TRAP && import[0])
+        snprintf(r.detail, sizeof(r.detail), "x86 could not call %.112s (EIP %08X)",
+                 import, xctx.regs.eip);
+      else
+        snprintf(r.detail, sizeof(r.detail), "x86 stopped with status %d at EIP %08X",
+                 rc, xctx.regs.eip);
     } else {
       snprintf(r.detail, sizeof(r.detail), "x86 entry finished");
     }

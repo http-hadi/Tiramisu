@@ -6,7 +6,9 @@
 #include "thunk.h"
 #include "x86_32.h"
 #include "dynamic_api.h"
+#include "bridge_crypt32.h"
 
+#include <memory>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -60,6 +62,8 @@ trt_resolver g_rs;
 char g_search_dir[512] = "";
 char g_content_root[512] = "";
 char g_content_image_drive = 0;
+char g_depot_dir[512] = "";
+u16 g_guest_machine = 0;
 char g_set_dll_dir[512] = "";
 struct extra_dll_dir {
   char path[512];
@@ -116,16 +120,18 @@ const char* base_name(const char* path) {
   return base;
 }
 
-u8* read_whole_file(const char* path, size_t* size) {
+u8* read_whole_file(const char* path, size_t* size, size_t max_size) {
   FILE* f = fopen(path, "rb");
   if (!f) return nullptr;
   fseek(f, 0, SEEK_END);
   const long n = ftell(f);
   fseek(f, 0, SEEK_SET);
-  if (n <= 0) { fclose(f); return nullptr; }
+  if (n <= 0 || size_t(n) > max_size) { fclose(f); return nullptr; }
   u8* buf = (u8*)malloc((size_t)n);
+  if (!buf) { fclose(f); return nullptr; }
   const size_t got = fread(buf, 1, (size_t)n, f);
   fclose(f);
+  if (got != size_t(n)) { free(buf); return nullptr; }
   *size = got;
   return buf;
 }
@@ -178,6 +184,75 @@ bool probe_dll_in_dir(const char* dir, const char* rel_or_name,
   return false;
 }
 
+struct depot_module {
+  const char* stem;
+  const char* filename;
+  const char* x86_hash;
+  const char* x64_hash;
+};
+
+const depot_module* lookup_depot_module(const char* module) {
+  if (!module) return nullptr;
+  static constexpr depot_module entries[] = {
+#define TRT_DEPOT_MODULE(name, cab, x86, x64) {name, name ".dll", x86, x64},
+#include "runtime_depot_modules.inc"
+#undef TRT_DEPOT_MODULE
+  };
+  for (const auto& entry : entries) {
+    if (ieq(module, entry.stem) || ieq(module, entry.filename)) return &entry;
+  }
+  return nullptr;
+}
+
+const char* depot_arch() {
+  switch (g_guest_machine) {
+    case TRT_PE_MACHINE_I386: return "x86";
+    case TRT_PE_MACHINE_X64: return "x64";
+    default: return nullptr;
+  }
+}
+
+// Decode the fixed COFF and optional-header fields without reading past EOF.
+u16 dll_machine(const u8* file, size_t size, bool require_dll) {
+  if (size < 64 || file[0] != 'M' || file[1] != 'Z') return 0;
+  const u32 offset = u32(file[60]) | (u32(file[61]) << 8) |
+                     (u32(file[62]) << 16) | (u32(file[63]) << 24);
+  if (offset < 64 || offset > size - 26 || memcmp(file + offset, "PE\0\0", 4))
+    return 0;
+  const auto* coff = file + offset + 4;
+  if (require_dll && !(coff[19] & 0x20)) return 0;
+  const u16 machine = u16(coff[0] | (coff[1] << 8));
+  const u16 magic = u16(coff[20] | (coff[21] << 8));
+  if ((machine == TRT_PE_MACHINE_I386 && magic == TRT_PE_OPT32_MAGIC) ||
+      (machine == TRT_PE_MACHINE_X64 && magic == TRT_PE_OPT64_MAGIC)) return machine;
+  return 0;
+}
+
+const depot_module* depot_image_at_path(const char* path, const char* module) {
+  const auto* arch = depot_arch();
+  const auto* entry = lookup_depot_module(module);
+  char subdir[sizeof(g_depot_dir) + 8], expected[1024];
+  if (arch && entry && join_dir_and_name(g_depot_dir, arch, subdir, sizeof(subdir)) &&
+      join_dir_and_name(subdir, entry->filename, expected, sizeof(expected)) &&
+      path_ieq(path, expected)) return entry;
+  return nullptr;
+}
+
+bool depot_hash_matches(const depot_module& entry, const u8* file, size_t size) {
+  trt_hash_ctx ctx;
+  u8 hash[32];
+  trt_hash_init(&ctx, TRT_HASH_SHA256);
+  trt_hash_update(&ctx, file, u32(size));
+  trt_hash_final(&ctx, hash);
+  constexpr char hex[] = "0123456789abcdef";
+  const char* expected = g_guest_machine == TRT_PE_MACHINE_I386 ? entry.x86_hash : entry.x64_hash;
+  for (size_t i = 0; i < sizeof(hash); ++i) {
+    if (expected[i * 2] != hex[hash[i] >> 4] || expected[i * 2 + 1] != hex[hash[i] & 15])
+      return false;
+  }
+  return true;
+}
+
 struct LoadDirGuard {
   bool pushed = false;
   explicit LoadDirGuard(const char* host_path) {
@@ -212,11 +287,32 @@ void trt_runtime_init(const trt_backend* be, const char* search_dir) {
   else g_search_dir[0] = 0;
   g_content_root[0] = 0;
   g_content_image_drive = 0;
+  g_depot_dir[0] = 0;
+  g_guest_machine = 0;
   g_set_dll_dir[0] = 0;
   memset(g_extra_dll_dirs, 0, sizeof(g_extra_dll_dirs));
   g_load_dir_depth = 0;
   g_rs.user = nullptr;
   g_rs.resolve = &trt_resolve_full;
+}
+
+void trt_runtime_set_depot(const char* host_dir, u16 guest_machine) {
+  g_guest_machine = guest_machine;
+  const int n = snprintf(g_depot_dir, sizeof(g_depot_dir), "%s", host_dir ? host_dir : "");
+  if (n < 0 || size_t(n) >= sizeof(g_depot_dir)) g_depot_dir[0] = 0;
+}
+
+int trt_runtime_depot_has_source(const char* module) { return lookup_depot_module(module) != nullptr; }
+
+int trt_runtime_find_depot_dll(const char* module, char* out, size_t cap) {
+  const auto* entry = lookup_depot_module(module);
+  const auto* arch = depot_arch();
+  if (!out || !entry || !arch || trt_module_catalog_route(entry->filename) == TRT_ROUTE_BUILTIN)
+    return -1;
+  char subdir[sizeof(g_depot_dir) + 8];
+  if (!join_dir_and_name(g_depot_dir, arch, subdir, sizeof(subdir)) ||
+      !join_dir_and_name(subdir, entry->filename, out, cap)) return -1;
+  return probe_file_exists(out) ? 0 : -1;
 }
 
 void trt_runtime_set_content_root(const char* host_dir) {
@@ -296,7 +392,7 @@ int trt_runtime_find_dll(const char* name_or_rel, char* out, size_t cap) {
         trt_vfs_image_materialize_utf8(guest_path, out, cap, &is_dir) == 0 &&
         !is_dir) return 0;
   }
-  return -1;
+  return trt_runtime_find_depot_dll(name_or_rel, out, cap);
 }
 
 const trt_backend* trt_runtime_backend(void) { return g_be; }
@@ -668,12 +764,25 @@ static trt_image* stage_dll(dll_load_graph& graph, const char* path,
     return nullptr;
   }
 
+  const auto* from_depot = depot_image_at_path(path, name);
   size_t size = 0;
-  u8* file = read_whole_file(path, &size);
+  const size_t max_file_size = from_depot ? 16 * 1024 * 1024 : SIZE_MAX;
+  std::unique_ptr<u8, decltype(&free)> file(read_whole_file(path, &size, max_file_size), &free);
   if (!file) {
     char line[320];
     snprintf(line, sizeof(line), "trt: cannot read %s", path);
     trt_core_log(line);
+    return nullptr;
+  }
+  if (g_guest_machine && dll_machine(file.get(), size, from_depot != nullptr) != g_guest_machine) {
+    char line[224];
+    snprintf(line, sizeof(line), "trt: guest DLL %s is invalid or does not match the process architecture (expected 0x%04x)",
+             name, unsigned(g_guest_machine));
+    trt_core_log(line);
+    return nullptr;
+  }
+  if (from_depot && !depot_hash_matches(*from_depot, file.get(), size)) {
+    trt_core_log((std::string("trt: runtime depot checksum mismatch for ") + name).c_str());
     return nullptr;
   }
 
@@ -682,12 +791,13 @@ static trt_image* stage_dll(dll_load_graph& graph, const char* path,
   const size_t slot = graph.dlls.size();
   const size_t order_start = graph.load_order.size();
   auto& pending = graph.dlls.emplace_back(staged_dll{name, path, run_entry});
-  LoadDirGuard dir_guard(path);
+  // Each depot dependency must pass the catalog lookup independently.
+  LoadDirGuard dir_guard(from_depot ? nullptr : path);
   ++g_load_depth;
-  const int rc = trt_map_pe_for_dll(g_be, &g_rs, file, size, &pending.image,
+  const int rc = trt_map_pe_for_dll(g_be, &g_rs, file.get(), size, &pending.image,
                                    &pending.exports);
   --g_load_depth;
-  free(file);
+  file.reset();
   if (rc != TRT_OK || !pending.image || graph.failed_cycle) {
     discard_staged_dlls(graph, slot, order_start);
     char line[320];
@@ -696,6 +806,7 @@ static trt_image* stage_dll(dll_load_graph& graph, const char* path,
     trt_core_log(line);
     return nullptr;
   }
+  if (from_depot) trt_core_log((std::string("trt: runtime depot supplied ") + name).c_str());
   graph.load_order.push_back(slot);
   return pending.image;
 }
