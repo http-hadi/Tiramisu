@@ -1208,6 +1208,7 @@ int trt_bridge_register_d3dx9(void) {
       {"D3DXSaveSurfaceToFileA", (void*)&dx9_stub_e_notimpl},
       {"D3DXGetShaderConstantTable", (void*)&dx9_stub_e_notimpl},
       {"D3DXCreateFontW", (void*)&dx9_stub_e_notimpl},
+      {"D3DXCreateFontA", (void*)&dx9_stub_e_notimpl},
   };
   trt_module_register("d3dx9_31.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

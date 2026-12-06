@@ -679,6 +679,7 @@ static void test_game_api_resolutions() {
       {"d3dx9_43.dll", "D3DXSaveSurfaceToFileA"},
       {"d3dx9_43.dll", "D3DXGetShaderConstantTable"},
       {"d3dx9_43.dll", "D3DXCreateFontW"},
+      {"d3dx9_42.dll", "D3DXCreateFontA"},
       {"gdiplus.dll", "GdipGetGenericFontFamilySansSerif"},
       {"gdiplus.dll", "GdipStringFormatGetGenericTypographic"},
       {"gdiplus.dll", "GdipSetStringFormatLineAlign"},
