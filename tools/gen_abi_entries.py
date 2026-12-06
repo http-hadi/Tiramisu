@@ -309,6 +309,10 @@ PINNED: dict[str, tuple[str, int, int, str]] = {
         "stdcall", 2, 0, "Microsoft Windows SDK gdiplusflat.h (format, alignment)"),
     "GdipStringFormatGetGenericTypographic": (
         "stdcall", 1, 0, "Microsoft Windows SDK gdiplusflat.h (format output)"),
+    "OleUIPromtUserA": (
+        "cdecl", 2, 0, "Microsoft Windows SDK oledlg.h (varargs prompt dialog; the SDK misspelling of OleUIPromptUserA, exported by oledlg.dll)"),
+    "OleUIPromtUserW": (
+        "cdecl", 2, 0, "Microsoft Windows SDK oledlg.h (varargs prompt dialog; the SDK misspelling of OleUIPromptUserW, exported by oledlg.dll)"),
     "D3DX11CreateShaderResourceViewFromFileA": (
         "stdcall", 6, 0,
         "learn.microsoft.com/windows/win32/direct3d11/"
