@@ -1,4 +1,5 @@
 #include "../src/host/dashboard_motion_editor.h"
+#include "../src/host/dashboard_dissolve.h"
 #include "../src/host/dashboard_motion_flow.h"
 #include "../src/host/dashboard_frame.h"
 #include "../src/host/dashboard_presentation.h"
@@ -42,6 +43,21 @@ int main() {
   static_assert(dashboard_active_input(true, false, false) == dashboard_input::controller);
   static_assert(dashboard_active_input(false, true, false) == dashboard_input::none);
   static_assert(dashboard_active_input(false, false, true) == dashboard_input::keyboard_mouse);
+
+  constexpr uint32_t ink = 0xff141318u;
+  constexpr auto atlas = dissolve_atlas(ink);
+  constexpr unsigned tiles = dissolve_columns * dissolve_rows;
+  assert(dissolve_frame(-1.0f) == 0 && dissolve_frame(0.0f) == 0);
+  assert(dissolve_frame(dissolve_duration) == dissolve_frames);
+  assert(dissolve_frame(1.0f) == dissolve_frames);
+  for (unsigned frame = 0; frame < dissolve_frames; ++frame) {
+    const float progress = static_cast<float>(frame) / dissolve_frames;
+    assert(dissolve_frame((frame + 0.5f) * dissolve_duration / dissolve_frames) == frame);
+    for (unsigned tile = 0; tile < tiles; ++tile) {
+      const auto rank = (uint32_t(tile + 1) * 2654435761u) >> 24;
+      assert(atlas[frame * tiles + tile] == (rank / 256.0f >= progress ? ink : 0));
+    }
+  }
 
   dashboard_background_clock cadence;
   int updates = 0;

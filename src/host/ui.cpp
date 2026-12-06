@@ -2,6 +2,7 @@
 // Native Direct2D / DirectWrite implementation of the Tiramisu Xbox Series X|S
 // Tiramisu dashboard, controllers, settings, and in-game overlays.
 #include "ui.h"
+#include "dashboard_dissolve.h"
 #include "dashboard_motion_editor.h"
 #include "dashboard_text.h"
 #include "console_detect.h"
@@ -135,6 +136,7 @@ IDWriteTextFormat* g_f_btn = nullptr;     // 12.5pt Bold centered
 
 // The top-right logo and game artwork use device-owned bitmaps.
 ID2D1Bitmap* g_logo_bmp = nullptr;
+winrt::com_ptr<ID2D1Bitmap> g_dissolve_atlas;
 struct gpu_cover {
   ID2D1Bitmap* bmp = nullptr;
   uint64_t version = 0;
@@ -4656,6 +4658,17 @@ int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
       D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
   g_ctx->CreateBitmap(D2D1::SizeU(k_mascot_w, k_mascot_h), k_mascot_bgra,
                       k_mascot_w * 4, logo_properties, &g_logo_bmp);
+  const auto ink = g_br_ink->GetColor();
+  const auto byte = [](float channel) { return static_cast<uint32_t>(channel * 255 + .5f); };
+  const uint32_t bgra = byte(ink.b * ink.a) | (byte(ink.g * ink.a) << 8) |
+                        (byte(ink.r * ink.a) << 16) | (byte(ink.a) << 24);
+  const auto atlas = motion::dissolve_atlas(bgra);
+  if (FAILED(g_ctx->CreateBitmap(
+          D2D1::SizeU(motion::dissolve_columns, motion::dissolve_rows * motion::dissolve_frames),
+          atlas.data(), motion::dissolve_columns * sizeof(uint32_t), logo_properties,
+          g_dissolve_atlas.put()))) {
+    log_line("dashboard: pixel transition texture unavailable");
+  }
   return S_OK;
 }
 
@@ -4682,6 +4695,7 @@ void ui_shutdown() {
   g_boot_frame_ver = 0;
   std::vector<uint8_t>().swap(g_boot_upload);
   rel(g_logo_bmp);
+  g_dissolve_atlas = nullptr;
   g_dashboard_text.clear();
   g_specular_rim = g_cover_scrim = g_ambient_scrim = nullptr;
   g_wifi_arcs = nullptr;

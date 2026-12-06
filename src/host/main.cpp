@@ -2761,6 +2761,7 @@ static unsigned TRT_GUEST_ABI host_builtin_query_build(void) {
 struct tiramisu_host
     : implements<tiramisu_host, IFrameworkViewSource, IFrameworkView> {
   CoreWindow m_window{nullptr};
+  bool m_window_visible = true;
   longan::dashboard_shelf m_dashboard_shelf;
   longan::steam_dashboard m_steam_dashboard;
   // Rescan debounce (item 4): upload-driven rescans arrive in bursts (one
@@ -2970,6 +2971,15 @@ struct tiramisu_host
       longan::log_line(a.InputEnabled() ? "input: CoreWindow input enabled"
                                        : "input: CoreWindow input disabled");
     });
+    try {
+      m_visibility = window.VisibilityChanged(
+          [this](CoreWindow const&, VisibilityChangedEventArgs const& args) {
+            m_window_visible = args.Visible();
+          });
+      m_window_visible = window.Visible();
+    } catch (...) {
+      longan::log_line("dashboard: CoreWindow visibility unavailable");
+    }
     m_focus = window.Activated([](CoreWindow const&, WindowActivatedEventArgs const& a) {
       const bool focused = a.WindowActivationState() != CoreWindowActivationState::Deactivated;
       longan::log_line(focused ? "input: CoreWindow activated" : "input: CoreWindow deactivated");
@@ -4101,6 +4111,7 @@ struct tiramisu_host
     auto next_heartbeat = launcher_start;
     longan::dashboard_present_meter dashboard_presents;
     ULONGLONG next_dashboard_report = 0;
+    bool dashboard_drawing = true;
     g_boot_ms = (ULONGLONG)GetTickCount64();
     while (!g_shutdown.load()) {
       // Heartbeat (item 10): a line every 60 s so a wedged app is
@@ -5322,6 +5333,22 @@ struct tiramisu_host
                                       // swapchain_present: no extra sleep)
         continue;
       }
+      // A hidden CoreWindow cannot display launcher frames. Keep servicing LAN
+      // controls and CoreWindow events without waiting on the compositor.
+      if (!m_window_visible || FAILED(m_graphics_status)) {
+        if (dashboard_drawing) {
+          dashboard_presents.pause();
+          longan::swapchain_suspend_motion();
+          if (!m_window_visible) longan::log_line("dashboard: hidden, presentation paused");
+          dashboard_drawing = false;
+        }
+        Sleep(32);
+        continue;
+      }
+      if (!dashboard_drawing) {
+        dashboard_drawing = true;
+        longan::log_line("dashboard: visible, resuming presentation");
+      }
       longan::swapchain_restore_d3d11();
       longan::swapchain_restore_launcher_format();
 
@@ -5428,7 +5455,7 @@ struct tiramisu_host
   winrt::Windows::Devices::Input::MouseDevice m_mouse_device{nullptr};
   winrt::Windows::UI::Input::KeyboardDeliveryInterceptor m_keyboard_interceptor{nullptr};
   winrt::event_token m_kd{}, m_ku{}, m_cr{}, m_pp{}, m_pr{}, m_pm{}, m_pw{},
-      m_pe{}, m_mm{}, m_focus{}, m_input_enabled{}, m_ikd{}, m_iku{}, m_aka{};
+      m_pe{}, m_mm{}, m_focus{}, m_input_enabled{}, m_visibility{}, m_ikd{}, m_iku{}, m_aka{};
 };
 
 } // namespace

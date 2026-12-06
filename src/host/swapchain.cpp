@@ -1884,7 +1884,17 @@ bool swapchain_present() {
   const auto remaining = target - std::chrono::steady_clock::now();
   if (remaining > std::chrono::steady_clock::duration::zero())
     Sleep(static_cast<unsigned>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count()));
-  return g_swap->Present(vsync ? 1 : 0, 0) == S_OK;
+  const HRESULT result = g_swap->Present(vsync ? 1 : 0, 0);
+  static HRESULT reported = S_OK;
+  if (FAILED(result) && result != reported) {
+    char line[100];
+    snprintf(line, sizeof(line), "dashboard: DXGI Present failed (0x%08lx)",
+             static_cast<unsigned long>(result));
+    log_line(line);
+  }
+  reported = result;
+  if (result != S_OK) Sleep(16);
+  return result == S_OK;
 }
 
 void* swapchain_dxgi() { return g_swap.get(); }

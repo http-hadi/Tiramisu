@@ -91,16 +91,16 @@ void motion_heading(float x, float y, float w, float h, const wchar_t* title) {
   text_out(g_f_h2, x, y, w, h, title, g_br_white);
 }
 void draw_motion_overlay() {
-  if (motion::enabled(motion::dissolve) && g_tab_t < .33f) {
-    const int cols = 32, rows = 18;
-    for (int j = 0; j < rows; j++)
-      for (int i = 0; i < cols; i++) {
-        unsigned n = unsigned(j * cols + i + 1) * 2654435761u;
-        if (float(n >> 24) / 256.f < g_tab_t / .33f)
-          continue;
-        g_ctx->FillRectangle(
-            {i * g_w / cols, j * g_h / rows, (i + 1) * g_w / cols, (j + 1) * g_h / rows}, g_br_ink);
-      }
+  if (g_dissolve_atlas && motion::enabled(motion::dissolve)) {
+    const auto frame = motion::dissolve_frame(g_tab_t);
+    if (frame < motion::dissolve_frames) {
+      const float top = static_cast<float>(frame * motion::dissolve_rows);
+      const auto source = D2D1::RectF(0, top, static_cast<float>(motion::dissolve_columns),
+                                     top + motion::dissolve_rows);
+      const auto viewport = D2D1::RectF(0, 0, g_w, g_h);
+      g_ctx->DrawBitmap(g_dissolve_atlas.get(), &viewport, 1.0f,
+                        D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &source);
+    }
   }
   if (motion::enabled(motion::ripple) && ripple_time < .48f) {
     float alpha = g_br_accent->GetOpacity();
