@@ -1,6 +1,6 @@
 # Xbox crash triage, December 6, 2026
 
-The read-only feed returned 975 records. The 218 received December 6 UTC ran through 06:31:17.184 UTC. Those records contain 11 host-fault launches, five guest-fault launches, and twelve stack-bearing crash rows. A launch row and crash row can describe the same attempt. The other records contain 177 returns and thirteen guest exits. A return records an execution outcome. Rendering and gameplay need separate evidence.
+The final read-only feed contained 982 records. The 225 received December 6 UTC ran through 11:07:20.376 UTC. Those records contain 11 host-fault launches, five guest-fault launches, and twelve stack-bearing crash rows. A launch row and crash row can describe the same attempt. The other records contain 184 returns and thirteen guest exits. The seven records added after the initial review all reported returns. A return records an execution outcome. Rendering and gameplay need separate evidence.
 
 The source baseline is `b728226` and the public build under test in the newest fault records is `0.2.32.0`. The raw feed and console identifiers are kept outside the repository.
 
@@ -25,6 +25,18 @@ The PE32 bridge returned a truncated host pointer from copy and concatenation ca
 The exact source baseline exposed 281 missing PE32 arity entries. The same gap list appeared after the snapshot and string fixes. Wine's DLL specifications, published headers, and the pinned DirectX and GDI+ declarations provide the missing stack sizes. The generated entries cover D3DX9/10/11, MSI, DirectInput, GDI+, comctl32, and the DirectX setup version query. The dispatcher now includes the actual ordinal in the lookup and the last-import diagnostic. An ordinal without a known stack convention stops in the guest before the bridge changes its stack.
 
 Twenty-three entries cover the Windows Installer ordinals recorded by the earlier Brawlhalla triage. The Xbox runtime has no Windows Installer database. Record creation returns a NULL handle, unknown products and components return `INSTALLSTATE_UNKNOWN`, and installer UI queries return their own no-change values. Other installer calls retain their explicit failure status. The regression enters actual ordinal traps and checks the return value, instruction pointer, and stack adjustment. ABI conformance covers stack metadata. Graphics output, COM interfaces, and installer behavior require separate tests.
+
+### Optimized builds and missing imports
+
+The first signed Series S preview resolved the static MSI ordinal but stopped at dispatch. The linker folded the missing-import sentinel's zero-returning function together with the real zero-returning MSI handler. The dispatcher then interpreted the shared address as a missing import. The marker now has a distinct data address. The offline red build reproduced two failures with identical-code folding enabled. The same configuration passed after the change.
+
+## Validation
+
+The focused runtime suite passed 260 checks. It completed 1,291 runs in 60 seconds with identical-code folding enabled. The PE32 execution suite passed, and the ABI scan found zero missing arity entries across 7,775 built-in exports. The telemetry queue and crash report suites passed 74 and 40 checks respectively.
+
+The UWP host compiled and linked. The isolated signed Series S preview `0.2.32.1` used executable SHA-256 `65136dd256c803418fe12847cbb8bcd80f59f88c30fb56119955439becbfa3e6`. Both probes launched through the normal Tiramisu game shelf and returned to the dashboard. The PE64 probe resolved the ANSI snapshot APIs dynamically, read its loaded module, exhausted the snapshot and verified the error after closing it. The PE32 probe chained the CRT return address into a second string call and invoked MSI ordinal 137 through a static import. Both printed their success markers on the console. The regular Tiramisu installation was brought back to the foreground after the run.
+
+The available Series S Cuphead folder contained `Cuphead.exe`. The four crash pairs used `launcher.exe`. End-to-end game validation requires the affected executables and their launcher or runtime configuration.
 
 ## Remaining fault groups
 

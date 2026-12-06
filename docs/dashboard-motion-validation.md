@@ -155,3 +155,9 @@ Real cover art exposed a Direct2D failure in the animation preview. Perspective
 cover draws now use linear interpolation, and the dashboard logs the first
 failure if Direct2D rejects a frame. The Series S check used the actual library
 and confirmed both the covers and the editor controls render together.
+
+## Graphite dashboard and companion
+
+Graphite uses matte surfaces and a focused accent. The native Xbox dashboard shares those surface and focus treatments across its existing pages. Existing animation presets and console frame-budget controls remain available under Appearance. Steam uses its own blue accent on a matte canvas. The Series S preview rendered the dashboard and returned to Home after the two December 6 runtime probes.
+
+The browser design preview uses a sample library. Its keyboard launch, modal focus return, tab navigation, motion setting and mobile layout passed the rendered-browser checks. Impeccable reported zero findings on the rendered Home preview. The embedded LAN companion passed its mobile layout and pairing flow with fixture endpoints. Agent tests passed 22 checks. Two Tk desktop checks requiring a display were skipped.
