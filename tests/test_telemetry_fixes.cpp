@@ -196,6 +196,33 @@ static void test_handles_and_sync() {
   check(legacy_handle && proc && proc(legacy_handle, "GetCurrentProcessId") ==
         trt_resolve_export("kernel32.dll", "GetCurrentProcessId", 0),
         "dynamic kernel32legacy handle uses guarded kernel32 exports");
+  auto get_module = resolve_fn<void*(TRT_STDCALL*)(const u16*)>("kernel32.dll", "GetModuleHandleW");
+  const u16 msvcp[] = {'M','S','V','C','P','1','4','0','.','D','L','L',0};
+  const u16 other[] = {'o','t','h','e','r','.','d','l','l',0};
+  static bool msvcp_loaded = false;
+  static int runtime_queries = 0;
+  static int export_token = 0;
+  trt_set_system_module_loader([](const char* module, bool allow_load) {
+    ++runtime_queries;
+    if (strcmp(module, "msvcp140_app.dll") != 0) return false;
+    if (allow_load) msvcp_loaded = true;
+    return msvcp_loaded;
+  });
+  trt_set_system_loader([](const char* module, const char* symbol) -> void* {
+    return msvcp_loaded && strcmp(module, "msvcp140_app.dll") == 0 &&
+           strcmp(symbol, "_Thrd_id") == 0 ? &export_token : nullptr;
+  });
+  check(get_module && get_module(msvcp) == nullptr, "GetModuleHandleW does not load MSVCP");
+  void* crt = load ? load(msvcp) : nullptr;
+  check(crt && msvcp_loaded && proc(crt, "_Thrd_id") == &export_token &&
+        proc(crt, "missing_export") == nullptr && get_module(msvcp) == crt,
+        "LoadLibraryW and GetProcAddress use the same MSVCP system alias");
+  const int queries = runtime_queries;
+  check(load && load(other) == nullptr && runtime_queries == queries,
+        "unknown DLLs never enter the MSVCP system runtime allowlist");
+  trt_set_system_loader(nullptr);
+  trt_set_system_module_loader(nullptr);
+  check(load && load(msvcp) == nullptr, "MSVCP has no synthetic success without the host runtime");
   auto fn_ideal = resolve_fn<int(TRT_STDCALL*)(void*, void*)>(
       "kernel32.dll", "GetThreadIdealProcessorEx");
   check(fn_ideal != nullptr, "GetThreadIdealProcessorEx resolves");

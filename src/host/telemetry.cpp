@@ -37,6 +37,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.System.Profile.h>
 #include <winrt/Windows.Web.Http.h>
+#include <winrt/Windows.Web.Http.Filters.h>
 #else
 #include <dirent.h>
 #include <errno.h>
@@ -70,6 +71,8 @@ std::mutex g_session_mu;
 std::string g_session_game;
 std::string g_session_exe;
 std::string g_session_engine;
+std::string g_session_id;
+bool g_session_report_queued = false;
 std::chrono::steady_clock::time_point g_session_start;
 bool g_session_started = false;
 std::unordered_map<std::string, uint32_t> g_session_missing_apis;
@@ -89,6 +92,7 @@ std::atomic<uint32_t> g_session_launches{0};
 std::atomic<uint64_t> g_queue_seq{0};
 std::mutex g_io_mu;
 std::atomic<bool> g_upload_running{false};
+std::atomic<feedback_status> g_feedback_status{feedback_status::idle};
 
 bool make_dirs(const std::string& path) {
   if (path.empty()) return false;
@@ -275,6 +279,7 @@ void trim_queue_locked(const std::string& dir, size_t max_keep) {
 
 struct telemetry_record_fields {
   std::string kind;
+  std::string launch_id;
   std::string anon_id;
   std::string app_version;
   std::string console;
@@ -367,6 +372,9 @@ std::string serialize_record_raw(const telemetry_record_fields& r) {
                       r.backtrace.size()) * 32);
   json += "{\"v\":3";
   json += ",\"kind\":\"";         json += json_escape(r.kind);         json += '"';
+  if (!r.launch_id.empty()) {
+    json += ",\"launch_id\":\"" + json_escape(r.launch_id) + '"';
+  }
   json += ",\"anon_id\":\"";      json += json_escape(r.anon_id);      json += '"';
   json += ",\"app_version\":\"";  json += json_escape(r.app_version);  json += '"';
   json += ",\"console\":\"";      json += json_escape(r.console);      json += '"';
@@ -571,6 +579,93 @@ std::string telemetry_endpoint_url() {
   return url;
 }
 
+std::string telemetry_feedback_json(const feedback_input& input, const std::string& id,
+                                    const std::string& version, const std::string& console) {
+  if (input.message.size() > k_feedback_max_characters * 4 || !is_valid_uuid(id)) return {};
+  const std::string note = trim_ascii(input.message);
+  if (note.empty()) return {};
+  size_t characters = 0;
+  for (unsigned char c : note) {
+    if ((c < 32 && c != '\n' && c != '\t') || c == 127) return {};
+    if ((c & 0xc0) != 0x80) ++characters;
+  }
+  if (characters > k_feedback_max_characters) return {};
+  const bool bug = input.kind == feedback_kind::bug;
+  std::string json = "{\"v\":1,\"category\":\"";
+  json += bug ? "bug" : "feature";
+  json += "\",\"id\":\"" + id + '"';
+  json += ",\"message\":\"" + json_escape(note) + '"';
+  json += ",\"app_version\":\"" + json_escape(sanitize_short_field(version, 48)) + '"';
+  json += ",\"console\":\"" + json_escape(sanitize_short_field(console, 16)) + '"';
+  if (bug && !input.game.empty()) {
+    json += ",\"game\":\"" + json_escape(sanitize_short_field(telemetry_leaf_name(input.game), 160)) + '"';
+  }
+  if (bug && !input.launch_result.empty()) {
+    json += ",\"launch_result\":\"" + json_escape(sanitize_short_field(input.launch_result, 64)) + '"';
+  }
+  if (bug && is_valid_uuid(input.launch_id)) json += ",\"launch_id\":\"" + input.launch_id + '"';
+  json += '}';
+  return json;
+}
+
+bool telemetry_send_feedback_async(const feedback_input& input, std::string& id) {
+  auto expected = feedback_status::idle;
+  if (!g_feedback_status.compare_exchange_strong(expected, feedback_status::sending)) return false;
+  try {
+    if (id.empty()) id = generate_uuid_v4();
+    const auto json = telemetry_feedback_json(
+        input, id, telemetry_app_version(), telemetry_console_family(detect_console_generation()));
+    if (json.empty()) {
+      g_feedback_status.store(feedback_status::rejected);
+      return true;
+    }
+    std::thread([json]() {
+      auto result = feedback_status::unavailable;
+#if defined(_WIN32)
+      try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        using namespace winrt::Windows::Web::Http;
+        using namespace winrt::Windows::Foundation;
+        using winrt::Windows::Storage::Streams::UnicodeEncoding;
+        Filters::HttpBaseProtocolFilter filter;
+        filter.AllowAutoRedirect(false);
+        HttpClient client(filter);
+        HttpRequestMessage request(HttpMethod::Post(),
+                                   Uri(winrt::to_hstring(telemetry_endpoint_url() + "/feedback")));
+        request.Content(HttpStringContent(winrt::to_hstring(json), UnicodeEncoding::Utf8,
+                                          L"application/json"));
+        auto operation = client.SendRequestAsync(request, HttpCompletionOption::ResponseHeadersRead);
+        if (operation.wait_for(std::chrono::seconds(15)) == AsyncStatus::Completed) {
+          const auto status = static_cast<int>(operation.GetResults().StatusCode());
+          if (status == 201 || status == 200) result = feedback_status::sent;
+          else if (status == 400 || status == 409 || status == 413 || status == 422)
+            result = feedback_status::rejected;
+        } else {
+          operation.Cancel();
+        }
+      } catch (...) {
+      }
+#endif
+      g_feedback_status.store(result);
+    }).detach();
+  } catch (...) {
+    g_feedback_status.store(feedback_status::unavailable);
+  }
+  return true;
+}
+
+feedback_status telemetry_take_feedback_status() {
+  auto current = g_feedback_status.load();
+  if (current != feedback_status::sending && current != feedback_status::idle)
+    g_feedback_status.compare_exchange_strong(current, feedback_status::idle);
+  return current;
+}
+
+std::string telemetry_session_report_id() {
+  std::lock_guard<std::mutex> lk(g_session_mu);
+  return g_session_report_queued ? g_session_id : std::string{};
+}
+
 std::string telemetry_dir(const std::string& local_state) {
   if (local_state.empty()) return {};
   return local_state + k_sep + "telemetry";
@@ -679,6 +774,9 @@ void telemetry_begin_session(const std::string& game, const std::string& exe) {
   g_session_game = telemetry_leaf_name(game);
   g_session_exe = telemetry_leaf_name(exe);
   g_session_engine.clear();
+  g_session_id.clear();
+  g_session_report_queued = false;
+  if (trt_settings_crash_report()) g_session_id = generate_uuid_v4();
   g_session_start = std::chrono::steady_clock::now();
   g_session_started = true;
   g_session_missing_apis.clear();
@@ -1311,6 +1409,10 @@ bool telemetry_record_crash(const std::string& local_state, bool opted_in,
 
     telemetry_record_fields r;
     r.kind = "crash";
+    {
+      std::lock_guard<std::mutex> lk(g_session_mu);
+      r.launch_id = g_session_id;
+    }
     r.anon_id = anon_id;
     r.app_version = in.app_version.empty() ? telemetry_app_version() : in.app_version;
     r.console = in.console_family.empty()
@@ -1369,7 +1471,13 @@ bool telemetry_record_crash(const std::string& local_state, bool opted_in,
     r.session_launches = telemetry_session_launches();
     r.ts = in.ts ? in.ts : static_cast<int64_t>(std::time(nullptr));
 
-    return enqueue_record_json(local_state, true, serialize_record_capped(std::move(r)));
+    const auto launch_id = r.launch_id;
+    const bool queued = enqueue_record_json(local_state, true, serialize_record_capped(std::move(r)));
+    if (queued && !launch_id.empty()) {
+      std::lock_guard<std::mutex> lk(g_session_mu);
+      if (g_session_id == launch_id) g_session_report_queued = true;
+    }
+    return queued;
   } catch (...) {
     return false;
   }
@@ -1390,6 +1498,10 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
 
     telemetry_record_fields r;
     r.kind = "launch";
+    {
+      std::lock_guard<std::mutex> lk(g_session_mu);
+      r.launch_id = g_session_id;
+    }
     r.anon_id = anon_id;
     r.app_version = in.app_version.empty() ? telemetry_app_version() : in.app_version;
     r.console = in.console_family.empty()
@@ -1443,7 +1555,13 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
     r.session_launches = telemetry_session_launches();
     r.ts = in.ts ? in.ts : static_cast<int64_t>(std::time(nullptr));
 
-    return enqueue_record_json(local_state, true, serialize_record_capped(std::move(r)));
+    const auto launch_id = r.launch_id;
+    const bool queued = enqueue_record_json(local_state, true, serialize_record_capped(std::move(r)));
+    if (queued && !launch_id.empty()) {
+      std::lock_guard<std::mutex> lk(g_session_mu);
+      if (g_session_id == launch_id) g_session_report_queued = true;
+    }
+    return queued;
   } catch (...) {
     return false;
   }

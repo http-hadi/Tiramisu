@@ -274,6 +274,9 @@ int trt_module_query_ordinal(const char* module, u16 ordinal);
 void trt_resolver_default(trt_resolver* out);
 typedef void* (*trt_system_load)(const char* module, const char* symbol);
 void trt_set_system_loader(trt_system_load fn);
+typedef bool (*trt_system_module_load)(const char* module, bool allow_load);
+void trt_set_system_module_loader(trt_system_module_load fn);
+bool trt_has_system_runtime(const char* module, bool allow_load);
 // Look up only the host system export. No guest/native override or stub.
 void* trt_resolve_system_export(const char* module, const char* symbol, u16 ordinal);
 // resolve one module!symbol through the module table (the resolver's

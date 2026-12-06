@@ -14,6 +14,7 @@
 #include "cover_art.h"
 #include "settings.h"
 #include "steam_client.h"
+#include "telemetry.h"
 #include "webxfer.h"
 #include "tiramisu_mascot.h"
 #include "ui_sfx.h"
@@ -194,8 +195,10 @@ const settings_section k_settings_sections[] = {
      {12, 13, 18, 19, 9, 10}},
     {L"Appearance", L"Dashboard colors, backgrounds and animation settings.", {26, 22, 23, 24, 25}},
     {L"Audio", L"Audio latency and decoding options for compatible games.", {16, 20}},
-    {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11, 21, 27}},
+    {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11, 27}},
     {L"Compatibility", L"Guest OS, memory budget and engine compatibility.", {4, 5, 6, 14, 17}},
+    {L"Help & Feedback", L"Tell us what you would like to see or report an issue.",
+     {k_feedback_setting_row, 21}},
 };
 
 int selected_settings_section() {
@@ -236,6 +239,8 @@ constexpr const wchar_t* k_setting_help[] = {
     L"Animates the dashboard background. Turn off for a calm still frame.",
     L"Preview backgrounds and interactions, edit motion, and save presets.",
     L"Checks GitHub for a newer Tiramisu release at startup and shows what changed.",
+    L"Plays the startup animation when opening Tiramisu.",
+    L"Opens a form for feature requests and bug reports.",
 };
 
 std::vector<std::wstring> g_log_tail;
@@ -3457,10 +3462,13 @@ void draw_settings_screen() {
              right_w - sx(48.0f), sy(64.0f), k_setting_help[g_set_selected], g_br_accent);
   }
 
-  draw_controller_footer({{L'A', L"Change setting"}, {L'X', L"Next section"},
+  draw_controller_footer({{L'A', g_set_selected == k_feedback_setting_row ? L"Open" : L"Change setting"},
+                          {L'X', L"Next section"},
                           {L'Y', L"Reset defaults"}, {L'B', L"Back"}});
 
 }
+
+#include "dashboard_feedback.inl"
 
 // ============================================================================
 // IN-GAME STEAM COMMUNITY & QUICK OVERLAY
@@ -4557,6 +4565,158 @@ void ui_telemetry_modal_select(int index) {
 }
 int ui_telemetry_modal_selected() { return g_telemetry_modal_sel; }
 
+void ui_feedback_open() {
+  g_feedback = {};
+  g_feedback.page = feedback_page::category;
+}
+
+void ui_feedback_show_failure(const std::string& game, const std::string& result,
+                              const std::string& launch_id) {
+  if (ui_feedback_visible() || g_update_modal || g_telemetry_modal) return;
+  g_feedback = {};
+  g_feedback.page = feedback_page::failure;
+  g_feedback.kind = feedback_kind::bug;
+  g_feedback.game = game;
+  g_feedback.result = result;
+  g_feedback.launch_id = launch_id;
+  g_feedback.focus = 1;  // Acknowledging the error never sends feedback.
+}
+
+bool ui_feedback_visible() { return g_feedback.page != feedback_page::closed; }
+bool ui_feedback_typing() { return g_feedback.page == feedback_page::compose; }
+
+void ui_feedback_append(uint32_t cp) {
+  if (!ui_feedback_typing() || cp < 32 || (cp >= 0x7f && cp <= 0x9f) ||
+      (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return;
+  auto& text = g_feedback.text;
+  if (text.size() + (cp > 0xffff ? 2 : 1) > k_feedback_max_characters) return;
+  if (cp > 0xffff) {
+    cp -= 0x10000;
+    text.push_back(static_cast<wchar_t>(0xd800 + (cp >> 10)));
+    cp = 0xdc00 + (cp & 0x3ff);
+  }
+  text.push_back(static_cast<wchar_t>(cp));
+  g_feedback.submission_id.clear();
+  g_feedback.notice.clear();
+}
+
+void ui_feedback_erase() {
+  auto& text = g_feedback.text;
+  if (!ui_feedback_typing() || text.empty()) return;
+  if (text.back() >= 0xdc00 && text.back() <= 0xdfff) text.pop_back();
+  text.pop_back();
+  g_feedback.submission_id.clear();
+  g_feedback.notice.clear();
+}
+
+void ui_feedback_move(int horizontal, int vertical) {
+  if (g_feedback.sending) return;
+  auto& focus = g_feedback.focus;
+  const int before = focus;
+  if (ui_feedback_typing() && focus < k_feedback_keys) {
+    const int column = focus % k_feedback_columns;
+    const int row = focus / k_feedback_columns;
+    if (vertical > 0 && row == k_feedback_keys / k_feedback_columns - 1) {
+      focus = k_feedback_keys + column * 4 / k_feedback_columns;
+    } else {
+      const int new_row = std::clamp(row + vertical, 0, 3);
+      focus = new_row * k_feedback_columns +
+              std::clamp(column + horizontal, 0, k_feedback_columns - 1);
+    }
+  } else if (ui_feedback_typing() && vertical < 0) {
+    focus = k_feedback_keys - k_feedback_columns + (focus - k_feedback_keys) * k_feedback_columns / 4;
+  } else {
+    const int first = ui_feedback_typing() ? k_feedback_keys : 0;
+    focus = std::clamp(focus + horizontal + vertical, first, feedback_button_count() - 1);
+  }
+  if (focus != before) ui_sfx_move();
+}
+
+void ui_feedback_review() {
+  if (!ui_feedback_typing()) return;
+  if (!feedback_can_review()) {
+    g_feedback.notice = L"Write a message first.";
+    return;
+  }
+  g_feedback.page = feedback_page::review;
+  g_feedback.focus = g_feedback.game.empty() ? 0 : 1;
+  g_feedback.notice.clear();
+}
+
+void ui_feedback_back() {
+  if (g_feedback.sending) return;
+  if (g_feedback.page == feedback_page::review) {
+    g_feedback.page = feedback_page::compose;
+    g_feedback.focus = k_feedback_keys + 2;
+    g_feedback.notice.clear();
+  } else {
+    g_feedback = {};
+  }
+  ui_sfx_back();
+}
+
+void ui_feedback_activate() {
+  if (g_feedback.sending) return;
+  const int focus = g_feedback.focus;
+  switch (g_feedback.page) {
+    case feedback_page::failure:
+    case feedback_page::category: {
+      const bool failure = g_feedback.page == feedback_page::failure;
+      if (focus == (failure ? 1 : 2)) {
+        ui_feedback_back();
+        return;
+      }
+      g_feedback.kind = failure || focus == 1 ? feedback_kind::bug : feedback_kind::feature;
+      g_feedback.page = feedback_page::compose;
+      g_feedback.focus = k_feedback_columns;
+      break;
+    }
+    case feedback_page::compose:
+      if (focus < k_feedback_keys) ui_feedback_append(k_feedback_keyboard[focus]);
+      else if (focus == k_feedback_keys) ui_feedback_append(' ');
+      else if (focus == k_feedback_keys + 1) ui_feedback_erase();
+      else if (focus == k_feedback_keys + 2) ui_feedback_review();
+      else ui_feedback_back();
+      break;
+    case feedback_page::review:
+      if (focus == 1) {
+        ui_feedback_back();
+      } else if (focus == 2) {
+        g_feedback.attach = !g_feedback.attach;
+        g_feedback.submission_id.clear();
+      } else {
+        feedback_input input;
+        input.kind = g_feedback.kind;
+        input.message = wstring_to_utf8(g_feedback.text);
+        if (g_feedback.attach) {
+          input.game = g_feedback.game;
+          input.launch_result = g_feedback.result;
+          if (trt_settings_crash_report()) input.launch_id = g_feedback.launch_id;
+        }
+        g_feedback.sending = telemetry_send_feedback_async(input, g_feedback.submission_id);
+        g_feedback.notice = g_feedback.sending ? L"Sending feedback…" : L"Another submission is in progress.";
+      }
+      break;
+    case feedback_page::closed: return;
+  }
+  ui_sfx_confirm();
+}
+
+void ui_feedback_poll() {
+  if (!g_feedback.sending) return;
+  const auto status = telemetry_take_feedback_status();
+  if (status == feedback_status::sending || status == feedback_status::idle) return;
+  g_feedback.sending = false;
+  if (status == feedback_status::sent) {
+    g_feedback = {};
+    ui_toast(L"Feedback sent. Thank you.", 3.0f);
+  } else if (status == feedback_status::rejected) {
+    g_feedback.notice = L"The report was rejected. Edit the message and try again.";
+  } else {
+    g_feedback.notice = L"Couldn’t confirm delivery. Your draft is ready to retry.";
+  }
+}
+
 void ui_update_modal_show(const release_info& info) {
   g_update_info = info;
   g_update_modal = true;
@@ -4895,6 +5055,10 @@ ui_click ui_hit_test(int x, int y) {
       g_telemetry_modal_sel = 1;
       return {ui_click_type::telemetry_opt_out, 1};
     }
+    return {ui_click_type::none, 0};
+  }
+  if (ui_feedback_visible()) {
+    feedback_click(static_cast<float>(x), static_cast<float>(y));
     return {ui_click_type::none, 0};
   }
 
@@ -5833,6 +5997,7 @@ void ui_render() {
         draw_toast_overlay();
         if (g_telemetry_modal) draw_telemetry_modal();
         if (g_update_modal) draw_update_modal();
+        if (ui_feedback_visible()) draw_feedback();
       }
       if (!boot_active) draw_vector_cursor();
     }

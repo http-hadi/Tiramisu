@@ -123,6 +123,30 @@ int main() {
   CHECK(looks_like_uuid_v4(uuid1), "anon_id is a valid UUID v4");
   CHECK(uuid1 == uuid2, "anon_id persists across calls");
 
+  {
+    longan::feedback_input input;
+    input.message = "Please add \"favorites\".";
+    input.game = "Z:\\private\\Game";
+    input.launch_id = uuid1;
+    input.launch_result = "Code 0x0000007f";
+    const auto feature = longan::telemetry_feedback_json(input, uuid2, "0.2.39.0", "series_s");
+    CHECK(feature.find("\\\"favorites\\\"") != std::string::npos &&
+          feature.find("\"category\":\"feature\"") != std::string::npos &&
+          feature.find("launch_id") == std::string::npos && feature.find("anon_id") == std::string::npos,
+          "manual feature feedback escapes text and omits game and automatic telemetry identifiers");
+    input.kind = longan::feedback_kind::bug;
+    const auto bug = longan::telemetry_feedback_json(input, uuid2, "0.2.39.0", "series_s");
+    CHECK(bug.find("\"game\":\"Game\"") != std::string::npos &&
+          bug.find("private") == std::string::npos && bug.find("\"launch_id\"") != std::string::npos,
+          "bug feedback includes only the reviewed game basename and the optional report reference");
+    input.message = " \t\n";
+    CHECK(longan::telemetry_feedback_json(input, uuid2, "0.2.39.0", "series_s").empty(),
+          "blank feedback is rejected");
+    input.message.assign(longan::k_feedback_max_characters + 1, 'a');
+    CHECK(longan::telemetry_feedback_json(input, uuid2, "0.2.39.0", "series_s").empty(),
+          "over-limit feedback is rejected");
+  }
+
   // 4. Missing-API census + 64-entry cap + frequency ordering
   {
     longan::telemetry_begin_session("C:\\games\\MyGame", "Binaries\\Win64\\MyGame.exe");

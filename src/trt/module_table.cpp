@@ -69,6 +69,7 @@ int g_module_count = 0;
 // host-installed binding for SYSTEM-route modules (UWP: LoadLibraryW +
 // GetProcAddress of the console's real DLLs). NULL => SYSTEM routes fail.
 trt_system_load g_system_load = nullptr;
+trt_system_module_load g_system_module_load = nullptr;
 
 // alias routing: desktop DLL name -> the name that exists on the console.
 // This is the #1 hidden boot-killer: a game importing vcruntime140.dll fails
@@ -918,6 +919,14 @@ void* trt_module_system_fallback(const char* module, const char* symbol) {
 }
 
 void trt_set_system_loader(trt_system_load fn) { g_system_load = fn; }
+
+void trt_set_system_module_loader(trt_system_module_load fn) { g_system_module_load = fn; }
+
+bool trt_has_system_runtime(const char* module, bool allow_load) {
+  if (!g_system_module_load || !starts_with_ci(module, "msvcp140")) return false;
+  const char* alias = dll_alias_lookup(module);
+  return alias && (g_system_module_load(module, allow_load) || g_system_module_load(alias, allow_load));
+}
 
 void* trt_resolve_system_export(const char* module, const char* symbol, u16 ordinal) {
   if (!g_system_load || !module) return nullptr;

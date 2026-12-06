@@ -3385,7 +3385,8 @@ bool is_explicit_system_dir_path(const char* path) {
   return can_use_system_module_for_path(path);
 }
 
-void* system_module_handle(const char* utf8_name, bool bypass_loaded_image = false) {
+void* system_module_handle(const char* utf8_name, bool bypass_loaded_image = false,
+                           bool load_runtime = false) {
   if (!utf8_name || !utf8_name[0]) return nullptr;
   const char* base = path_basename(utf8_name);
   // a guest image with this name wins unless the caller explicitly asked for
@@ -3401,7 +3402,8 @@ void* system_module_handle(const char* utf8_name, bool bypass_loaded_image = fal
   }
   // api-set contract names resolve to their implementation module first
   if (const char* target = trt_apiset_target(base)) base = target;
-  if (trt_module_route(base) == TRT_ROUTE_MISSING) return nullptr;
+  if (trt_module_route(base) == TRT_ROUTE_MISSING && !trt_has_system_runtime(base, load_runtime))
+    return nullptr;
   void* h = trt_images_synthetic_handle(base);
   if (h) {
     static u32 s_syn_log = 0;
@@ -3438,7 +3440,7 @@ static void* load_library_impl(const u16* path, u32 flags) {
   if (have_path) {
     // Explicit System32/SysWOW64 loads bypass guest/mod proxy DLLs to avoid recursion.
     if (explicit_sysdir) {
-      if (void* h = system_module_handle(utf8_in, true)) return h;
+      if (void* h = system_module_handle(utf8_in, true, true)) return h;
     }
     const char* b = path_basename(utf8_in);
     if (eq_ci(b, "steam_api64.dll") || eq_ci(b, "steam_api64") ||
@@ -3457,7 +3459,7 @@ static void* load_library_impl(const u16* path, u32 flags) {
   char host[1024];
   if (!guest_path_to_host(path, host, sizeof(host))) {
     if (can_use_system) {
-      if (void* h = system_module_handle(utf8_in)) return h;
+      if (void* h = system_module_handle(utf8_in, false, true)) return h;
     }
     err_ref_for_current_thread() = 126;  // ERROR_MOD_NOT_FOUND
     return nullptr;
@@ -3471,7 +3473,7 @@ static void* load_library_impl(const u16* path, u32 flags) {
   trt_image* img = trt_load_pe(host, base, run_entry);
   if (!img) {
     if (can_use_system) {
-      if (void* h = system_module_handle(utf8_in)) return h;
+      if (void* h = system_module_handle(utf8_in, false, true)) return h;
     }
     err_ref_for_current_thread() = 126;  // MOD_NOT_FOUND
     return nullptr;

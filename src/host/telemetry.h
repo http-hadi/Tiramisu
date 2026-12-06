@@ -82,6 +82,27 @@ struct telemetry_launch_input {
 // Assembles the endpoint URL from separate fragments at runtime.
 std::string telemetry_endpoint_url();
 
+inline constexpr size_t k_feedback_max_characters = 600;
+
+enum class feedback_kind { feature, bug };
+enum class feedback_status { idle, sending, sent, rejected, unavailable };
+
+struct feedback_input {
+  feedback_kind kind = feedback_kind::feature;
+  std::string message;
+  std::string game;
+  std::string launch_id;  // Optional reference to an opt-in telemetry record.
+  std::string launch_result;
+};
+
+// Manual feedback uses a separate collection on the same service. A Send
+// action authorizes this one upload independently of automatic crash reports.
+std::string telemetry_feedback_json(const feedback_input& input, const std::string& id,
+                                    const std::string& version, const std::string& console);
+bool telemetry_send_feedback_async(const feedback_input& input, std::string& id);
+feedback_status telemetry_take_feedback_status();
+std::string telemetry_session_report_id();
+
 // Directory and file paths under LocalState.
 std::string telemetry_dir(const std::string& local_state);
 std::string telemetry_queue_dir(const std::string& local_state);
