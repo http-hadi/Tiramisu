@@ -130,6 +130,7 @@ SPEC_FOR_MODULE = {
     "ntdll": "ntdll",
     "oleacc": "oleacc",
     "ole32": "ole32",
+    "oledlg": "oledlg",
     "oleaut32": "oleaut32",
     "opengl32": "opengl32",
     "pdh": "pdh",

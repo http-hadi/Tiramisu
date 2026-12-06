@@ -1045,6 +1045,71 @@ static void test_d3dx10_matrix_math() {
         "D3DXMatrixOrthoOffCenterLH exact");
 }
 
+
+static void test_oledlg_module() {
+  // SONIC MEGA COLLECTION PLUS's configurater.exe imports oledlg.dll by
+  // ordinal and exited (code 19) when the module did not resolve
+  // (telemetry 2026-12-06, 7 records). The whole standard table must
+  // resolve, by name and by ordinal, with dialog-Cancel semantics.
+  auto insert_obj = resolve_fn<u32(TRT_GUEST_ABI*)(void*)>(
+      "oledlg.dll", "OleUIInsertObjectA");
+  check(insert_obj != nullptr, "oledlg!OleUIInsertObjectA resolves");
+  if (insert_obj)
+    check(insert_obj(nullptr) == 1,
+          "OleUIInsertObjectA returns OLEUI_CANCEL (no OLE UI)");
+  auto by_ord3 = trt_resolve_export("oledlg.dll", nullptr, (u16)3);
+  check(by_ord3 == (void*)insert_obj,
+        "oledlg ordinal 3 is OleUIInsertObjectA");
+  auto change_src = resolve_fn<u32(TRT_GUEST_ABI*)(void*)>(
+      "oledlg.dll", "OleUIChangeSourceA");
+  check(trt_resolve_export("oledlg.dll", nullptr, (u16)12) ==
+            (void*)change_src,
+        "oledlg ordinal 12 is OleUIChangeSourceA");
+  auto add_verbs = resolve_fn<u32(TRT_GUEST_ABI*)(
+      void*, const char*, i32, i32, i32, i32, i32, i32, void*)>(
+      "oledlg.dll", "OleUIAddVerbMenuA");
+  check(add_verbs != nullptr &&
+            add_verbs(nullptr, nullptr, 0, 0, 0, 0, 0, 0, nullptr) == 0,
+        "OleUIAddVerbMenuA adds no verbs and returns FALSE");
+  auto can_conv = resolve_fn<i32(TRT_GUEST_ABI*)(void*, i32, i32)>(
+      "oledlg.dll", "OleUICanConvertOrActivateAs");
+  check(can_conv != nullptr && can_conv(nullptr, 0, 0) < 0,
+        "OleUICanConvertOrActivateAs fails (no conversion data)");
+  auto prompt = resolve_fn<i32(TRT_GUEST_ABI*)(i32, void*)>(
+      "oledlg.dll", "OleUIPromptUserA");
+  check(prompt != nullptr && prompt(0, nullptr) == 2,
+        "OleUIPromptUserA returns IDCANCEL");
+  check(trt_resolve_module(nullptr, "oledlg.dll", "OleUIPromtUserW", 0) !=
+            nullptr,
+        "oledlg also resolves under the SDK's OleUIPromtUser spelling");
+  check(trt_abi_arg_count("oledlg.dll", "OleUIAddVerbMenuA") == 9,
+        "oledlg OleUIAddVerbMenuA has a 9-arg ABI entry");
+  check(trt_abi_arg_count("oledlg.dll", "OleUIUpdateLinksW") == 4,
+        "oledlg OleUIUpdateLinksW has a 4-arg ABI entry");
+  check(trt_abi_arg_count("oledlg.dll", "OleUIInsertObjectA") == 1,
+        "oledlg OleUIInsertObjectA has a 1-arg ABI entry");
+
+  // End-to-end PE32 dispatch of an ordinal import: correct stack arity
+  // and the documented Cancel result.
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  if (!ctx.mem.base) { check(false, "reserve PE32 oledlg test address space"); return; }
+  constexpr u32 stack = 0x30000u, resume = 0x10000u;
+  auto fn = trt_resolve_export("oledlg.dll", nullptr, (u16)3);
+  if (fn) {
+    ctx.regs.eip = trt_pe32_bind_dynamic("oledlg.dll", nullptr, 3u, fn);
+    ctx.regs.esp = stack;
+    ctx.execution = X86_EXEC_OK;
+    ctx.running = 1;
+    x86_mem_write32(&ctx, stack, resume);
+    x86_mem_write32(&ctx, stack + 4, 0);
+    check(x86_step(&ctx) == 0 && ctx.running && ctx.regs.eip == resume &&
+              ctx.regs.esp == stack + 8 && ctx.regs.eax == 1,
+          "PE32 oledlg ordinal 3 dispatches with 1-arg arity, returns Cancel");
+  }
+  x86_mem_free(&ctx);
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -1072,6 +1137,7 @@ int main(int argc, char** argv) {
     return g_fail == 0 ? 0 : 1;
   }
 
+  test_oledlg_module();
   test_legacy_crt_and_dwm();
   test_volume_space();
   test_vc10_math_and_dde_lifetime();

@@ -491,6 +491,18 @@ struct pe32_trap_binding {
   void* host_fn;     // the 64-bit bridge address (Phase 2 dispatcher input)
   int is_delay;      // 1 = delay-import binding (fail-visible at load)
 };
+// Import display name for logs and error details: the symbol name, or
+// "#<ordinal>" for ordinal imports. Telemetry harvests these strings
+// verbatim into missing_imports, so an ordinal import must carry its
+// number - a bare "#ordinal" made the oledlg pattern undiagnosable
+// (telemetry 2026-12-06).
+static const char* pe_sym_display(const char* sym_name, u16 ordinal,
+                                  char* buf, size_t bufsz) {
+  if (sym_name) return sym_name;
+  snprintf(buf, bufsz, "#%u", (unsigned)ordinal);
+  return buf;
+}
+
 static std::vector<pe32_trap_binding> g_pe32_traps;
 // Keep this marker in data. A zero-returning function can be identical to a
 // valid bridge after the linker folds identical code in an optimized build.
@@ -938,15 +950,18 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
         }
         if (!fn) {
           char det[224];
+          char symbuf[16];
           snprintf(det, sizeof(det), "%s!%s", mod_name,
-                   sym_name ? sym_name : "#ordinal");
+                   pe_sym_display(sym_name, ordinal, symbuf, sizeof(symbuf)));
           return fail(&img, be, TRT_ERR_IMPORT, det);
         }
         memcpy(img.base + t, &fn, 8);  // bind IAT
         if (n_symbols == 0) {
           char line[256];
+          char symbuf[16];
           snprintf(line, sizeof(line), "trt: bind %s!%s -> %p", mod_name,
-                   sym_name ? sym_name : "#ordinal", fn);
+                   pe_sym_display(sym_name, ordinal, symbuf, sizeof(symbuf)),
+                   fn);
           logf_be(be, line);
         }
         ++bound; ++n_symbols;
@@ -1488,9 +1503,11 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
         if (!fn) {
           // Keep unused gaps mappable. Stop in the interpreter if reached.
           char line[256];
+          char symbuf[16];
           snprintf(line, sizeof(line),
                    "trt: PE32 import %s!%s is a NAMED GAP (guarded if reached)",
-                   mod_name, sym_name ? sym_name : "#ordinal");
+                   mod_name,
+                   pe_sym_display(sym_name, ordinal, symbuf, sizeof(symbuf)));
           logf_be(be, line);
           fn = &trt_pe32_missing_import_marker;
         }
@@ -1502,8 +1519,11 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
         if (is_trap) ++img.pe32_trap_count; else ++img.pe32_guestva_count;
         if (n_symbols == 0) {
           char line[256];
+          char symbuf[16];
           snprintf(line, sizeof(line), "trt: PE32 bind %s!%s -> %08x%s",
-                   mod_name, sym_name ? sym_name : "#ordinal", slot,
+                   mod_name,
+                   pe_sym_display(sym_name, ordinal, symbuf, sizeof(symbuf)),
+                   slot,
                    is_trap ? " (trap)" : " (guest VA)");
           logf_be(be, line);
         }
@@ -1683,9 +1703,11 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
             return fail_out(TRT_ERR_DELAY_IMPORT, "PE32 trap table full");
           {
             char gline[256];
+            char symbuf[16];
             snprintf(gline, sizeof(gline),
                      "trt: PE32 DELAY import %s!%s is a NAMED GAP (stubbed)",
-                     mod_name, sym_name ? sym_name : "#ordinal");
+                     mod_name,
+                     pe_sym_display(sym_name, ordinal, symbuf, sizeof(symbuf)));
             logf_be(be, gline);
           }
           memcpy(img.base + iat_rva + t, &slot, 4);

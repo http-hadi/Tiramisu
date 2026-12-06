@@ -2586,6 +2586,54 @@ static i32 TRT_GUEST_ABI ndf_NdfExecuteDiagnosis(void*, void*) {
   return E_NOTIMPL_;
 }
 
+
+// oledlg.dll (OLE common dialogs): no OLE UI exists on the console, so
+// every dialog entry point reports Cancel and every query reports
+// failure, exactly like a user backing out of each dialog. The module
+// must RESOLVE: MFC-era tools (SONIC MEGA COLLECTION PLUS's
+// configurater.exe, telemetry 2026-12-06, 7 records) import it by
+// ordinal and exit when the import fails. Ordinal map per Wine's
+// oledlg.spec; the "#N" table aliases are how the resolver looks up
+// ordinal imports (see module_table.cpp). OLEUI_CANCEL = 1,
+// OLEUI_SUCCESS = 0.
+static u32 TRT_GUEST_ABI ole_OleUIAddVerbMenuA(void*, const char*, i32, i32,
+                                               i32, i32, i32, i32, void*) {
+  return 0;  // no OLE verbs exist to add
+}
+static u32 TRT_GUEST_ABI ole_OleUIAddVerbMenuW(void*, const u16*, i32, i32,
+                                               i32, i32, i32, i32, void*) {
+  return 0;
+}
+static i32 TRT_GUEST_ABI ole_OleUICanConvertOrActivateAs(void*, i32, i32) {
+  return (i32)0x80004005;  // E_FAIL: no OLE registry/conversion data
+}
+static u32 TRT_GUEST_ABI ole_OleUIInsertObjectA(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIInsertObjectW(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIPasteSpecialA(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIPasteSpecialW(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIEditLinksA(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIEditLinksW(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIChangeIconA(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIChangeIconW(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIConvertA(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIConvertW(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIBusyA(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIBusyW(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIObjectPropertiesA(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIObjectPropertiesW(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIChangeSourceA(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIChangeSourceW(void*) { return 1; }
+static u32 TRT_GUEST_ABI ole_OleUIUpdateLinksA(void*, i32, const char*, i32) {
+  return 0;  // no links updated
+}
+static u32 TRT_GUEST_ABI ole_OleUIUpdateLinksW(void*, i32, const u16*, i32) {
+  return 0;
+}
+static i32 TRT_GUEST_ABI ole_OleUIPromptUserA(i32, void*) {
+  return 2;  // IDCANCEL (varargs in the real API; extra args ignored)
+}
+static i32 TRT_GUEST_ABI ole_OleUIPromptUserW(i32, void*) { return 2; }
+
 // wintab32.dll (Wacom tablet API): the module must LOAD - launchers that
 // probe for a tablet can treat a failed load as fatal. No tablet exists, so
 // every entry point reports none, like a PC with no tablet driver active.
@@ -3314,6 +3362,59 @@ extern "C" int trt_bridge_register_sys_extras(void) {
   };
   trt_module_register("wintab32.dll", TRT_ROUTE_BUILTIN, k_wintab32,
                       (int)(sizeof(k_wintab32) / sizeof(k_wintab32[0])));
+
+  static const trt_named_fn k_oledlg[] = {
+      {"OleUIAddVerbMenuA", (void*)&ole_OleUIAddVerbMenuA},
+      {"OleUIAddVerbMenuW", (void*)&ole_OleUIAddVerbMenuW},
+      {"OleUICanConvertOrActivateAs", (void*)&ole_OleUICanConvertOrActivateAs},
+      {"OleUIInsertObjectA", (void*)&ole_OleUIInsertObjectA},
+      {"OleUIInsertObjectW", (void*)&ole_OleUIInsertObjectW},
+      {"OleUIPasteSpecialA", (void*)&ole_OleUIPasteSpecialA},
+      {"OleUIPasteSpecialW", (void*)&ole_OleUIPasteSpecialW},
+      {"OleUIEditLinksA", (void*)&ole_OleUIEditLinksA},
+      {"OleUIEditLinksW", (void*)&ole_OleUIEditLinksW},
+      {"OleUIChangeIconA", (void*)&ole_OleUIChangeIconA},
+      {"OleUIChangeIconW", (void*)&ole_OleUIChangeIconW},
+      {"OleUIConvertA", (void*)&ole_OleUIConvertA},
+      {"OleUIConvertW", (void*)&ole_OleUIConvertW},
+      {"OleUIBusyA", (void*)&ole_OleUIBusyA},
+      {"OleUIBusyW", (void*)&ole_OleUIBusyW},
+      {"OleUIObjectPropertiesA", (void*)&ole_OleUIObjectPropertiesA},
+      {"OleUIObjectPropertiesW", (void*)&ole_OleUIObjectPropertiesW},
+      {"OleUIChangeSourceA", (void*)&ole_OleUIChangeSourceA},
+      {"OleUIChangeSourceW", (void*)&ole_OleUIChangeSourceW},
+      {"OleUIUpdateLinksA", (void*)&ole_OleUIUpdateLinksA},
+      {"OleUIUpdateLinksW", (void*)&ole_OleUIUpdateLinksW},
+      {"OleUIPromptUserA", (void*)&ole_OleUIPromptUserA},
+      {"OleUIPromptUserW", (void*)&ole_OleUIPromptUserW},
+      {"OleUIPromtUserA", (void*)&ole_OleUIPromptUserA},
+      {"OleUIPromtUserW", (void*)&ole_OleUIPromptUserW},
+      {"#1", (void*)&ole_OleUIAddVerbMenuA},
+      {"#2", (void*)&ole_OleUICanConvertOrActivateAs},
+      {"#3", (void*)&ole_OleUIInsertObjectA},
+      {"#4", (void*)&ole_OleUIPasteSpecialA},
+      {"#5", (void*)&ole_OleUIEditLinksA},
+      {"#6", (void*)&ole_OleUIChangeIconA},
+      {"#7", (void*)&ole_OleUIConvertA},
+      {"#8", (void*)&ole_OleUIBusyA},
+      {"#9", (void*)&ole_OleUIUpdateLinksA},
+      {"#10", (void*)&ole_OleUIPromptUserA},
+      {"#11", (void*)&ole_OleUIObjectPropertiesA},
+      {"#12", (void*)&ole_OleUIChangeSourceA},
+      {"#13", (void*)&ole_OleUIPromptUserW},
+      {"#14", (void*)&ole_OleUIAddVerbMenuW},
+      {"#15", (void*)&ole_OleUIBusyW},
+      {"#16", (void*)&ole_OleUIChangeIconW},
+      {"#17", (void*)&ole_OleUIChangeSourceW},
+      {"#18", (void*)&ole_OleUIConvertW},
+      {"#19", (void*)&ole_OleUIEditLinksW},
+      {"#20", (void*)&ole_OleUIInsertObjectW},
+      {"#21", (void*)&ole_OleUIObjectPropertiesW},
+      {"#22", (void*)&ole_OleUIPasteSpecialW},
+      {"#23", (void*)&ole_OleUIUpdateLinksW},
+  };
+  trt_module_register("oledlg.dll", TRT_ROUTE_BUILTIN, k_oledlg,
+                      (int)(sizeof(k_oledlg) / sizeof(k_oledlg[0])));
 
   static const trt_named_fn k_libcef[] = {
       {"cef_string_utf16_clear", (void*)&cef_string_utf16_clear_fn},
