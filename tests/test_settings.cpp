@@ -59,7 +59,7 @@ int main() {
   CHECK(d.mouse_speed == 50 && d.wheel_speed == 50 && d.pad_vibration &&
             d.write_watch && d.os_major == 10 && d.os_build == 19045 &&
             d.default_input == "auto" && d.log_lines == 14 &&
-            d.deferred_vmem_threshold_mb == 16,
+            d.deferred_vmem_threshold_mb == 16 && !d.startup_animation,
         "defaults with no settings.ini present");
 
   // 2. store -> save -> load round-trip
@@ -75,6 +75,7 @@ int main() {
   s.write_watch = false;
   s.steam_auth = false;
   s.show_qr = false;
+  s.startup_animation = true;
   s.log_lines = 30;
   s.deferred_vmem_threshold_mb = 32;
   longan::settings_store(s, root);
@@ -86,7 +87,7 @@ int main() {
   CHECK(r.default_input == "pad2kbm" && r.mouse_speed == 88 &&
             r.wheel_speed == 12 && !r.pad_vibration && !r.write_watch &&
             !r.steam_auth && !r.show_qr && r.log_lines == 30 &&
-            r.win11_personality && r.deferred_vmem_threshold_mb == 32,
+            r.win11_personality && r.deferred_vmem_threshold_mb == 32 && r.startup_animation,
         "round-trip restores every field");
 
   // 3. bridge getters see the same values
@@ -113,7 +114,8 @@ int main() {
   CHECK(longan::settings_get().mouse_speed == 33 &&
             longan::settings_get().wheel_speed == 66,
         "partial ini values applied");
-  CHECK(longan::settings_get().default_input == "auto",
+  CHECK(longan::settings_get().default_input == "auto" &&
+            !longan::settings_get().startup_animation,
         "missing keys restore built-in defaults");
 
   // 5. clamping on apply and on store

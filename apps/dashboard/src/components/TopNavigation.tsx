@@ -1,4 +1,4 @@
-import { Monitor, Wifi } from 'lucide-react';
+import { Wifi } from 'lucide-react';
 import type { NavTabId } from '../utils/dashboardLogic';
 
 interface TopNavigationProps {
@@ -32,7 +32,7 @@ export function TopNavigation({ activeTab, onSelectTab, onOpenHome, onOpenNetwor
             <Wifi size={19} />
           </button>
           <button type="button" className="icon-action" onClick={onOpenArchModal} aria-label="Console details">
-            <Monitor size={19} />
+            <img className="status-logo" src="/assets/tiramisu/avatar_bear.png" alt="" />
           </button>
         </div>
       </div>

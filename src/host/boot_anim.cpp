@@ -215,10 +215,11 @@ void boot_anim_skip() {
     release_locked();
   }
   audio_stop_voice(k_boot_voice_id);
-  log_line("boot_anim: skipped by user");
+  log_line("boot_anim: stopped");
 }
 
-bool boot_anim_get_frame(std::vector<uint8_t>* out_bgra, unsigned* out_w,
+bool boot_anim_get_frame(uint64_t uploaded_frame_id,
+                         std::vector<uint8_t>* out_bgra, unsigned* out_w,
                          unsigned* out_h, uint64_t* out_frame_id,
                          float* out_opacity) {
   std::lock_guard<std::mutex> lk(g_mu);
@@ -252,7 +253,7 @@ bool boot_anim_get_frame(std::vector<uint8_t>* out_bgra, unsigned* out_w,
   if (out_w) *out_w = g_anim.dec_w;
   if (out_h) *out_h = g_anim.dec_h;
   if (out_frame_id) *out_frame_id = g_anim.frame_ver;
-  if (out_bgra) *out_bgra = g_anim.bgra;
+  if (out_bgra && uploaded_frame_id != g_anim.frame_ver) *out_bgra = g_anim.bgra;
   return true;
 }
 

@@ -60,6 +60,7 @@ constexpr dashboard_setting<bool> dashboard_flags[] = {
     {"fsb_decode", &host_settings::fsb_decode},
     {"crash_report", &host_settings::crash_report},
     {"bg_motion", &host_settings::bg_motion},
+    {"startup_animation", &host_settings::startup_animation},
 };
 constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"mouse_speed", &host_settings::mouse_speed},
@@ -373,6 +374,7 @@ std::string host_settings::to_ini() const {
            theme_preset, bg_style, bg_brightness);
   s += buf;
   s += bg_motion ? "bg_motion=1\n" : "bg_motion=0\n";
+  s += startup_animation ? "startup_animation=1\n" : "startup_animation=0\n";
   return s;
 }
 
@@ -479,6 +481,8 @@ int host_settings::apply_ini(const std::string& text) {
       bg_brightness = clampi(atoi(val.c_str()), 50, 100);
     } else if (key == "bg_motion") {
       bg_motion = (val == "1" || val == "true");
+    } else if (key == "startup_animation") {
+      startup_animation = (val == "1" || val == "true");
     } else {
       continue;  // Unknown keys do not count toward the applied total.
     }
@@ -513,7 +517,7 @@ static std::string settings_environment_ini() {
       "texture_quality", "log_lines",
       "mod_profile",    "mod_path",           "mods_enabled",
       "theme_preset",   "bg_style",           "bg_brightness",
-      "bg_motion"};
+      "bg_motion", "startup_animation"};
   std::string text;
   for (const char* key : k_keys) {
     std::string env = "TIRAMISU_";

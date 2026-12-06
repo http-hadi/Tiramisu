@@ -21,7 +21,8 @@ void boot_anim_skip();
 
 // Advance clock, stream audio slice, and return the current premultiplied BGRA
 // frame when active. out_opacity fades 1.0 -> 0.0 during the final 0.45s.
-bool boot_anim_get_frame(std::vector<uint8_t>* out_bgra, unsigned* out_w,
+bool boot_anim_get_frame(uint64_t uploaded_frame_id,
+                         std::vector<uint8_t>* out_bgra, unsigned* out_w,
                          unsigned* out_h, uint64_t* out_frame_id,
                          float* out_opacity);
 

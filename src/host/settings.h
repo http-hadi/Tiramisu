@@ -78,6 +78,7 @@ struct host_settings {
   int bg_style = 2;                    // 0=Waves, 1=Gradient, 2=Solid, 3=Aurora, 4=Starfield, 5=Particles, 6=Plasma, 7=Neon Grid
   int bg_brightness = 100;             // 50..100 percent
   bool bg_motion = true;               // animate background shader
+  bool startup_animation = false;     // enter the dashboard directly by default
 
   std::string to_ini() const;
   // Apply parsed ini on top of the current values (missing keys keep

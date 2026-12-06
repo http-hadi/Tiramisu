@@ -41,6 +41,7 @@
 .app-bar-tools { display: flex; justify-content: flex-end; gap: 4px; }
 .icon-action { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 6px; color: var(--secondary); }
 .icon-action:hover { background: var(--raised); color: var(--ink); }
+.status-logo { width: 30px; height: 30px; border-radius: 50%; object-fit: contain; }
 .workspace { padding-block: 0 28px; }
 .workspace-context { display: flex; gap: 16px; align-items: center; justify-content: space-between; min-height: 57px; color: var(--secondary); font: 500 12px var(--font-mono); }
 .workspace-context span:first-child { color: var(--ink); }

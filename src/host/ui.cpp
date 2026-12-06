@@ -12,6 +12,7 @@
 #include "settings.h"
 #include "steam_client.h"
 #include "webxfer.h"
+#include "tiramisu_mascot.h"
 #include "ui_sfx.h"
 
 #include <algorithm>
@@ -125,7 +126,8 @@ IDWriteTextFormat* g_f_small = nullptr;   // 14pt Normal
 IDWriteTextFormat* g_f_mono = nullptr;    // 13.5pt Consolas
 IDWriteTextFormat* g_f_btn = nullptr;     // 12.5pt Bold centered
 
-// Game artwork and the optional boot background, owned by the renderer.
+// The top-right logo and game artwork use device-owned bitmaps.
+ID2D1Bitmap* g_logo_bmp = nullptr;
 struct gpu_cover {
   ID2D1Bitmap* bmp = nullptr;
   uint64_t version = 0;
@@ -136,6 +138,7 @@ std::unordered_map<std::string, gpu_cover> g_cover_bmps;
 std::unordered_map<std::string, gpu_cover> g_hero_bmps;
 std::unordered_map<std::string, gpu_cover> g_portrait_bmps;
 ID2D1Bitmap* g_boot_bmp = nullptr;
+std::vector<uint8_t> g_boot_upload;
 uint64_t g_boot_frame_ver = 0;
 
 // Dashboard state
@@ -1233,14 +1236,12 @@ void draw_top_navigation() {
       // 3. Wi-Fi icon (same size/state logic)
       draw_wifi_icon(nl.wifi_cx, nl.wifi_cy, nl.wifi_size, !g_transfer_url.empty());
 
-      const float mark = sc(8.0f);
-      const float cx = nl.av_x + nl.av_sz * .5f;
-      const float cy = nl.av_y + nl.av_sz * .5f;
       stroke_rrect(nl.av_x, nl.av_y, nl.av_sz, nl.av_sz, sc(8.0f), g_br_border_hi, sc(1.0f));
-      for (int stroke = 0; stroke < 3; ++stroke) {
-        const float y = cy + sc(5.0f * (stroke - 1));
-        g_ctx->DrawLine({cx - mark, y + sc(2.0f)},
-                        {cx + mark - sc(2.0f * stroke), y - sc(3.0f)}, g_br_accent, sc(2.0f));
+      if (g_logo_bmp) {
+        const float inset = sc(3.0f);
+        const auto dst = D2D1::RectF(nl.av_x + inset, nl.av_y + inset,
+                                    nl.av_x + nl.av_sz - inset, nl.av_y + nl.av_sz - inset);
+        g_ctx->DrawBitmap(g_logo_bmp, &dst, 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
       }
 
     }
@@ -4556,8 +4557,10 @@ int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
     return hr;
   }
   ui_apply_theme_if_dirty();
-
-
+  const auto logo_properties = D2D1::BitmapProperties(
+      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+  g_ctx->CreateBitmap(D2D1::SizeU(k_mascot_w, k_mascot_h), k_mascot_bgra,
+                      k_mascot_w * 4, logo_properties, &g_logo_bmp);
   return S_OK;
 }
 
@@ -4581,6 +4584,9 @@ void ui_shutdown() {
     if (p) { p->Release(); p = nullptr; }
   };
   rel(g_boot_bmp);
+  g_boot_frame_ver = 0;
+  std::vector<uint8_t>().swap(g_boot_upload);
+  rel(g_logo_bmp);
   rel(g_br_white); rel(g_br_accent); rel(g_br_accent2); rel(g_br_ink);
   rel(g_br_sub); rel(g_br_dim); rel(g_br_glass); rel(g_br_glass2);
   rel(g_br_border); rel(g_br_border_hi); rel(g_br_pill_bg); rel(g_br_shadow);
@@ -5578,6 +5584,41 @@ void ui_render() {
     if (g_toast_ttl < 0.0f) g_toast_ttl = 0.0f;
   }
 
+  // Upload optional video before opening the dashboard's draw batch. Retain
+  // one texture and only copy pixels when the decoder advances.
+  unsigned boot_w = 0, boot_h = 0;
+  uint64_t boot_version = 0;
+  float boot_opacity = 0.0f;
+  bool boot_active = boot_anim_get_frame(g_boot_frame_ver, &g_boot_upload,
+      &boot_w, &boot_h, &boot_version, &boot_opacity);
+  if (boot_active && g_boot_frame_ver != boot_version) {
+    HRESULT upload;
+    if (g_boot_bmp && g_boot_bmp->GetPixelSize().width == boot_w &&
+        g_boot_bmp->GetPixelSize().height == boot_h) {
+      upload = g_boot_bmp->CopyFromMemory(nullptr, g_boot_upload.data(), boot_w * 4);
+    } else {
+      if (g_boot_bmp) g_boot_bmp->Release();
+      g_boot_bmp = nullptr;
+      const auto props = D2D1::BitmapProperties(
+          D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+      upload = g_ctx->CreateBitmap(D2D1::SizeU(boot_w, boot_h), g_boot_upload.data(),
+                                   boot_w * 4, props, &g_boot_bmp);
+    }
+    if (SUCCEEDED(upload) && g_boot_bmp) {
+      g_boot_frame_ver = boot_version;
+    } else {
+      log_line("boot_anim: bitmap upload failed; showing the dashboard");
+      boot_anim_skip();
+      boot_active = false;
+    }
+  }
+  if (!boot_active && (g_boot_bmp || !g_boot_upload.empty())) {
+    if (g_boot_bmp) g_boot_bmp->Release();
+    g_boot_bmp = nullptr;
+    g_boot_frame_ver = 0;
+    std::vector<uint8_t>().swap(g_boot_upload);
+  }
+
   ID2D1Image* old_target = nullptr;
   g_ctx->GetTarget(&old_target);
   ID2D1Bitmap1* bmp = nullptr;
@@ -5597,23 +5638,10 @@ void ui_render() {
     g_ctx->SetTarget(bmp);
     g_ctx->BeginDraw();
 
-    // Check if the full-screen HD Tiramisu startup boot animation is playing
-    std::vector<uint8_t> boot_bgra;
-    unsigned bw = 0, bh = 0;
-    uint64_t bver = 0;
-    float bop = 0.0f;
-    const bool boot_active =
-        boot_anim_get_frame(&boot_bgra, &bw, &bh, &bver, &bop);
-    if (!boot_active && g_boot_bmp) {
-      g_boot_bmp->Release();
-      g_boot_bmp = nullptr;
-      g_boot_frame_ver = 0;
-    }
-
     // Hold the dashboard entrance choreography at t=0 while the boot animation
     // is opaque, then trigger the smooth staggered drop-in the exact moment the
     // boot animation begins dissolving (or is skipped)!
-    if (boot_active && bop >= 0.995f) {
+    if (boot_active && boot_opacity >= 0.995f) {
       g_boot_was_active = true;
       g_intro_t = 0.0f;
       g_tab_t = 0.0f;
@@ -5629,7 +5657,7 @@ void ui_render() {
 
     // Draw dashboard underneath whenever boot animation isn't 100% opaque
     // (gives a silky 0.45s crossfade dissolve straight into the choreographed entrance!)
-    if (!boot_active || bop < 0.995f) {
+    if (!boot_active || boot_opacity < 0.995f) {
       ui_apply_theme_if_dirty();
       if (g_screen == UI_QUICKMENU) {
         draw_quick_menu();
@@ -5699,27 +5727,12 @@ void ui_render() {
       if (!boot_active) draw_vector_cursor();
     }
 
-    if (boot_active && bw > 0 && bh > 0) {
-      if (!g_boot_bmp || g_boot_frame_ver != bver) {
-        if (g_boot_bmp) {
-          g_boot_bmp->Release();
-          g_boot_bmp = nullptr;
-        }
-        D2D1_BITMAP_PROPERTIES bp2 = D2D1::BitmapProperties(
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                              D2D1_ALPHA_MODE_PREMULTIPLIED));
-        if (SUCCEEDED(g_ctx->CreateBitmap(D2D1::SizeU(bw, bh), boot_bgra.data(),
-                                          bw * 4, bp2, &g_boot_bmp))) {
-          g_boot_frame_ver = bver;
-        }
-      }
-      if (g_boot_bmp) {
-        if (bop >= 0.995f) g_ctx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
-        D2D1_RECT_F dst{0.0f, 0.0f, g_w, g_h};
-        D2D1_RECT_F src{0.0f, 0.0f, (float)bw, (float)bh};
-        g_ctx->DrawBitmap(g_boot_bmp, &dst, bop,
-                          D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &src);
-      }
+    if (boot_active && g_boot_bmp) {
+      if (boot_opacity >= 0.995f) g_ctx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+      const D2D1_RECT_F dst{0.0f, 0.0f, g_w, g_h};
+      const D2D1_RECT_F src{0.0f, 0.0f, (float)boot_w, (float)boot_h};
+      g_ctx->DrawBitmap(g_boot_bmp, &dst, boot_opacity,
+                        D2D1_INTERPOLATION_MODE_LINEAR, &src);
     }
 
     const auto drawn = g_ctx->EndDraw();

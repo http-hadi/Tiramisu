@@ -210,7 +210,7 @@ inline bool delete_dir_recursive_host(const std::string& path) {
 
 // dashboard settings screen state (rows mirror longan::host_settings;
 // the string/int buffers are edited here, applied via settings_store)
-longan::ui_setting g_set_rows[28];
+longan::ui_setting g_set_rows[29];
 int g_set_count = 0;
 int g_set_selected = 0;
 longan::ui_screen g_screen = longan::UI_SHELF;
@@ -2580,6 +2580,9 @@ void sync_settings_rows() {
   wcscpy(g_set_rows[i].label, L"Check for updates");
   set_bool(g_set_rows[i], s.check_for_updates);
   ++i;
+  wcscpy(g_set_rows[i].label, L"Play startup animation");
+  set_bool(g_set_rows[i], s.startup_animation);
+  ++i;
   g_set_count = i;
 }
 
@@ -2636,6 +2639,8 @@ void apply_settings_rows() {
       s.bg_motion = (wcscmp(r.value, L"1") == 0);
     } else if (i == 27) {
       s.check_for_updates = (wcscmp(r.value, L"1") == 0);
+    } else if (i == 28) {
+      s.startup_animation = (wcscmp(r.value, L"1") == 0);
     }
   }
   if (!s.crash_report) longan::telemetry_purge_queue(g_local_state);
@@ -3883,7 +3888,8 @@ struct tiramisu_host
       longan::telemetry_purge_queue(g_local_state);
     }
     longan::update_check_start_async();
-    if (!install.empty() && !longan::motion::reduced()) {
+    if (!install.empty() && longan::settings_get_global().startup_animation &&
+        !longan::motion::reduced()) {
       longan::boot_anim_start(install + "\\boot_anim.tanim");
     }
   }
