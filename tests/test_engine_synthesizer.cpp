@@ -1405,6 +1405,54 @@ int main() {
     }
   }
 
+  printf("== 21. Game-needs knowledge layer ==\n");
+  {
+    trt_game_needs n;
+    CHECK(trt_game_needs_lookup("Muck", nullptr, &n) && n.found &&
+              std::string(n.engine_detail) == "Unity Mono" &&
+              std::string(n.runtimes).find("vcrun2022") != std::string::npos &&
+              !n.anticheat,
+          "needs-db: Muck matches with Unity Mono detail and vcrun2022");
+    CHECK(trt_game_needs_lookup("ELDEN RING!", nullptr, &n) && n.anticheat,
+          "needs-db: name normalization finds Elden Ring and its anti-cheat");
+    CHECK(trt_game_needs_lookup("Some Folder", "Muck.exe", &n) &&
+              std::string(n.engine_detail) == "Unity Mono",
+          "needs-db: executable stem is the fallback key");
+    CHECK(!trt_game_needs_lookup("Definitely Not A Game 98765", nullptr, &n),
+          "needs-db: unknown titles do not match");
+
+    mkdir("tests/out/needs_games", 0755);
+    const std::string root = "tests/out/needs_games/Muck";
+    mkdir(root.c_str(), 0755);
+    make_pe_with_imports(root + "/Muck.exe", 0x20b,
+                         {"UnityPlayer.dll", "d3d11.dll"});
+    trt_engine_profile prof;
+    CHECK(trt_synthesize_engine(root.c_str(), "Muck.exe", &prof),
+          "needs-db: synthesis runs for a database title");
+    CHECK(prof.needs_engine_detail == "Unity Mono" &&
+              std::find(prof.needs_runtimes.begin(), prof.needs_runtimes.end(),
+                        "vcrun2022") != prof.needs_runtimes.end(),
+          "needs-db: profile carries the record's runtimes");
+    CHECK(std::find(prof.synthetic_shims.begin(), prof.synthetic_shims.end(),
+                    "msvcp140.dll:bridge_msvcrt") !=
+              prof.synthetic_shims.end(),
+          "needs-db: runtime shims merge into the profile's shim list");
+
+    const std::string er = "tests/out/needs_games/Elden Ring";
+    mkdir(er.c_str(), 0755);
+    make_pe_with_imports(er + "/EldenRing.exe", 0x20b,
+                         {"d3d12.dll", "dxgi.dll"});
+    trt_engine_profile er_prof;
+    CHECK(trt_synthesize_engine(er.c_str(), "EldenRing.exe", &er_prof) &&
+              er_prof.needs_anticheat,
+          "needs-db: Elden Ring profile is flagged for anti-cheat");
+    trt_host_caps none{};
+    trt_preflight_report rep;
+    trt_engine_launch_preflight(&er_prof, &none, &rep);
+    CHECK((rep.blockers & TRT_PRE_ANTI_CHEAT) != 0,
+          "needs-db: preflight blocks on database-known anti-cheat");
+  }
+
   printf("ALL ENGINE SYNTHESIZER CHECKS PASSED CLEANLY.\n");
   return 0;
 }

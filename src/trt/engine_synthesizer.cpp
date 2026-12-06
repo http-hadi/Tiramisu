@@ -227,6 +227,70 @@ const char* import_probe_name(trt_import_probe probe) {
   return "unknown";
 }
 
+// ---- Knowledge layer: the game-needs database (data/game-needs.json,
+// generated into gen_game_needs.inc by tools/gen_game_needs.py). Records
+// carry what the import table cannot show: the runtime families a title
+// needs, the bridge shims that service them, and anti-cheat that is not
+// visible as an import of the main executable.
+struct trt_needs_row {
+  const char* key;
+  const char* engine_detail;
+  const char* scripting;
+  const char* name;
+  int anticheat;
+  const char* runtimes;
+  const char* shims;
+  const char* notes;
+};
+#include "gen_game_needs.inc"
+
+static std::string needs_normalize(const char* s) {
+  std::string out;
+  if (!s) return out;
+  for (const char* p = s; *p; ++p) {
+    char c = *p;
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out += c;
+  }
+  return out;
+}
+
+extern "C" bool trt_game_needs_lookup(const char* game_name,
+                                      const char* exe_name,
+                                      trt_game_needs* out) {
+  if (!out) return false;
+  *out = trt_game_needs{};
+  const trt_needs_row* hit = nullptr;
+  std::string key = needs_normalize(game_name);
+  if (!key.empty()) {
+    for (int i = 0; i < k_game_needs_count; ++i) {
+      if (key == k_game_needs[i].key) { hit = &k_game_needs[i]; break; }
+    }
+  }
+  if (!hit && exe_name) {
+    std::string stem = exe_name;
+    size_t slash = stem.find_last_of("/\\");
+    if (slash != std::string::npos) stem = stem.substr(slash + 1);
+    size_t dot = stem.find_last_of('.');
+    if (dot != std::string::npos) stem = stem.substr(0, dot);
+    key = needs_normalize(stem.c_str());
+    if (!key.empty()) {
+      for (int i = 0; i < k_game_needs_count; ++i) {
+        if (key == k_game_needs[i].key) { hit = &k_game_needs[i]; break; }
+      }
+    }
+  }
+  if (!hit) return false;
+  out->found = true;
+  out->engine_detail = hit->engine_detail;
+  out->scripting = hit->scripting;
+  out->anticheat = hit->anticheat != 0;
+  out->runtimes = hit->runtimes;
+  out->shims = hit->shims;
+  out->notes = hit->notes;
+  return true;
+}
+
 // One profile.json writer: the synthesizer calls it once, the launch preflight
 // calls it again with the verdict attached, so the file the user reads always
 // matches the profile the launch used.
@@ -316,6 +380,14 @@ bool write_profile_json(const std::string& base_dir,
     fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->synthetic_shims[i]).c_str());
   }
   fprintf(pf, "],\n");
+  fprintf(pf, "  \"needs\": {\"engine_detail\": \"%s\", \"anticheat\": %s, \"runtimes\": [",
+          json_escape(p->needs_engine_detail).c_str(),
+          p->needs_anticheat ? "true" : "false");
+  for (size_t i = 0; i < p->needs_runtimes.size(); ++i) {
+    fprintf(pf, "%s\"%s\"", i ? ", " : "",
+            json_escape(p->needs_runtimes[i]).c_str());
+  }
+  fprintf(pf, "]},\n");
   fprintf(pf, "  \"cmdline\": [");
   for (size_t i = 0; i < p->cmdline_args.size(); ++i) {
     fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->cmdline_args[i]).c_str());
@@ -1602,6 +1674,50 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     add_shim("tbs.dll", "bridge_sys_extras");
   }
 
+  // 9b. Knowledge layer: merge the game-needs record for this title
+  //     (required runtimes and their servicing shims, engine detail,
+  //     known anti-cheat) into the profile.
+  {
+    trt_game_needs needs;
+    if (trt_game_needs_lookup(game_name.c_str(),
+                              out_profile->main_exe_rel.c_str(), &needs)) {
+      out_profile->needs_engine_detail =
+          needs.engine_detail ? needs.engine_detail : "";
+      out_profile->needs_anticheat = needs.anticheat;
+      auto split_csv = [](const char* csv, std::vector<std::string>* dst) {
+        if (!csv) return;
+        std::string s = csv;
+        size_t pos = 0;
+        while (pos <= s.size()) {
+          size_t comma = s.find(',', pos);
+          std::string one =
+              s.substr(pos, comma == std::string::npos
+                                ? std::string::npos
+                                : comma - pos);
+          if (!one.empty()) dst->push_back(one);
+          if (comma == std::string::npos) break;
+          pos = comma + 1;
+        }
+      };
+      split_csv(needs.runtimes, &out_profile->needs_runtimes);
+      std::vector<std::string> shim_pairs;
+      split_csv(needs.shims, &shim_pairs);
+      for (const auto& pair : shim_pairs) {
+        size_t colon = pair.find(':');
+        if (colon != std::string::npos) {
+          add_shim(pair.substr(0, colon).c_str(),
+                   pair.substr(colon + 1).c_str());
+        }
+      }
+      char line[640];
+      snprintf(line, sizeof(line),
+               "synthesizer: needs-db match for %s: %s (runtimes: %s)",
+               game_name.c_str(), out_profile->needs_engine_detail.c_str(),
+               needs.runtimes ? needs.runtimes : "");
+      trt_core_log(line);
+    }
+  }
+
   // 10. Persist .tiramisu/profile.json (valid JSON: every string escaped) and
   //     .tiramisu/shims.txt. The preflight rewrites the same file with its
   //     verdict under "preflight".
@@ -2035,6 +2151,19 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
     block(TRT_PRE_ANTI_CHEAT,
           "anti-cheat imported (" + join(ac, 3) +
               "): the kernel-level driver cannot exist here, the title refuses to start");
+  }
+  if (ac.empty() && prof->needs_anticheat) {
+    block(TRT_PRE_ANTI_CHEAT,
+          "anti-cheat known from the game-needs database (not an import of "
+          "the main executable): the kernel-level driver cannot exist here, "
+          "the title refuses to start");
+  }
+  if (!prof->needs_runtimes.empty()) {
+    note("game-needs database: requires runtimes " +
+         join(prof->needs_runtimes, 4) +
+         (prof->needs_engine_detail.empty()
+              ? ""
+              : " (" + prof->needs_engine_detail + ")"));
   }
   if (!stub_core.empty()) {
     block(TRT_PRE_STUB_MODULES,

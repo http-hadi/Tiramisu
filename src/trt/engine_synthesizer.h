@@ -126,6 +126,12 @@ struct trt_engine_profile {
   std::vector<std::string> cmdline_args;
   // Bridge modules Tiramisu will service for this title, "module:bridge".
   std::vector<std::string> synthetic_shims;
+  // Knowledge layer: the shipped game-needs database record matched to
+  // this title (data/game-needs.json — public compatibility sources plus
+  // Tiramisu telemetry). Empty/false when no record matches.
+  std::vector<std::string> needs_runtimes;
+  std::string needs_engine_detail;
+  bool needs_anticheat = false;
   // Lower-case imports from the executable and its reachable bundled DLLs.
   std::vector<std::string> imported_modules;
   // Ordinary imports reachable without following a delay-loaded dependency.
@@ -134,6 +140,18 @@ struct trt_engine_profile {
   std::vector<trt_import_dependency> dependencies;
   size_t dependency_edges_omitted = 0;
   std::string summary;
+};
+
+// One game-needs database record, flattened for the caller. The strings
+// point into the static generated table (src/trt/gen_game_needs.inc).
+struct trt_game_needs {
+  bool found = false;
+  const char* engine_detail = nullptr;  // e.g. "Unity 2021.3 Mono"
+  const char* scripting = nullptr;      // "Mono" | "IL2CPP" | nullptr
+  bool anticheat = false;               // database-known kernel anti-cheat
+  const char* runtimes = nullptr;       // comma-separated runtime ids
+  const char* shims = nullptr;          // comma-separated module:bridge pairs
+  const char* notes = nullptr;
 };
 
 struct trt_backend;
@@ -174,6 +192,12 @@ extern "C" {
 
 // Read explicit install metadata. Zero means no usable identity.
 uint32_t trt_steam_read_appid(const char* game_dir);
+
+// Knowledge-layer lookup in the shipped game-needs database. Matches the
+// normalized game name first, then the executable's file stem. Returns
+// true and fills *out on a match.
+bool trt_game_needs_lookup(const char* game_name, const char* exe_name,
+                           trt_game_needs* out);
 
 // Synthesize engine profile for a game directory.
 // Automatically chooses the optimal executable, generates .tiramisu/profile.json
