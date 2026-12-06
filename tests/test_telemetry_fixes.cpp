@@ -138,6 +138,54 @@ static void test_unity_loader_and_crypto() {
   }
 }
 
+static void test_pe32_loader_and_crypto_layout() {
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  if (!ctx.mem.base) {
+    check(false, "reserve PE32 loader test address space");
+    return;
+  }
+  constexpr u32 input = 0x21000, count = 0x21100, result = 0x21200;
+  ctx.regs.esp = 0x30000u;
+  int nargs = 0, is_cdecl = 0;
+  const auto call = [&](const char* module, const char* name,
+                        std::initializer_list<u32> args) {
+    ctx.running = 1;
+    ctx.execution = X86_EXEC_OK;
+    u32 stack = ctx.regs.esp;
+    x86_mem_write32(&ctx, stack, 0x10000);
+    for (u32 arg : args) {
+      stack += 4;
+      x86_mem_write32(&ctx, stack, arg);
+    }
+    return x86_dispatch_import(&ctx, -1, module, name, &nargs, &is_cdecl);
+  };
+
+  memcpy(ctx.mem.base + input, "wsock32.dll", 12);
+  const u32 module = call("kernel32.dll", "LoadLibraryA", {input});
+  x86_mem_write32(&ctx, result, 0);
+  x86_mem_write32(&ctx, result + 4, 0xdeadbeefu);
+  check(module && call("ntdll.dll", "LdrGetProcedureAddress", {module, 0, 12, result}) == 0 &&
+            nargs == 4 && !is_cdecl && x86_mem_read32(&ctx, result) >= 0xf0000000u &&
+            x86_mem_read32(&ctx, result + 4) == 0xdeadbeefu,
+        "PE32 LdrGetProcedureAddress returns a guest trap and writes exactly four bytes");
+  const u32 formatted = call("wsock32.dll", "#12", {0x0100007fu});
+  check(formatted && nargs == 1 && strcmp(reinterpret_cast<const char*>(
+            ctx.mem.base + formatted), "127.0.0.1") == 0,
+        "PE32 Winsock ordinal 12 returns a guest-addressable string");
+
+  memcpy(ctx.mem.base + input + 16, "abc", 3);
+  x86_mem_write32(&ctx, input, 3);
+  x86_mem_write32(&ctx, input + 4, input + 16);
+  x86_mem_write32(&ctx, count, 5);
+  const u8 der[] = {4, 3, 97, 98, 99};
+  check(call("crypt32.dll", "CryptEncodeObject", {1, 25, input, result, count}) == 1 &&
+            nargs == 5 && !is_cdecl && x86_mem_read32(&ctx, count) == sizeof(der) &&
+            memcmp(ctx.mem.base + result, der, sizeof(der)) == 0,
+        "PE32 CryptEncodeObject marshals a 32-bit blob and writes a DER octet string");
+  x86_mem_free(&ctx);
+}
+
 static void test_handles_and_sync() {
   check(trt_resolve_module(nullptr, "kernel32legacy.dll", "GetCurrentProcessId", 0) != nullptr,
         "kernel32legacy aliases kernel32");
@@ -1296,6 +1344,7 @@ int main(int argc, char** argv) {
 
   test_oledlg_module();
   test_unity_loader_and_crypto();
+  test_pe32_loader_and_crypto_layout();
   test_legacy_crt_and_dwm();
   test_volume_space();
   test_vc10_math_and_dde_lifetime();

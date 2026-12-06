@@ -1,5 +1,44 @@
 # Xbox crash triage, December 6, 2026
 
+## Evening snapshot and follow-up
+
+The read-only feed returned 1,235 records from 79 anonymous console IDs,
+through 19:18:39 UTC. The newer Muck and ULTRAKILL Demo exits on `0.2.36.0`
+recorded native fallback for `advapi32!CryptImportKey` and
+`advapi32!CryptEncrypt`. Master Key recorded the same fallback pattern for
+`crypt32!CryptEncodeObject`. These entries identify compatibility gaps
+encountered before exit 127. The feed does not establish which call caused any
+of those exits. The ATLYSS cluster still needs a trace that names the failing
+operation.
+
+- `LdrGetProcedureAddress` now resolves counted names and ordinals through
+  Tiramisu's guest module tables. It preserves the caller's Win32 last error.
+  PE32 callers receive guest addresses or traps. The launch report records
+  named misses and a bounded trace of successful lookups.
+- The CryptoAPI bridge uses Xbox CNG for RSA public-key encryption and CBC
+  encryption and decryption with imported AES plaintext keys. It handles
+  sizing calls, CryptoAPI's RSA byte order, CBC feedback and key lifetime.
+  `CryptEncodeObject` writes DER for RSA public keys, SubjectPublicKeyInfo and
+  octet strings. Wrapped and private-key blobs, other encodings and CSP-backed
+  key stores remain outside this implementation.
+- Both WEBFISHING fault rows are from `0.2.36.0`. All 58 OpenGL names visible in
+  their import lists and event tails already resolve in `0.2.37.0`.
+  The reports also showed `wsock32!#12` and `winmm!midiInGetID` falling
+  through to Windows. The former now formats the IPv4 address through the
+  Winsock bridge. Since this runtime advertises zero MIDI input devices, the
+  latter returns `MMSYSERR_INVALHANDLE` for unavailable input handles.
+
+The signed `0.2.37.2` private preview ran a nine-step PE64 fixture on Series S.
+It verified an AES known-answer vector and round trip, RSA public-key
+encryption, DER output, native loader hits and misses, Winsock ordinal
+formatting and WinMM's input result. The host logged the missing fixture
+symbol with `STATUS_PROCEDURE_NOT_FOUND`, then returned OK and restored the
+console's regular dashboard. The affected titles were absent from this
+console. WEBFISHING and the Unity exits still require replay on systems with
+the games installed.
+
+## Earlier snapshot
+
 The final read-only feed contained 982 records. The 225 received December 6 UTC ran through 11:07:20.376 UTC. Those records contain 11 host-fault launches, five guest-fault launches, and twelve stack-bearing crash rows. A launch row and crash row can describe the same attempt. The other records contain 184 returns and thirteen guest exits. The seven records added after the initial review all reported returns. A return records an execution outcome. Rendering and gameplay need separate evidence.
 
 The source baseline is `b728226` and the public build under test in the newest fault records is `0.2.32.0`. The raw feed and console identifiers are kept outside the repository.
