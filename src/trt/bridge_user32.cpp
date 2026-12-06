@@ -1156,6 +1156,11 @@ extern "C" int trt_user32_window_rect(void* hwnd, i32* rect) {
 
 // IsWindow / IsWindowVisible: the guest asks whether its window is alive
 int TRT_STDCALL trt_IsWindow(void* hwnd) { return hwnd ? 1 : 0; }
+int TRT_STDCALL trt_WINNLSEnableIME(void* hwnd, int enable) {
+  (void)hwnd;
+  (void)enable;
+  return 1;
+}
 
 i64 trt_user32_window_proc(u64 hwnd, const i64* replacement) {
   std::lock_guard<std::mutex> lock(g_win_mu);
@@ -1836,6 +1841,7 @@ static const trt_named_fn k_user32_fns[] = {
   {"SetWindowPos", (void*)&trt_SetWindowPos},
   {"IsWindow", (void*)&trt_IsWindow},
   {"IsWindowVisible", (void*)&trt_IsWindowVisible},
+  {"WINNLSEnableIME", (void*)&trt_WINNLSEnableIME},
   {"GetClientRect", (void*)&trt_GetClientRect},
   {"SetTimer", (void*)&trt_SetTimer},
   {"KillTimer", (void*)&trt_KillTimer},

@@ -280,6 +280,11 @@ static void test_abi_and_pe32_crt() {
   check(trt_abi_arg_count("msvcrt.dll", "_ftol") == 0 &&
             x86_is_cdecl("msvcrt.dll", "_ftol") == 1,
         "_ftol ABI");
+  check(trt_abi_arg_count("user32.dll", "WINNLSEnableIME") == 2 &&
+            x86_is_cdecl("user32.dll", "WINNLSEnableIME") == 0,
+        "WINNLSEnableIME stdcall ABI");
+  check(trt_abi_arg_count("ntdll.dll", "wine_get_version") == 0,
+        "wine_get_version ABI");
   check(trt_abi_arg_count("api-ms-win-crt-math-l1-1-0.dll", "_libm_sse2_pow_precise") == 0 &&
             x86_is_cdecl("api-ms-win-crt-math-l1-1-0.dll", "_libm_sse2_pow_precise") == 1,
         "_libm_sse2_pow_precise ABI");
@@ -352,6 +357,20 @@ static void test_abi_and_pe32_crt() {
   uint32_t cmd = acmdln ? x86_mem_read32(&ctx, acmdln) : 0;
   check(acmdln != 0 && cmd != 0 && ctx.mem.base[cmd] != 0,
         "__p__acmdln points at a cell holding the command line");
+
+  uint32_t wine_ver = x86_dispatch_import(&ctx, -1, "ntdll.dll", "wine_get_version",
+                                          &nargs, &is_cdecl);
+  check(wine_ver != 0 &&
+            strcmp(reinterpret_cast<const char*>(ctx.mem.base + wine_ver), "9.0") == 0,
+        "wine_get_version returns guest copy of 9.0");
+
+  ctx.regs.esp = 0x0003F000u;
+  x86_mem_write32(&ctx, ctx.regs.esp, 0x00401000u);
+  x86_mem_write32(&ctx, ctx.regs.esp + 4, 0u);
+  x86_mem_write32(&ctx, ctx.regs.esp + 8, 1u);
+  uint32_t ime_ret = x86_dispatch_import(&ctx, -1, "user32.dll", "WINNLSEnableIME",
+                                         &nargs, &is_cdecl);
+  check(ime_ret == 1u, "WINNLSEnableIME returns TRUE");
 
   // _adjust_fdiv is a no-op (emulator FPU is already host double).
   // (ctx.running is 0 here: x86_cpu_init memsets the context and this
@@ -453,6 +472,8 @@ static void test_abi_and_pe32_crt() {
 static void test_game_api_resolutions() {
   struct mod_sym { const char* mod; const char* sym; };
   static const mod_sym k_must_resolve[] = {
+      {"ntdll.dll", "wine_get_version"},
+      {"USER32.dll", "WINNLSEnableIME"},
       {"mss32.dll", "_AIL_mem_alloc_lock@4"},
       {"mss32.dll", "_AIL_sample_buffer_ready@4"},
       {"mss32.dll", "_AIL_init_sample@12"},

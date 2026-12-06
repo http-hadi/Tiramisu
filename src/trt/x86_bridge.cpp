@@ -913,7 +913,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"user32","ClipCursor",1},{"user32","SetCapture",1},
         {"user32","ReleaseCapture",0},{"user32","GetForegroundWindow",0},
         {"user32","SetForegroundWindow",1},{"user32","IsWindow",1},
-        {"user32","IsWindowVisible",1},{"user32","FindWindowA",2},
+        {"user32","IsWindowVisible",1},{"user32","WINNLSEnableIME",2},{"user32","FindWindowA",2},
         {"user32","FindWindowW",2},{"user32","AdjustWindowRect",3},
         {"user32","AdjustWindowRectEx",4},{"user32","wsprintfA",0},
         {"user32","wsprintfW",0},{"user32","GetDesktopWindow",0},
@@ -1174,6 +1174,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"ntdll","RtlEqualUnicodeString",3},{"ntdll","RtlUnwind",4},
         {"ntdll","RtlUnwindEx",6},{"ntdll","RtlExitUserProcess",1},
         {"ntdll","RtlGetLastWin32Error",0},{"ntdll","RtlSetLastWin32Error",1},
+        {"ntdll","wine_get_version",0},
         // additional advapi32 + registry apiset coverage
         {"advapi32","RegOpenKeyA",3},{"advapi32","RegOpenKeyW",3},
         {"advapi32","RegCreateKeyA",3},{"advapi32","RegCreateKeyW",3},
@@ -3434,6 +3435,14 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
                 memcpy(ctx->mem.base + ctx->command_line_w, text, size);
         }
         *out = ctx->command_line_w;
+        return 1;
+    }
+    if (sym_eq(symbol, "wine_get_version")) {
+        const char* ver = "9.0";
+        const uint32_t size = static_cast<uint32_t>(strlen(ver) + 1);
+        uint32_t va = x86_guest_alloc(ctx, size, 0);
+        if (va) memcpy(ctx->mem.base + va, ver, size);
+        *out = va;
         return 1;
     }
 

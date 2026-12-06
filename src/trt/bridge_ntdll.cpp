@@ -132,6 +132,8 @@ u32 TRT_GUEST_ABI nt_RtlGetVersion(void* lpvi) {
   return k_status_ok;
 }
 
+const char* TRT_GUEST_ABI nt_wine_get_version(void) { return "9.0"; }
+
 u32 TRT_GUEST_ABI nt_RtlVerifyVersionInfo(void* vi, u32 type_mask, u64 cond_mask) {
   if (!vi) return k_status_invalid_parameter;
   return trt_VerifyVersionInfoW(vi, type_mask, cond_mask) ? k_status_ok
@@ -186,6 +188,7 @@ u32 TRT_GUEST_ABI nt_NtSetInformationObject(void* h, u32 cls, void* buf, u32 len
   if (!is_tiramisu_tagged_handle(h) && !trt_file_os(h)) return k_status_invalid_handle;
   return k_status_ok;
 }
+
 
 struct io_status_block {
   u64 status;
@@ -284,6 +287,7 @@ u32 TRT_GUEST_ABI nt_NtWriteFile(void* h, void* ev, void* apc, void* apc_ctx,
   if (iosb) { iosb->status = k_status_ok; iosb->info = (u64)wrote; }
   return k_status_ok;
 }
+
 
 // ETW: console apps have no kernel ETW trace session; register returns a valid
 // nonzero token and Write verbs succeed as no-ops; EventEnabled -> 0.
@@ -564,6 +568,7 @@ u32 TRT_GUEST_ABI nt_NtCreateFile(void** file_handle, u32 desired_access,
   return k_status_ok;
 }
 
+
 u32 TRT_GUEST_ABI nt_NtOpenFile(void** handle, u32 access, void* attributes,
                                 void* iosb, u32 share, u32 options) {
   return nt_NtCreateFile(handle, access, attributes, iosb, nullptr, 0, share,
@@ -629,6 +634,7 @@ u32 TRT_GUEST_ABI nt_NtReadFile(void* h, void* ev, void* apc, void* apc_ctx,
   return k_status_ok;
 }
 
+
 // ---- Nt event surface: routed onto the SAME sync objects kernel32's
 // CreateEventW/WaitForSingleObject bridge allocates (bridge_thread.cpp) —
 // an event created through NtCreateEvent is signalable by kernel32 SetEvent
@@ -663,6 +669,7 @@ u32 TRT_GUEST_ABI nt_NtCreateEvent(void** event_handle, u32 desired_access,
   return k_status_ok;
 }
 
+
 u32 TRT_GUEST_ABI nt_NtSetEvent(void* h, i32* previous_state) {
   if (!h || h == (void*)(uintptr_t)-1) return k_status_invalid_handle;
   const u64 uh = (u64)(uintptr_t)h;
@@ -675,6 +682,7 @@ u32 TRT_GUEST_ABI nt_NtSetEvent(void* h, i32* previous_state) {
   if (previous_state) *previous_state = prev;
   return k_status_ok;
 }
+
 
 u32 TRT_GUEST_ABI nt_NtWaitForSingleObject(void* h, u8 alertable,
                                            const i64* timeout) {
@@ -1270,6 +1278,7 @@ int trt_bridge_register_ntdll(void) {
       {"RtlUnwindEx", (void*)&trt_RtlUnwindEx},
       {"RtlNtStatusToDosError", (void*)&nt_RtlNtStatusToDosError},
       {"RtlGetVersion", (void*)&nt_RtlGetVersion},
+      {"wine_get_version", (void*)&nt_wine_get_version},
       {"RtlVerifyVersionInfo", (void*)&nt_RtlVerifyVersionInfo},
       {"RtlGetDeviceFamilyInfoEnum", (void*)&nt_RtlGetDeviceFamilyInfoEnum},
       {"RtlInitAnsiString", (void*)&nt_RtlInitAnsiString},
