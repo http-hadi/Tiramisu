@@ -4136,6 +4136,7 @@ struct tiramisu_host
                     a_btn = false, b_btn = false, x_btn = false, y_btn = false,
                     rs_btn = false, vkbd_btn = false;
         static bool lb_btn = false, rb_btn = false;
+        static bool tab_held = false;
         static int prev_mx = -1, prev_my = -1;
         static bool mm_was_active = false, mm_was_rt = false, mm_was_lt = false,
                     mm_was_rb = false, mm_was_lb = false, mm_was_ls = false,
@@ -4353,24 +4354,23 @@ struct tiramisu_host
             }
           }
         };
-        const bool want_rb = (b & XINPUT_GAMEPAD_RIGHT_SHOULDER) ||
-                             (launcher_key(0x09 /*VK_TAB*/) &&
-                              !trt_key_down(0x10 /*VK_SHIFT*/));
-        const bool want_lb = (b & XINPUT_GAMEPAD_LEFT_SHOULDER) ||
-                             (trt_key_down(0x10 /*VK_SHIFT*/) &&
-                              launcher_key(0x09 /*VK_TAB*/));
-        if (!g_guest_running.load() && g_setup_active == false &&
+        const bool want_rb = (b & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
+        const bool want_lb = (b & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
+        // Host navigation tracks Tab separately from each shoulder button.
+        // A paired keyboard keeps its own state when the guest queue is reset.
+        const bool tab = trt_key_down_host(VK_TAB) || m_web_keys[VK_TAB];
+        const bool shift = trt_key_down_host(VK_SHIFT) || m_web_keys[VK_SHIFT];
+        const bool tab_pressed = tab && !tab_held;
+        const int step_tab = ((want_rb && !rb_btn) || (tab_pressed && !shift)) -
+                             ((want_lb && !lb_btn) || (tab_pressed && shift));
+        tab_held = tab;
+        rb_btn = want_rb;
+        lb_btn = want_lb;
+        if (step_tab && !g_guest_running.load() && !g_setup_active &&
             !longan::ui_telemetry_modal_visible() &&
             !longan::ui_update_modal_visible()) {
-          if (want_rb && !rb_btn) {
-            rb_btn = true;
-            on_screen_enter((longan::ui_screen)(((int)g_screen + 1) % longan::UI_TAB_COUNT));
-          } else if (!want_rb) rb_btn = false;
-          if (want_lb && !lb_btn) {
-            lb_btn = true;
-            on_screen_enter((longan::ui_screen)(((int)g_screen + longan::UI_TAB_COUNT - 1) %
-                                                longan::UI_TAB_COUNT));
-          } else if (!want_lb) lb_btn = false;
+          on_screen_enter(static_cast<longan::ui_screen>(
+              (g_screen + longan::UI_TAB_COUNT + step_tab) % longan::UI_TAB_COUNT));
         }
         static bool km_was_lmb = false, km_was_rmb = false,
                     km_was_mmb = false, alt_f4_was = false;
