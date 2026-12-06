@@ -243,6 +243,10 @@ u32 TRT_GUEST_ABI nt_NtQueryInformationFile(void* h, void* iosb_ptr,
   }
   if (cls == 14 /* FilePositionInformation */) {
     if (len < 8) return k_status_invalid_parameter;
+    if (!os) {
+      if (iosb) { iosb->status = k_status_invalid_handle; iosb->info = 0; }
+      return k_status_invalid_handle;
+    }
     *(i64*)info = (i64)ftell(os);
     if (iosb) { iosb->status = k_status_ok; iosb->info = 8; }
     return k_status_ok;

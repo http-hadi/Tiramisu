@@ -9435,8 +9435,18 @@ u32 TRT_STDCALL trt_GetFileType(void* h) {
   // .252 FIX: directory handles (mode 'd') are disk objects too --
   // check the record directly (file_os returns null for them,
   // correctly, since they hold a HANDLE not a FILE*).
+  const intptr_t hv = (intptr_t)h;
+  if (hv == -10 || hv == -11 || hv == -12) {
+    err_ref_for_current_thread() = 0;  // valid std pseudo-handle, unknown type
+    return 0u;
+  }
   std::lock_guard<std::mutex> lk(g_files_mu);
-  return file_at_locked(h) ? 1u : 0u;
+  if (file_at_locked(h)) {
+    err_ref_for_current_thread() = 0;
+    return 1u;
+  }
+  err_ref_for_current_thread() = 6;  // ERROR_INVALID_HANDLE
+  return 0u;
 }
 
 u32 TRT_STDCALL trt_GetCurrentProcessId(void) { return 4242; }

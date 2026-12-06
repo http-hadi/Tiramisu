@@ -699,6 +699,115 @@ int TRT_STDCALL k_Comm3ArgsFail(void* file, u32 a, u32 b) {
   return 0;
 }
 
+int TRT_STDCALL k_Comm4ArgsFail(void* file, u32 a, void* b, void* c) {
+  (void)file; (void)a; (void)b; (void)c;
+  trt_SetLastError(k_err_invalid_handle);
+  return 0;
+}
+
+int TRT_STDCALL k_CheckRemoteDebuggerPresent(void* proc, int* present) {
+  if (!handle_ok(proc)) return 0;
+  if (!present) {
+    trt_SetLastError(k_err_invalid_param);
+    return 0;
+  }
+  *present = 0;
+  return 1;
+}
+
+int TRT_STDCALL k_GetProcessMitigationPolicy(void* proc, u32 policy, void* buf,
+                                             u64 len) {
+  (void)policy;
+  if (!handle_ok(proc)) return 0;
+  if (!buf || !len) {
+    trt_SetLastError(k_err_invalid_param);
+    return 0;
+  }
+  memset(buf, 0, (size_t)len);
+  return 1;
+}
+
+u32 TRT_STDCALL k_GetGuiResources(void* proc, u32 flags) {
+  (void)flags;
+  if (!handle_ok(proc)) return 0;
+  trt_SetLastError(k_err_success);
+  return 0;
+}
+
+int TRT_STDCALL k_HeapLock(void* heap) {
+  return handle_ok(heap) ? 1 : 0;
+}
+
+int TRT_STDCALL k_HeapUnlock(void* heap) {
+  return handle_ok(heap) ? 1 : 0;
+}
+
+int TRT_STDCALL k_DisconnectNamedPipe(void* pipe) {
+  (void)pipe;
+  trt_SetLastError(k_err_invalid_handle);
+  return 0;
+}
+
+int TRT_STDCALL k_GetNamedPipeHandleStateA(void* pipe, u32* state,
+                                           u32* cur_inst, u32* max_coll,
+                                           u32* collect_to, char* user,
+                                           u32 max_user) {
+  (void)pipe; (void)state; (void)cur_inst; (void)max_coll; (void)collect_to;
+  (void)user; (void)max_user;
+  trt_SetLastError(k_err_invalid_handle);
+  return 0;
+}
+
+// Console handle guards: no AppContainer console; return FALSE +
+// ERROR_INVALID_HANDLE instead of forwarding stdio pseudo-handles (-10/-11/-12)
+// to OS kernel32legacy -> ntdll (0xC0000008).
+int TRT_STDCALL k_Console2ArgsFail(void* h, void* a) {
+  (void)h; (void)a;
+  trt_SetLastError(k_err_invalid_handle);
+  return 0;
+}
+
+int TRT_STDCALL k_Console3ArgsFail(void* h, u32 a, void* b) {
+  (void)h; (void)a; (void)b;
+  trt_SetLastError(k_err_invalid_handle);
+  return 0;
+}
+
+int TRT_STDCALL k_Console4ArgsFail(void* h, void* a, u32 b, void* c) {
+  (void)h; (void)a; (void)b; (void)c;
+  trt_SetLastError(k_err_invalid_handle);
+  return 0;
+}
+
+int TRT_STDCALL k_Console5ArgsFail(void* h, u32 a, u32 b, u32 c, u32* d) {
+  (void)h; (void)a; (void)b; (void)c;
+  if (d) *d = 0;
+  trt_SetLastError(k_err_invalid_handle);
+  return 0;
+}
+
+u32 TRT_STDCALL k_GetLargestConsoleWindowSize(void* h) {
+  (void)h;
+  trt_SetLastError(k_err_invalid_handle);
+  return 0;
+}
+
+u32 TRT_STDCALL k_GetConsoleTitle(void* buf, u32 n) {
+  (void)buf; (void)n;
+  trt_SetLastError(k_err_invalid_handle);
+  return 0;
+}
+
+int TRT_STDCALL k_SetConsoleTitleA(const char* title) {
+  (void)title;
+  return 1;
+}
+
+int TRT_STDCALL k_SetConsoleCP(u32 cp) {
+  (void)cp;
+  return 1;
+}
+
 const trt_named_fn k_fns[] = {
     {"SetThreadPriorityBoost", (void*)&k_SetThreadPriorityBoost},
     {"GetThreadPriorityBoost", (void*)&k_GetThreadPriorityBoost},
@@ -784,6 +893,38 @@ const trt_named_fn k_fns[] = {
     {"GetCommTimeouts", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
     {"SetCommTimeouts", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
     {"ClearCommError", (void*)&k_Comm3ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"GetCommModemStatus", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
+    {"PurgeComm", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
+    {"EscapeCommFunction", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
+    {"SetCommMask", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
+    {"GetCommMask", (void*)&k_CommHandleFail, TRT_IMPL_NAMED_SILENT},
+    {"WaitCommEvent", (void*)&k_Comm4ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"CheckRemoteDebuggerPresent", (void*)&k_CheckRemoteDebuggerPresent},
+    {"GetProcessMitigationPolicy", (void*)&k_GetProcessMitigationPolicy},
+    {"GetGuiResources", (void*)&k_GetGuiResources},
+    {"HeapLock", (void*)&k_HeapLock},
+    {"HeapUnlock", (void*)&k_HeapUnlock},
+    {"DisconnectNamedPipe", (void*)&k_DisconnectNamedPipe, TRT_IMPL_NAMED_SILENT},
+    {"GetNamedPipeHandleStateA", (void*)&k_GetNamedPipeHandleStateA, TRT_IMPL_NAMED_SILENT},
+    {"GetConsoleScreenBufferInfoEx", (void*)&k_Console2ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"SetConsoleScreenBufferInfoEx", (void*)&k_Console2ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"GetConsoleCursorInfo", (void*)&k_Console2ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"SetConsoleCursorInfo", (void*)&k_Console2ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"SetConsoleCursorPosition", (void*)&k_Console2ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"SetConsoleWindowInfo", (void*)&k_Console3ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"GetLargestConsoleWindowSize", (void*)&k_GetLargestConsoleWindowSize, TRT_IMPL_NAMED_SILENT},
+    {"PeekConsoleInputW", (void*)&k_Console4ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"FillConsoleOutputCharacterA", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"FillConsoleOutputCharacterW", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"FillConsoleOutputAttribute", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"WriteConsoleOutputCharacterA", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"WriteConsoleOutputCharacterW", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"ScrollConsoleScreenBufferA", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"ScrollConsoleScreenBufferW", (void*)&k_Console5ArgsFail, TRT_IMPL_NAMED_SILENT},
+    {"GetConsoleTitleA", (void*)&k_GetConsoleTitle, TRT_IMPL_NAMED_SILENT},
+    {"GetConsoleTitleW", (void*)&k_GetConsoleTitle, TRT_IMPL_NAMED_SILENT},
+    {"SetConsoleTitleA", (void*)&k_SetConsoleTitleA, TRT_IMPL_NAMED_SILENT},
+    {"SetConsoleCP", (void*)&k_SetConsoleCP, TRT_IMPL_NAMED_SILENT},
 };
 
 }  // namespace
