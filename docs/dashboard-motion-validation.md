@@ -10,8 +10,9 @@ theme and background selections keep their stored values. The animation
 modules preserve the Home feature, library and storage widgets,
 Continue Playing cards, and the five dashboard tabs. The host suspends motion
 resources while a guest owns the swapchain. A system or dashboard reduced-motion
-preference freezes procedural motion, settles dashboard transitions, and skips
-the separate startup animation on the next launch.
+preference freezes procedural motion and settles dashboard transitions.
+Use **Play startup animation** in Settings to show the optional startup video.
+Reduced motion also skips the video.
 
 ## Xbox One family frame budget
 
@@ -161,3 +162,17 @@ and confirmed both the covers and the editor controls render together.
 Graphite uses matte surfaces and a focused accent. The native Xbox dashboard shares those surface and focus treatments across its existing pages. Existing animation presets and console frame-budget controls remain available under Appearance. Steam uses its own blue accent on a matte canvas. The Series S preview rendered the dashboard and returned to Home after the two December 6 runtime probes.
 
 The browser design preview uses a sample library. Its keyboard launch, modal focus return, tab navigation, motion setting and mobile layout passed the rendered-browser checks. Impeccable reported zero findings on the rendered Home preview. The embedded LAN companion passed its mobile layout and pairing flow with fixture endpoints. Agent tests passed 22 checks. Two Tk desktop checks requiring a display were skipped.
+
+## Startup recovery and the top-right logo
+
+On Series S, public build `0.2.33.0` stopped at the startup background before
+the dashboard appeared. Device Portal and the LAN server still responded, and
+there was no running guest. An app restart restored the normal shelf and the
+existing library. The captured log ends after the first dashboard heartbeat
+and leaves the exact stalled call undetermined.
+
+Tiramisu now opens to Home by default. If startup video is enabled, the
+renderer uploads decoded frames before the Direct2D draw batch, reuses the
+video bitmap, and shows Home if the upload fails. The original Tiramisu logo
+has its own cached bitmap in the top-right status button. The settings
+round-trip and browser logo interaction passed, and the UWP host linked.
