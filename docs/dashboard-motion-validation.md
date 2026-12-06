@@ -253,3 +253,27 @@ cycle using the same paired keyboard script. The regular package showed Home
 in 2.7 seconds after installation and in 2.6 to 2.8 seconds on three cold
 restarts. Its first keyboard check stayed on Steam at the sampling point,
 then the repeated check visited all five pages and returned to Home.
+
+### Series S freeze follow-up
+
+The `0.2.36.0` console capture showed the Home pixel dissolve stopped
+partway over the real library. Device Portal responded while the app's LAN
+status endpoint did not. The dashboard came back when `0.2.37.0` launched.
+
+The dissolve now draws from one 45 KiB texture instead of issuing up to
+576 individual rectangle fills per frame. The 20 masks retain the original
+tile order. When the CoreWindow is hidden, the launcher releases motion
+targets and pauses presentation while continuing to service events and LAN
+controls. DXGI present failures log their result and back off between retries.
+
+The signed `0.2.37.1` standard package reopened the 11-game library on its
+first launch and on two cold restarts. It returned to Home from Dev Home
+twice, with both pause and resume recorded. Twenty pointer-driven page
+changes and a full keyboard tab cycle completed with no dashboard draw or
+present errors. The saved motion profile and game directory inventory
+matched before and after installation. The offline motion suite completed
+20,674 runs in 75 seconds, including the pixel masks and their timing.
+The startup crash file matched the preexisting copy, and the runtime
+self-test returned OK. The console continued using polled mouse readings
+after GameInput declined the callback. Its configured network game directory
+was still inaccessible.
