@@ -3567,7 +3567,21 @@ void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name) {
   // Resolve forwarded exports with the same lookup rules as direct probes.
   void* fn = trt_pe_find_export(trt_runtime_backend(), trt_runtime_export_resolver(),
                                img, by_ordinal ? nullptr : name, ordinal);
-  if (!fn) err_ref_for_current_thread() = 127;  // ERROR_PROC_NOT_FOUND
+  if (!fn) {
+    // Log it exactly like the synthetic-handle branch above: a failed
+    // dynamic lookup against a REAL image used to be silent, which is
+    // how the exit-127 cluster (Unity resolving from UnityPlayer.dll,
+    // then exiting) stayed nameless in telemetry.
+    const char* modname = trt_images_name(handle);
+    char ordinal_name[16];
+    if (by_ordinal)
+      snprintf(ordinal_name, sizeof(ordinal_name), "#%u", unsigned(ordinal));
+    char line[256];
+    snprintf(line, sizeof(line), "kernel32: GetProcAddress(%s!%s) -> NULL",
+             modname ? modname : "?", by_ordinal ? ordinal_name : name);
+    trt_core_log(line);
+    err_ref_for_current_thread() = 127;  // ERROR_PROC_NOT_FOUND
+  }
   return fn;
 }
 

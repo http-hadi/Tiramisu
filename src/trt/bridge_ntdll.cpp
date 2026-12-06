@@ -115,6 +115,13 @@ u32 TRT_GUEST_ABI nt_RtlNtStatusToDosError(u32 status) {
   return trt_ntstatus_to_dos_error(status);
 }
 
+// Wine's ntdll exports this; native Windows ntdll does not. Some
+// guests (UnleashedRecomp) probe for it to detect a Wine-like host and
+// exit when the probe fails (telemetry 2026-12-06: guest_exit code 1,
+// last_api GetProcAddress). Report a modern Wine version so the guest
+// takes its Wine path, which is a path it actively supports.
+const char* TRT_GUEST_ABI nt_wine_get_version() { return "10.0"; }
+
 u32 TRT_GUEST_ABI nt_RtlGetVersion(void* lpvi) {
   if (!lpvi) return k_status_invalid_parameter;
   u32* d = (u32*)lpvi;

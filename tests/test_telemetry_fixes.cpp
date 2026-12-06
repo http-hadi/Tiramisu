@@ -150,6 +150,12 @@ static void test_crt_descriptor_ownership() {
       "kernel32.dll", "CreateFileA");
   auto close_file = resolve_fn<int(TRT_STDCALL*)(void*)>("kernel32.dll", "CloseHandle");
   auto get_error = resolve_fn<u32(TRT_STDCALL*)()>("kernel32.dll", "GetLastError");
+  auto wine_ver = resolve_fn<const char*(TRT_GUEST_ABI*)()>("ntdll.dll", "wine_get_version");
+  CHECK(wine_ver != nullptr, "ntdll!wine_get_version resolves");
+  if (wine_ver) {
+    const char* v = wine_ver();
+    CHECK(v != nullptr && v[0] != '\0', "wine_get_version returns a version string");
+  }
   auto nt_close = resolve_fn<u32(TRT_GUEST_ABI*)(void*)>("ntdll.dll", "NtClose");
   auto adopt = resolve_fn<i32(TRT_GUEST_ABI*)(i64, i32)>("msvcrt.dll", "_open_osfhandle");
   auto read_fd = resolve_fn<i32(TRT_GUEST_ABI*)(i32, void*, u32)>("msvcrt.dll", "_read");
@@ -555,6 +561,19 @@ static void test_game_api_resolutions() {
       {"gdiplus.dll", "GdipStringFormatGetGenericTypographic"},
       {"gdiplus.dll", "GdipSetStringFormatLineAlign"},
       {"gdiplus.dll", "GdipCreateHBITMAPFromBitmap"},
+      // The Cuphead launcher set (its 0.2.30.0 guest faults carried
+      // these 11 missing imports).
+      {"gdiplus.dll", "GdipSaveGraphics"},
+      {"gdiplus.dll", "GdipRestoreGraphics"},
+      {"gdiplus.dll", "GdipSetClipRectI"},
+      {"gdiplus.dll", "GdipCreateHalftonePalette"},
+      {"gdiplus.dll", "GdipImageRotateFlip"},
+      {"gdiplus.dll", "GdipGetSmoothingMode"},
+      {"gdiplus.dll", "GdipRotateWorldTransform"},
+      {"gdiplus.dll", "GdipTranslateWorldTransform"},
+      {"gdiplus.dll", "GdipCreateLineBrushFromRectWithAngleI"},
+      {"gdiplus.dll", "GdipCreateFontFromDC"},
+      {"gdiplus.dll", "GdipCreateFontFromLogfontA"},
       {"msi.dll", "#8"}, {"msi.dll", "#16"}, {"msi.dll", "#17"},
       {"msi.dll", "#20"}, {"msi.dll", "#32"}, {"msi.dll", "#37"},
       {"msi.dll", "#72"}, {"msi.dll", "#78"}, {"msi.dll", "#84"},

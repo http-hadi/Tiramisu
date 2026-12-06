@@ -69,6 +69,7 @@ enum gp_type {
   GP_FONT,
   GP_FORMAT,
   GP_MATRIX,
+  GP_PALETTE,
 };
 
 struct gp_op {
@@ -90,6 +91,12 @@ struct gp_obj {
   //   x' = x*a + y*c + e,  y' = x*b + y*d + f
   float m[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
   std::vector<gp_op> ops;      // path display list
+  i32 smoothing = 0;                 // GdipSetSmoothingMode state
+  float clip[4] = {0, 0, 0, 0};      // GdipSetClipRectI state (x, y, w, h)
+  bool has_clip = false;
+  u32 argb2 = 0;                     // line brush: second colour
+  float brush_angle = 0.0f;          // line brush: gradient angle
+  i32 brush_rect[4] = {0, 0, 0, 0};  // line brush: bounding rect
 };
 
 constexpr size_t kMaxObjects = 512;
@@ -661,6 +668,124 @@ i32 TRT_GUEST_ABI gdiplus_GdipGetWorldTransform(void* graphics, void* matrix) {
   return 0;
 }
 
+// Row-vector compose: out = a then b (p' = (p.a).b).
+void gp_mat_mul(const float* a, const float* b, float* out) {
+  out[0] = a[0] * b[0] + a[1] * b[2];
+  out[1] = a[0] * b[1] + a[1] * b[3];
+  out[2] = a[2] * b[0] + a[3] * b[2];
+  out[3] = a[2] * b[1] + a[3] * b[3];
+  out[4] = a[4] * b[0] + a[5] * b[2] + b[4];
+  out[5] = a[4] * b[1] + a[5] * b[3] + b[5];
+}
+
+// Graphics state (GdipSaveGraphics/GdipRestoreGraphics): the transform,
+// smoothing mode and clip rect are the state this bridge tracks.
+struct gp_state {
+  bool used = false;
+  float m[6] = {1, 0, 0, 1, 0, 0};
+  i32 smoothing = 0;
+  float clip[4] = {0, 0, 0, 0};
+  bool has_clip = false;
+};
+gp_state g_gp_states[256];
+
+i32 TRT_GUEST_ABI gdiplus_GdipSaveGraphics(void* graphics, u32* state) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || !state) return 2;
+  std::lock_guard<std::mutex> lk(g_obj_mu);
+  for (int i = 0; i < 256; ++i) {
+    if (!g_gp_states[i].used) {
+      gp_state& s = g_gp_states[i];
+      s.used = true;
+      memcpy(s.m, g->m, sizeof(s.m));
+      s.smoothing = g->smoothing;
+      memcpy(s.clip, g->clip, sizeof(s.clip));
+      s.has_clip = g->has_clip;
+      *state = (u32)(i + 1);
+      return 0;
+    }
+  }
+  return 3;  // state table full
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipRestoreGraphics(void* graphics, u32 state) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || state == 0 || state > 256) return 2;
+  std::lock_guard<std::mutex> lk(g_obj_mu);
+  if (!g_gp_states[state - 1].used) return 2;
+  const gp_state& s = g_gp_states[state - 1];
+  memcpy(g->m, s.m, sizeof(g->m));
+  g->smoothing = s.smoothing;
+  memcpy(g->clip, s.clip, sizeof(g->clip));
+  g->has_clip = s.has_clip;
+  return 0;
+}
+
+// MatrixOrder: 0 = Prepend (new op first), 1 = Append (new op last).
+i32 TRT_GUEST_ABI gdiplus_GdipRotateWorldTransform(void* graphics,
+                                                   float angle, i32 order) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g) return 2;
+  const float rad = angle * 3.14159265358979323846f / 180.0f;
+  const float c = cosf(rad), s = sinf(rad);
+  const float r[6] = {c, s, -s, c, 0.0f, 0.0f};
+  float out[6];
+  if (order == 0) gp_mat_mul(r, g->m, out);
+  else gp_mat_mul(g->m, r, out);
+  memcpy(g->m, out, sizeof(out));
+  return 0;
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipTranslateWorldTransform(void* graphics,
+                                                      float dx, float dy,
+                                                      i32 order) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g) return 2;
+  const float t[6] = {1.0f, 0.0f, 0.0f, 1.0f, dx, dy};
+  float out[6];
+  if (order == 0) gp_mat_mul(t, g->m, out);
+  else gp_mat_mul(g->m, t, out);
+  memcpy(g->m, out, sizeof(out));
+  return 0;
+}
+
+// The clip rect is tracked state; the analytic rasterizer does not
+// clip against it (same standing limitation as the smoothing mode).
+i32 TRT_GUEST_ABI gdiplus_GdipSetClipRectI(void* graphics, i32 x, i32 y,
+                                           i32 w, i32 h, i32 mode) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g) return 2;
+  log_once("GdipSetClipRectI: clip tracked, rasterizer does not clip");
+  if (mode == 1 && g->has_clip) {  // CombineModeIntersect
+    const i32 nx = x > (i32)g->clip[0] ? x : (i32)g->clip[0];
+    const i32 ny = y > (i32)g->clip[1] ? y : (i32)g->clip[1];
+    const i32 nr = x + w < (i32)(g->clip[0] + g->clip[2])
+                       ? x + w
+                       : (i32)(g->clip[0] + g->clip[2]);
+    const i32 nb = y + h < (i32)(g->clip[1] + g->clip[3])
+                       ? y + h
+                       : (i32)(g->clip[1] + g->clip[3]);
+    g->clip[0] = (float)nx;
+    g->clip[1] = (float)ny;
+    g->clip[2] = (float)(nr > nx ? nr - nx : 0);
+    g->clip[3] = (float)(nb > ny ? nb - ny : 0);
+  } else {
+    g->clip[0] = (float)x;
+    g->clip[1] = (float)y;
+    g->clip[2] = (float)w;
+    g->clip[3] = (float)h;
+  }
+  g->has_clip = true;
+  return 0;
+}
+
+i32 TRT_GUEST_ABI gdiplus_GdipGetSmoothingMode(void* graphics, i32* mode) {
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g || !mode) return 2;
+  *mode = g->smoothing;
+  return 0;
+}
+
 i32 TRT_GUEST_ABI gdiplus_GdipGetMatrixLastStatus(void* matrix) {
   return obj_get(matrix, GP_MATRIX) ? 0 : 2;
 }
@@ -691,7 +816,9 @@ i32 TRT_GUEST_ABI gdiplus_GdipSetPageUnit(void* graphics, i32 unit) {
 }
 
 i32 TRT_GUEST_ABI gdiplus_GdipSetSmoothingMode(void* graphics, i32 mode) {
-  (void)graphics;
+  gp_obj* g = obj_get(graphics, GP_GRAPHICS);
+  if (!g) return 2;
+  g->smoothing = mode;
   if (mode != 0) log_once("GdipSetSmoothingMode: analytic rasterizer has no AA");
   return 0;
 }
@@ -1321,6 +1448,72 @@ i32 TRT_GUEST_ABI gdiplus_GdipDisposeImage(void* image) {
   return 0;
 }
 
+// RotateFlipType: rotate = type & 3 (0/90/180/270 CW), flipX = bit 4,
+// flipY = bit 8. Flips apply in source space, then the rotation — the
+// composition that keeps RotateNoneFlipY == Rotate180FlipX.
+i32 TRT_GUEST_ABI gdiplus_GdipImageRotateFlip(void* image, i32 type) {
+  gp_obj* b = obj_get(image, GP_IMAGE);
+  if (!b || !b->bits || type < 0 || type > 15) return 2;
+  const int rot = type & 3;
+  const bool flip_x = (type & 4) != 0;
+  const bool flip_y = (type & 8) != 0;
+  if (rot == 0 && !flip_x && !flip_y) return 0;
+  const i32 w = b->w, h = b->h;
+  const i32 ow = (rot == 1 || rot == 3) ? h : w;
+  const i32 oh = (rot == 1 || rot == 3) ? w : h;
+  u32* out = (u32*)malloc((size_t)ow * (size_t)oh * 4);
+  if (!out) return 3;
+  for (i32 y = 0; y < h; ++y) {
+    for (i32 x = 0; x < w; ++x) {
+      const u32 px = b->bits[(size_t)y * (size_t)b->stride / 4 + (size_t)x];
+      const i32 fx = flip_x ? (w - 1 - x) : x;
+      const i32 fy = flip_y ? (h - 1 - y) : y;
+      i32 dx, dy;
+      switch (rot) {
+        case 1: dx = h - 1 - fy; dy = fx; break;
+        case 2: dx = w - 1 - fx; dy = h - 1 - fy; break;
+        case 3: dx = fy; dy = w - 1 - fx; break;
+        default: dx = fx; dy = fy; break;
+      }
+      out[(size_t)dy * (size_t)ow + (size_t)dx] = px;
+    }
+  }
+  if (b->owns_bits) free(b->bits);
+  b->bits = out;
+  b->owns_bits = true;
+  b->w = ow;
+  b->h = oh;
+  b->stride = ow * 4;
+  return 0;
+}
+
+// The standard halftone palette: a 6x6x6 colour cube followed by a
+// 40-step grey ramp, stored as 256 ARGB entries in a palette object.
+i32 TRT_GUEST_ABI gdiplus_GdipCreateHalftonePalette(void** palette) {
+  if (!palette) return 2;
+  gp_obj* p = obj_new(GP_PALETTE);
+  if (!p) return 3;
+  p->bits = (u32*)malloc(256 * 4);
+  if (!p->bits) {
+    obj_delete(p);
+    return 3;
+  }
+  p->owns_bits = true;
+  static const unsigned char kSteps[6] = {0, 51, 102, 153, 204, 255};
+  int i = 0;
+  for (int r = 0; r < 6; ++r)
+    for (int g = 0; g < 6; ++g)
+      for (int bl = 0; bl < 6; ++bl)
+        p->bits[i++] = 0xFF000000u | ((u32)kSteps[r] << 16) |
+                       ((u32)kSteps[g] << 8) | (u32)kSteps[bl];
+  for (int g = 0; g < 40; ++g) {
+    const u32 v = (u32)(g * 255 / 39);
+    p->bits[i++] = 0xFF000000u | (v << 16) | (v << 8) | v;
+  }
+  *palette = p;
+  return 0;
+}
+
 i32 TRT_GUEST_ABI gdiplus_GdipGetImageWidth(void* image, u32* w) {
   gp_obj* b = obj_get(image, GP_IMAGE);
   if (!b || !w) return 2;
@@ -1652,6 +1845,58 @@ i32 TRT_GUEST_ABI gdiplus_GdipCreateFont(void* family, float em_size,
   return 0;
 }
 
+// LOGFONTA: lfHeight is the first field; its magnitude is the em size
+// in device units (negative = em height, positive = cell height).
+i32 TRT_GUEST_ABI gdiplus_GdipCreateFontFromLogfontA(void* hdc,
+                                                     const void* logfont,
+                                                     void** font) {
+  (void)hdc;
+  if (!logfont || !font) return 2;
+  i32 height = 0;
+  memcpy(&height, logfont, 4);
+  gp_obj* f = obj_new(GP_FONT);
+  if (!f) return 3;
+  f->width = height != 0 ? (float)(height < 0 ? -height : height) : 13.0f;
+  *font = f;
+  return 0;
+}
+
+// The bridge does not track a per-DC selected font; the created font
+// carries the same default em size GdipCreateFont falls back to.
+i32 TRT_GUEST_ABI gdiplus_GdipCreateFontFromDC(void* hdc, void** font) {
+  (void)hdc;
+  if (!font) return 2;
+  gp_obj* f = obj_new(GP_FONT);
+  if (!f) return 3;
+  f->width = 13.0f;
+  *font = f;
+  return 0;
+}
+
+// Two-colour linear gradient brush over a rect. The object carries
+// both colours, the rect and the angle; fills render with the start
+// colour (the rasterizer has no gradient path).
+i32 TRT_GUEST_ABI gdiplus_GdipCreateLineBrushFromRectWithAngleI(
+    const void* rect, u32 color1, u32 color2, float angle, i32 scalable,
+    i32 wrap, void** brush) {
+  (void)scalable;
+  (void)wrap;
+  if (!rect || !brush) return 2;
+  gp_obj* b = obj_new(GP_BRUSH);
+  if (!b) return 3;
+  const i32* r = (const i32*)rect;
+  b->argb = color1;
+  b->argb2 = color2;
+  b->brush_angle = angle;
+  b->brush_rect[0] = r[0];
+  b->brush_rect[1] = r[1];
+  b->brush_rect[2] = r[2];
+  b->brush_rect[3] = r[3];
+  log_once("GdipCreateLineBrushFromRectWithAngleI: fills use the start colour (no gradient path)");
+  *brush = b;
+  return 0;
+}
+
 i32 TRT_GUEST_ABI gdiplus_GdipDeleteFont(void* font) {
   obj_delete(font);
   return 0;
@@ -1850,6 +2095,21 @@ int trt_bridge_register_gdiplus(void) {
       {"GdipSetPenLineCap197819", (void*)&gdiplus_GdipSetPenLineCap197819},
       {"GdipFillRectangleI", (void*)&gdiplus_GdipFillRectangleI},
       {"GdipFillRectangle", (void*)&gdiplus_GdipFillRectangle},
+      {"GdipSaveGraphics", (void*)&gdiplus_GdipSaveGraphics},
+      {"GdipRestoreGraphics", (void*)&gdiplus_GdipRestoreGraphics},
+      {"GdipRotateWorldTransform", (void*)&gdiplus_GdipRotateWorldTransform},
+      {"GdipTranslateWorldTransform",
+       (void*)&gdiplus_GdipTranslateWorldTransform},
+      {"GdipSetClipRectI", (void*)&gdiplus_GdipSetClipRectI},
+      {"GdipGetSmoothingMode", (void*)&gdiplus_GdipGetSmoothingMode},
+      {"GdipImageRotateFlip", (void*)&gdiplus_GdipImageRotateFlip},
+      {"GdipCreateHalftonePalette",
+       (void*)&gdiplus_GdipCreateHalftonePalette},
+      {"GdipCreateFontFromDC", (void*)&gdiplus_GdipCreateFontFromDC},
+      {"GdipCreateFontFromLogfontA",
+       (void*)&gdiplus_GdipCreateFontFromLogfontA},
+      {"GdipCreateLineBrushFromRectWithAngleI",
+       (void*)&gdiplus_GdipCreateLineBrushFromRectWithAngleI},
       {"GdipFillRectanglesI", (void*)&gdiplus_GdipFillRectanglesI},
       {"GdipDrawRectangleI", (void*)&gdiplus_GdipDrawRectangleI},
       {"GdipDrawRectangle", (void*)&gdiplus_GdipDrawRectangle},

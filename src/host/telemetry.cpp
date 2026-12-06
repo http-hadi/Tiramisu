@@ -1041,6 +1041,27 @@ void telemetry_observe_log(const char* line) {
     return;
   }
 
+  // ---- A2. Resolver fall-throughs ----------------------------------
+  // "modtrace: fallback mod!sym -> system (no bridge impl)": the export
+  // resolved to the REAL console DLL. For a handle-taking core API that
+  // is exactly the 0xC0000008 leak (a synthetic handle reaches the OS),
+  // so census it as a missing API under its real name; the census also
+  // notes an "api:" event, putting it in last_events.
+  if (sv.starts_with("modtrace: fallback ")) {
+    const std::string_view rest = sv.substr(19);
+    const size_t end = rest.find(" -> system");
+    if (end != std::string_view::npos && end > 0 &&
+        rest.find('!') < end) {
+      telemetry_record_missing_api(std::string(rest.substr(0, end)) +
+                                   " (os fallback)");
+    }
+    return;
+  }
+
+  // NOTE: "kernel32: GetProcAddress(mod!sym) -> NULL" lines are NOT
+  // handled here — section B censuses them as missing_imports.
+  // Duplicating them here stole them from that census.
+
   // ---- B. Loader / runtime import gaps -> missing_imports ----
   // 1) "trt: PE32 import mod!sym is a NAMED GAP (...)"
   //    "trt: PE32 DELAY import mod!sym is a NAMED GAP (...)"

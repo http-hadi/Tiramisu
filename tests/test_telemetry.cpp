@@ -820,6 +820,30 @@ int main() {
           "apply_dashboard_settings updates crash_report");
   }
 
+  // 9. Observer: resolver OS fall-throughs are censused as missing
+  //    APIs under their real names (the 0xC0000008 identification
+  //    channel); GetProcAddress NULLs are censused as missing imports
+  //    by section B (the exit-127 identification channel).
+  {
+    longan::telemetry_begin_session("ObsGame", "obs.exe");
+    longan::telemetry_observe_log(
+        "modtrace: fallback kernel32.dll!GetDiBits -> system (no bridge impl)");
+    longan::telemetry_observe_log(
+        "kernel32: GetProcAddress(unityplayer.dll!SomeEntry) -> NULL");
+    const auto apis = longan::telemetry_session_missing_apis();
+    bool saw_fb = false;
+    for (const auto& hit : apis) {
+      if (hit.name == "kernel32.dll!GetDiBits (os fallback)") saw_fb = true;
+    }
+    const auto imports = longan::telemetry_session_missing_imports();
+    bool saw_gp = false;
+    for (const auto& imp : imports) {
+      if (imp == "unityplayer.dll!SomeEntry") saw_gp = true;
+    }
+    CHECK(saw_fb && saw_gp,
+          "observer censuses OS fall-throughs and GetProcAddress NULLs by name");
+  }
+
   system((std::string("rm -rf ") + root_tmpl).c_str());
   printf("%s: %d checks, %d failed\n",
          g_failures ? "RESULT: FAIL" : "RESULT: ALL PASS", g_checks, g_failures);
