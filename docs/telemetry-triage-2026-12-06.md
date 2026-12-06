@@ -1,5 +1,25 @@
 # Xbox crash triage, December 6, 2026
 
+## Feedback and runtime follow-up
+
+The next read-only snapshot contained 1,298 records from 79 anonymous console
+IDs, through 22:01:39 UTC. Five Hello Neighbor Alpha 2 rows on `0.2.36.0`
+reported exit 9001 and a failed `MSVCP140.DLL` load. The native dynamic loader
+could reject a module missing from the built-in catalog before trying the
+already-known Xbox runtime alias. `LoadLibrary` now checks the actual host
+runtime for the allowlisted MSVCP 140 family. `GetModuleHandle` only checks
+loaded modules and dynamic export lookups use the existing system resolver.
+The offline regression verifies the alias, a real export lookup, and failure
+when the runtime or export is unavailable. No Hello Neighbor gameplay was
+verified.
+
+The shared runtime suite passed 444 checks and the telemetry suite passed 85.
+The host cross-built and the isolated Xbox UWP preview was signed. The
+feedback HTTP tests checked categorization, duplicate retries, payload limits,
+rate limiting, and private storage. The production feedback route still
+needs to be mounted on Zynema. The existing crash feed remained readable.
+See [Feedback on Xbox](feedback.md) for the form and service integration.
+
 ## Evening snapshot and follow-up
 
 The read-only feed returned 1,235 records from 79 anonymous console IDs,
