@@ -4569,6 +4569,10 @@ int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
              void* dwrite_factory_v, void* d2d_device_v, void* swapchain_v) {
   if (!width || !height || !d2d_factory_v || !dwrite_factory_v ||
       !d2d_device_v || !swapchain_v) return E_INVALIDARG;
+  // The direct-to-Home startup should deliver a complete frame immediately.
+  // Explicit startup video and subsequent tab changes set their own reveal clocks.
+  g_intro_t = g_tab_t = 10.0f;
+  g_boot_was_active = false;
   g_last_gen_ui = get_detected_console_info().is_last_gen;
   g_w = (float)width;
   g_h = (float)height;
