@@ -1836,8 +1836,8 @@ void swapchain_suspend_motion() {
 
 void swapchain_render_frame(double t, bool draw_background) {
   if (!g_ctx || !g_rtv || g_in_d3d12) return;
+  const float clear[4] = {0.026f, 0.023f, 0.034f, 1.0f};
   if (!draw_background) {
-    const float clear[4] = {0.026f, 0.023f, 0.034f, 1.0f};
     g_ctx->ClearRenderTargetView(g_rtv.get(), clear);
     return;
   }
@@ -1845,14 +1845,18 @@ void swapchain_render_frame(double t, bool draw_background) {
   const int preset = motion::theme_index(trt_settings_theme_preset());
   const auto& theme = trt_theme_at(preset);
   const bool animate = trt_settings_bg_motion();
+  const bool custom_background = motion::session.current().effect != motion::classic;
   bool drawn = false;
-  if (motion::session.current().effect != motion::classic) {
+  if (custom_background) {
     drawn = motion::gpu.draw(g_device.get(), g_ctx.get(), g_rtv.get(), g_w, g_h, t,
                              theme.tint, animate, g_console_generation);
   } else if (motion::gallery_page < 1) {
     motion::gpu.suspend();
   }
-  if (!drawn) {
+  if (custom_background && motion::gpu.preparing()) {
+    // Let the dashboard present and process input while bytecode is compiling.
+    g_ctx->ClearRenderTargetView(g_rtv.get(), clear);
+  } else if (!drawn) {
     g_classic_background.draw(t, preset, std::clamp(trt_settings_bg_style(), 0, 7),
         std::clamp(trt_settings_bg_brightness(), 50, 100), animate && !motion::reduced());
   }

@@ -4,6 +4,8 @@
 #include "dashboard_motion_shaders.h"
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include <future>
+#include <thread>
 #include <winrt/base.h>
 #ifdef TRT_DASHBOARD_MOTION_BENCH
 #include "../../tests/dashboard_motion_xbox.h"
@@ -17,7 +19,11 @@ static_assert(sizeof(Parameters) == 848);
 class Renderer {
   template <class T>
   using Ptr = winrt::com_ptr<T>;
+  struct ShaderCode {
+    Ptr<ID3DBlob> vertex, scene, composite, tile, particle, point;
+  };
   Ptr<ID3D11Device> owner;
+  std::future<ShaderCode> shaderJob;
   Ptr<ID3D11VertexShader> vs, pointVS;
   Ptr<ID3D11PixelShader> ps, pointPS, copyPS, tilePS;
   Ptr<ID3D11Buffer> cb;
@@ -47,21 +53,23 @@ class Renderer {
     }
     return code;
   }
-  bool init(ID3D11Device* d) {
-    owner.copy_from(d);
-    auto vertex = [&](const char* name, Ptr<ID3D11VertexShader>& out) {
-      auto code = compile(name, "vs_5_0");
+  static ShaderCode compile_shaders() {
+    return {compile("screenVertex", "vs_5_0"), compile("scene", "ps_5_0"),
+            compile("composite", "ps_5_0"), compile("tileComposite", "ps_5_0"),
+            compile("particle", "vs_5_0"), compile("pointColor", "ps_5_0")};
+  }
+  bool init(ID3D11Device* d, const ShaderCode& shaders) {
+    auto vertex = [&](const Ptr<ID3DBlob>& code, Ptr<ID3D11VertexShader>& out) {
       return code && SUCCEEDED(d->CreateVertexShader(code->GetBufferPointer(),
                                                      code->GetBufferSize(), nullptr, out.put()));
     };
-    auto pixel = [&](const char* name, Ptr<ID3D11PixelShader>& out) {
-      auto code = compile(name, "ps_5_0");
+    auto pixel = [&](const Ptr<ID3DBlob>& code, Ptr<ID3D11PixelShader>& out) {
       return code && SUCCEEDED(d->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(),
                                                     nullptr, out.put()));
     };
-    if (!vertex("screenVertex", vs) || !pixel("scene", ps) || !pixel("composite", copyPS) ||
-        !pixel("tileComposite", tilePS) || !vertex("particle", pointVS) ||
-        !pixel("pointColor", pointPS))
+    if (!vertex(shaders.vertex, vs) || !pixel(shaders.scene, ps) ||
+        !pixel(shaders.composite, copyPS) || !pixel(shaders.tile, tilePS) ||
+        !vertex(shaders.particle, pointVS) || !pixel(shaders.point, pointPS))
       return false;
     D3D11_BUFFER_DESC b{};
     b.ByteWidth = sizeof(Parameters);
@@ -81,6 +89,33 @@ class Renderer {
     return SUCCEEDED(d->CreateBuffer(&b, nullptr, cb.put())) &&
            SUCCEEDED(d->CreateSamplerState(&s, sampler.put())) &&
            SUCCEEDED(d->CreateBlendState(&blend, additive.put()));
+  }
+  bool prepare(ID3D11Device* device) {
+    if (owner.get() != device) {
+      reset();
+      owner.copy_from(device);
+      try {
+        // The worker compiles bytecode only, and owns its result. Losing the
+        // device or shutting down can discard the future without joining.
+        std::packaged_task<ShaderCode()> compileTask(compile_shaders);
+        auto pending = compileTask.get_future();
+        std::thread(std::move(compileTask)).detach();
+        shaderJob = std::move(pending);
+      } catch (...) {
+        log_line("dashboard: could not start background shader compilation");
+      }
+    }
+    if (shaderJob.valid() &&
+        shaderJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+      try {
+        ready = init(device, shaderJob.get());
+      } catch (...) {
+        ready = false;
+      }
+      log_line(ready ? "dashboard: animated background shaders ready"
+                     : "dashboard: animated background shaders unavailable");
+    }
+    return ready;
   }
   bool resize(UINT w, UINT h) {
     if (image && w == width && h == height)
@@ -183,6 +218,7 @@ class Renderer {
 
  public:
   void reset() { *this = Renderer{}; }
+  bool preparing() const { return shaderJob.valid(); }
   void suspend() {
     if (!target && !galleryTarget) return;
     target = nullptr;
@@ -201,11 +237,7 @@ class Renderer {
       galleryStart = -1;
       return;
     }
-    if (owner.get() != device) {
-      reset();
-      ready = init(device);
-    }
-    if (!ready || (!galleryTarget && !create_gallery()))
+    if (!prepare(device) || (!galleryTarget && !create_gallery()))
       return;
     Config c = session.current();
     const bool moving = animate && !reduced();
@@ -267,11 +299,7 @@ class Renderer {
       suspend();
       return false;
     }
-    if (owner.get() != device) {
-      reset();
-      ready = init(device);
-    }
-    if (!ready || !w || !h)
+    if (!w || !h || !prepare(device))
       return false;
     const float elapsed = lastTick < 0 ? 0 : float(std::max(0.0, t - lastTick));
     lastTick = t;
