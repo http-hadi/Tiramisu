@@ -71,6 +71,7 @@
 #include <algorithm>
 #include <cctype>
 #include <deque>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <fstream>
@@ -241,6 +242,9 @@ struct trt_needs_row {
   const char* runtimes;
   const char* shims;
   const char* notes;
+  uint32_t appid;
+  const char* sources;
+  const char* aliases;
 };
 #include "gen_game_needs.inc"
 
@@ -255,16 +259,33 @@ static std::string needs_normalize(const char* s) {
   return out;
 }
 
-extern "C" bool trt_game_needs_lookup(const char* game_name,
-                                      const char* exe_name,
-                                      trt_game_needs* out) {
+static bool needs_key_matches(const trt_needs_row& row, const std::string& key) {
+  if (key == row.key) return true;
+  std::string_view list(row.aliases);
+  while (!list.empty()) {
+    const auto end = list.find(',');
+    if (key == list.substr(0, end)) return true;
+    if (end == std::string_view::npos) break;
+    list.remove_prefix(end + 1);
+  }
+  return false;
+}
+
+extern "C" bool trt_game_needs_lookup_for_app(uint32_t appid, const char* game_name,
+                                              const char* exe_name, trt_game_needs* out) {
   if (!out) return false;
   *out = trt_game_needs{};
   const trt_needs_row* hit = nullptr;
-  std::string key = needs_normalize(game_name);
+  if (appid) {
+    for (const auto& row : k_game_needs) {
+      if (row.appid == appid) { hit = &row; break; }
+    }
+    if (!hit) return false;
+  }
+  std::string key = hit ? std::string{} : needs_normalize(game_name);
   if (!key.empty()) {
     for (int i = 0; i < k_game_needs_count; ++i) {
-      if (key == k_game_needs[i].key) { hit = &k_game_needs[i]; break; }
+      if (needs_key_matches(k_game_needs[i], key)) { hit = &k_game_needs[i]; break; }
     }
   }
   if (!hit && exe_name) {
@@ -276,7 +297,7 @@ extern "C" bool trt_game_needs_lookup(const char* game_name,
     key = needs_normalize(stem.c_str());
     if (!key.empty()) {
       for (int i = 0; i < k_game_needs_count; ++i) {
-        if (key == k_game_needs[i].key) { hit = &k_game_needs[i]; break; }
+        if (needs_key_matches(k_game_needs[i], key)) { hit = &k_game_needs[i]; break; }
       }
     }
   }
@@ -288,7 +309,13 @@ extern "C" bool trt_game_needs_lookup(const char* game_name,
   out->runtimes = hit->runtimes;
   out->shims = hit->shims;
   out->notes = hit->notes;
+  out->sources = hit->sources;
   return true;
+}
+
+extern "C" bool trt_game_needs_lookup(const char* game_name, const char* exe_name,
+                                      trt_game_needs* out) {
+  return trt_game_needs_lookup_for_app(0, game_name, exe_name, out);
 }
 
 // One profile.json writer: the synthesizer calls it once, the launch preflight
@@ -386,6 +413,14 @@ bool write_profile_json(const std::string& base_dir,
   for (size_t i = 0; i < p->needs_runtimes.size(); ++i) {
     fprintf(pf, "%s\"%s\"", i ? ", " : "",
             json_escape(p->needs_runtimes[i]).c_str());
+  }
+  fprintf(pf, "], \"bridge_hints\": [");
+  for (size_t i = 0; i < p->needs_bridge_hints.size(); ++i) {
+    fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->needs_bridge_hints[i]).c_str());
+  }
+  fprintf(pf, "], \"sources\": [");
+  for (size_t i = 0; i < p->needs_sources.size(); ++i) {
+    fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->needs_sources[i]).c_str());
   }
   fprintf(pf, "]},\n");
   fprintf(pf, "  \"cmdline\": [");
@@ -770,7 +805,7 @@ void scan_dir_recursive(const std::string& base_dir, const std::string& rel_dir,
       if (out_all_files) out_all_files->push_back(child_rel);
       std::string fn_low = lower_str(fn);
       if (fn_low.size() >= 4 && fn_low.substr(fn_low.size() - 4) == ".exe") {
-        if (!is_junk_executable(fn)) {
+        if (out_exes && !is_junk_executable(fn)) {
           exe_candidate cand;
           cand.rel_path = child_rel;
           cand.full_path = path_join(base_dir, child_rel);
@@ -805,7 +840,7 @@ void scan_dir_recursive(const std::string& base_dir, const std::string& rel_dir,
       if (out_all_files) out_all_files->push_back(child_rel);
       std::string fn_low = lower_str(fn);
       if (fn_low.size() >= 4 && fn_low.substr(fn_low.size() - 4) == ".exe") {
-        if (!is_junk_executable(fn)) {
+        if (out_exes && !is_junk_executable(fn)) {
           exe_candidate cand;
           cand.rel_path = child_rel;
           cand.full_path = child_full;
@@ -1126,7 +1161,8 @@ bool trt_find_guest_executable(const char* game_dir, const char* relative_exe,
 }
 
 static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
-                              trt_engine_profile* out_profile, bool exact) {
+                              trt_engine_profile* out_profile, bool exact,
+                              const trt_mounted_launch* mounted = nullptr) {
   if (!game_dir || !game_dir[0] || !out_profile) return false;
   *out_profile = {};
 
@@ -1145,16 +1181,29 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     game_name = base_dir;
 
   }
+  if (mounted && mounted->title && mounted->title[0]) game_name = mounted->title;
   out_profile->game_name = game_name;
   out_profile->game_dir = base_dir;
+  if (mounted && mounted->report_dir) out_profile->report_dir = mounted->report_dir;
 
   const std::string hint = normalize_exe_hint(target_exe_hint ? target_exe_hint : "");
   std::vector<std::string> all_files;
   pe_scan scan;
   exe_candidate chosen;
   std::string rejected;
-  if (!select_guest_executable(base_dir, game_name, hint, exact, &all_files,
-                               &chosen, &scan, &rejected)) {
+  const bool override_exe = mounted && mounted->mounted_exe && mounted->mounted_exe[0];
+  bool selected;
+  if (override_exe) {
+    chosen.rel_path = hint;
+    chosen.full_path = mounted->mounted_exe;
+    selected = !hint.empty() && scan_pe_file(chosen.full_path, &scan) && scan.is_guest_exe;
+    if (selected) scan_dir_recursive(base_dir, "", 0, mounted->disc_image ? 0 : 5,
+                                    nullptr, &all_files);
+  } else {
+    selected = select_guest_executable(base_dir, game_name, hint, exact, &all_files,
+                                       &chosen, &scan, &rejected);
+  }
+  if (!selected) {
     char line[900];
     if (rejected.empty())
       snprintf(line, sizeof(line),
@@ -1169,6 +1218,8 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     return false;
   }
   out_profile->main_exe_rel = chosen.rel_path;
+  if (mounted && mounted->disc_image && mounted->relative_exe)
+    out_profile->main_exe_rel = normalize_exe_hint(mounted->relative_exe);
   out_profile->main_exe_abs = chosen.full_path;
   out_profile->pe_scanned = true;
   out_profile->is_pe32 = scan.is_pe32;
@@ -1228,7 +1279,7 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   const bool has_steam_api = mod_is("steam_api64.dll") || mod_is("steam_api.dll") ||
                              file_suffix("steam_api64.dll") || file_suffix("steam_api.dll");
   out_profile->has_steam = has_steam_api;
-  out_profile->steam_appid = trt_steam_read_appid(base_dir.c_str());
+  out_profile->steam_appid = mounted ? mounted->steam_appid : trt_steam_read_appid(base_dir.c_str());
   const uint32_t aid = out_profile->steam_appid;
 
   // 4. Engine classification - imports first, disk contents second.
@@ -1679,8 +1730,8 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   //     known anti-cheat) into the profile.
   {
     trt_game_needs needs;
-    if (trt_game_needs_lookup(game_name.c_str(),
-                              out_profile->main_exe_rel.c_str(), &needs)) {
+    if (trt_game_needs_lookup_for_app(aid, game_name.c_str(),
+                                      out_profile->main_exe_rel.c_str(), &needs)) {
       out_profile->needs_engine_detail =
           needs.engine_detail ? needs.engine_detail : "";
       out_profile->needs_anticheat = needs.anticheat;
@@ -1700,15 +1751,8 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
         }
       };
       split_csv(needs.runtimes, &out_profile->needs_runtimes);
-      std::vector<std::string> shim_pairs;
-      split_csv(needs.shims, &shim_pairs);
-      for (const auto& pair : shim_pairs) {
-        size_t colon = pair.find(':');
-        if (colon != std::string::npos) {
-          add_shim(pair.substr(0, colon).c_str(),
-                   pair.substr(colon + 1).c_str());
-        }
-      }
+      split_csv(needs.sources, &out_profile->needs_sources);
+      split_csv(needs.shims, &out_profile->needs_bridge_hints);
       char line[640];
       snprintf(line, sizeof(line),
                "synthesizer: needs-db match for %s: %s (runtimes: %s)",
@@ -1721,10 +1765,11 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   // 10. Persist .tiramisu/profile.json (valid JSON: every string escaped) and
   //     .tiramisu/shims.txt. The preflight rewrites the same file with its
   //     verdict under "preflight".
-  std::string meta_dir = path_join(base_dir, ".tiramisu");
+  const auto& report_root = out_profile->report_dir.empty() ? base_dir : out_profile->report_dir;
+  std::string meta_dir = path_join(report_root, ".tiramisu");
   if (!dry_run) {
     make_directory(meta_dir);
-    if (!write_profile_json(base_dir, out_profile, nullptr)) {
+    if (!write_profile_json(report_root, out_profile, nullptr)) {
       trt_core_log("synthesizer: profile.json could not be written (game folder readonly?)");
     }
 
@@ -1777,6 +1822,18 @@ bool trt_synthesize_engine_for_file(const char* exe_path,
                         ? "." : full_path.substr(0, std::max<size_t>(1, last_slash));
   std::string fn = (last_slash != std::string::npos) ? full_path.substr(last_slash + 1) : full_path;
   return synthesize_engine(dir.c_str(), fn.c_str(), out_profile, true);
+}
+
+bool trt_synthesize_mounted_launch(const trt_mounted_launch* launch, trt_engine_profile* out) {
+  if (!launch || !launch->game_dir || !launch->relative_exe ||
+      normalize_exe_hint(launch->relative_exe).empty()) return false;
+  if (!launch->disc_image)
+    return synthesize_engine(launch->game_dir, launch->relative_exe, out, false, launch);
+  if (!launch->mounted_exe || !launch->mounted_exe[0]) return false;
+  const std::string file = launch->mounted_exe;
+  const auto slash = file.find_last_of("/\\");
+  const std::string dir = slash == std::string::npos ? "." : file.substr(0, std::max<size_t>(1, slash));
+  return synthesize_engine(dir.c_str(), file.substr(slash + 1).c_str(), out, true, launch);
 }
 
 int trt_autonomous_provision_runtime(const trt_backend* be, const trt_engine_profile* prof) {
@@ -2133,8 +2190,9 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
     }
     if (trt_runtime_depot_has_source(m.c_str()) && !on_disk(m)) {
       char path[1024];
-      if (trt_runtime_find_depot_dll(m.c_str(), path, sizeof(path)) == 0)
-        note(m + " has a DirectX June 2010 depot candidate for this architecture");
+      if (trt_runtime_find_depot_dll(m.c_str(), path, sizeof(path)) == 0 &&
+          trt_runtime_verify_depot_file(m.c_str(), path))
+        note(m + " has a verified DirectX June 2010 depot DLL for this architecture");
       else
         note(m + " can be supplied by the DirectX June 2010 runtime depot");
     }
@@ -2184,8 +2242,9 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
 
   out->runnable = (out->blockers == 0);
   if (getenv("TRT_SYNTH_DRY_RUN") == nullptr) {
-    if (!write_profile_json(prof->game_dir, prof, out)) {
-      out->notes.push_back("profile.json could not be written (game folder read-only?)");
+    const auto& report_root = prof->report_dir.empty() ? prof->game_dir : prof->report_dir;
+    if (!write_profile_json(report_root, prof, out)) {
+      out->notes.push_back("profile.json could not be written");
     }
   }
 

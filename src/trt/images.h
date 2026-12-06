@@ -12,6 +12,7 @@
 #include "trt.h"
 
 #ifdef __cplusplus
+#include <string>
 extern "C" {
 #endif
 
@@ -22,6 +23,12 @@ void trt_runtime_init(const trt_backend* be, const char* search_dir);
 // DLLs from <host_dir>/x86 or <host_dir>/x64 after normal guest locations.
 void trt_runtime_set_depot(const char* host_dir, u16 guest_machine);
 int trt_runtime_depot_has_source(const char* module);
+// Only returns a path for a cataloged module of the active guest architecture.
+#ifdef __cplusplus
+bool trt_runtime_depot_paths(const char* module, std::string* relative, std::string* local);
+#endif
+bool trt_runtime_verify_depot_bytes(const char* module, const u8* bytes, size_t size);
+bool trt_runtime_verify_depot_file(const char* module, const char* path);
 int trt_runtime_find_depot_dll(const char* module, char* out, size_t cap);
 // Secondary game DLL directory when the executable lives below the mount root.
 void trt_runtime_set_content_root(const char* host_dir);

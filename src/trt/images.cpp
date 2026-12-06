@@ -305,6 +305,32 @@ void trt_runtime_set_depot(const char* host_dir, u16 guest_machine) {
 
 int trt_runtime_depot_has_source(const char* module) { return lookup_depot_module(module) != nullptr; }
 
+bool trt_runtime_depot_paths(const char* module, std::string* relative, std::string* local) {
+  const auto* entry = lookup_depot_module(module);
+  const auto* arch = depot_arch();
+  if (!relative || !local || !entry || !arch || !g_depot_dir[0] ||
+      trt_module_catalog_route(entry->filename) == TRT_ROUTE_BUILTIN) return false;
+  char subdir[sizeof(g_depot_dir) + 8], absolute[1024];
+  if (!join_dir_and_name(g_depot_dir, arch, subdir, sizeof(subdir)) ||
+      !join_dir_and_name(subdir, entry->filename, absolute, sizeof(absolute))) return false;
+  *relative = std::string(arch) + '/' + entry->filename;
+  *local = absolute;
+  return true;
+}
+
+bool trt_runtime_verify_depot_bytes(const char* module, const u8* bytes, size_t size) {
+  const auto* entry = lookup_depot_module(module);
+  return entry && depot_arch() && bytes && size >= 64 && size <= 16 * 1024 * 1024 &&
+         dll_machine(bytes, size, true) == g_guest_machine && depot_hash_matches(*entry, bytes, size);
+}
+
+bool trt_runtime_verify_depot_file(const char* module, const char* path) {
+  if (!path || !path[0]) return false;
+  size_t size = 0;
+  std::unique_ptr<u8, decltype(&free)> bytes(read_whole_file(path, &size, 16 * 1024 * 1024), &free);
+  return trt_runtime_verify_depot_bytes(module, bytes.get(), size);
+}
+
 int trt_runtime_find_depot_dll(const char* module, char* out, size_t cap) {
   const auto* entry = lookup_depot_module(module);
   const auto* arch = depot_arch();

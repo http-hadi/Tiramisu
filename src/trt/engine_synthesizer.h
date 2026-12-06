@@ -130,8 +130,12 @@ struct trt_engine_profile {
   // this title (data/game-needs.json — public compatibility sources plus
   // Tiramisu telemetry). Empty/false when no record matches.
   std::vector<std::string> needs_runtimes;
+  std::vector<std::string> needs_bridge_hints;
   std::string needs_engine_detail;
+  std::vector<std::string> needs_sources;
   bool needs_anticheat = false;
+  // Writable per-title directory for launch evidence on read-only media.
+  std::string report_dir;
   // Lower-case imports from the executable and its reachable bundled DLLs.
   std::vector<std::string> imported_modules;
   // Ordinary imports reachable without following a delay-loaded dependency.
@@ -150,8 +154,19 @@ struct trt_game_needs {
   const char* scripting = nullptr;      // "Mono" | "IL2CPP" | nullptr
   bool anticheat = false;               // database-known kernel anti-cheat
   const char* runtimes = nullptr;       // comma-separated runtime ids
-  const char* shims = nullptr;          // comma-separated module:bridge pairs
+  const char* shims = nullptr;          // candidate module:bridge pairs, independent of availability
   const char* notes = nullptr;
+  const char* sources = nullptr;
+};
+
+struct trt_mounted_launch {
+  const char* title;
+  const char* game_dir;
+  const char* relative_exe;
+  const char* mounted_exe;  // Actual file selected by an image mount or mod overlay.
+  const char* report_dir;
+  uint32_t steam_appid;
+  bool disc_image;
 };
 
 struct trt_backend;
@@ -198,6 +213,9 @@ uint32_t trt_steam_read_appid(const char* game_dir);
 // true and fills *out on a match.
 bool trt_game_needs_lookup(const char* game_name, const char* exe_name,
                            trt_game_needs* out);
+bool trt_game_needs_lookup_for_app(uint32_t appid, const char* game_name,
+                                   const char* exe_name, trt_game_needs* out);
+bool trt_synthesize_mounted_launch(const trt_mounted_launch* launch, trt_engine_profile* out);
 
 // Synthesize engine profile for a game directory.
 // Automatically chooses the optimal executable, generates .tiramisu/profile.json

@@ -27,6 +27,7 @@
 #include "settings.h"
 #include "crash_report.h"
 #include "telemetry.h"
+#include "runtime_depot_source.h"
 #include "update_check.h"
 #include "../trt/trt.h"
 #include "../trt/x86_cpu.h"
@@ -1801,11 +1802,11 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   trt_vfs_unmount_image("d:");
   // A game can ship its own defaults. The writable profile for this source
   // layers user overrides on top, including for read-only games and discs.
+  const auto titles_dir = longan::settings_title_profile_dir(
+      g_local_state, image.empty() ? game_dir : image);
   std::string fallback_mod_profile;
   std::string fallback_mod_path;
   {
-    const auto titles_dir = longan::settings_title_profile_dir(
-        g_local_state, image.empty() ? game_dir : image);
     const int stub = longan::settings_write_profile_stub(titles_dir, name);
     const int prof = longan::settings_load_profile(game_dir, titles_dir);
     // A per-title profile may flip fsb_decode or the quality tier, so the
@@ -1923,7 +1924,6 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   // A game-shipped tiramisu_args.txt, or launch_args from the per-title
   // profile, both win over the synthesized arguments.
   bool has_user_args = false;
-  bool app_id_read = false;     // a non-zero steam_appid.txt was found
   {
     std::ifstream af(game_dir + "\\tiramisu_args.txt");
     if (af) {
@@ -1947,10 +1947,9 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
         trt_bridge_set_cmd_args("");
       }
     }
-    const u32 app_id = trt_steam_read_appid(game_dir.c_str());
-    app_id_read = (app_id != 0);
-    trt_steam_set_appid(app_id);
   }
+  const u32 app_id = trt_steam_read_appid(game_dir.c_str());
+  trt_steam_set_appid(app_id);
   g_guest_stop_req.store(false);
   // the registry hive lives on the guest's C: drive (next to its saves).
   // Windows wchar_t is UTF-16, which is what the bridge expects.
@@ -1993,9 +1992,12 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       (!image_mounted && armed_mods > 0)
           ? longan::mod_mgr_resolve_guest_path(guest_exe, exe_path)
           : exe_path;
-  const bool synth_ok = (image_mounted || synth_override_exe != exe_path)
-      ? trt_synthesize_engine_for_file(synth_override_exe.c_str(), &synth_prof)
-      : trt_synthesize_engine(game_dir.c_str(), exe.c_str(), &synth_prof);
+  const trt_mounted_launch mounted{
+      name.c_str(), game_dir.c_str(), exe.c_str(),
+      image_mounted || synth_override_exe != exe_path ? synth_override_exe.c_str() : nullptr,
+      titles_dir.c_str(), app_id, image_mounted,
+  };
+  const bool synth_ok = trt_synthesize_mounted_launch(&mounted, &synth_prof);
   if (!synth_ok) {
     r.map_rc = TRT_ERR_BAD_PE;
     snprintf(r.detail, sizeof(r.detail),
@@ -2092,14 +2094,6 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       longan::log_line(("host: launch arguments: " + launch_args).c_str());
     }
   }
-  if (!app_id_read && synth_prof.steam_appid) {
-    trt_steam_set_appid(synth_prof.steam_appid);
-    char al[160];
-    snprintf(al, sizeof(al),
-             "host: [ENGINE SYNTHESIZER] steam appid %u applied",
-             synth_prof.steam_appid);
-    longan::log_line(al);
-  }
   // Engine-owned screen settings: a title that ignores -ResX/-screen-width still
   // reads its own settings file, and its shipped default is usually the PC
   // 4K/12 GB one that cannot fit the Dev-Mode budget.
@@ -2109,38 +2103,6 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
       std::string ul = std::string("host: [ENGINE SYNTHESIZER] user settings: ") + up;
       longan::log_line(ul.c_str());
     }
-  }
-  const std::string tdir = game_dir + "\\.tiramisu";
-  CreateDirectoryA(tdir.c_str(), nullptr);
-  // The translate reports are a pure function of the exe and already live
-  // in the game folder: when xb_profile.json is at least as new as the exe
-  // they are current, and re-running the full import enumeration on every
-  // launch is wasted boot time.
-  bool xlate_fresh = false;
-  {
-    WIN32_FILE_ATTRIBUTE_DATA ef{}, pf{};
-    if (GetFileAttributesExA(exe_path.c_str(), GetFileExInfoStandard, &ef) &&
-        GetFileAttributesExA((tdir + "\\xb_profile.json").c_str(),
-                             GetFileExInfoStandard, &pf)) {
-      const uint64_t et = ((uint64_t)ef.ftLastWriteTime.dwHighDateTime << 32) |
-                          ef.ftLastWriteTime.dwLowDateTime;
-      const uint64_t pt = ((uint64_t)pf.ftLastWriteTime.dwHighDateTime << 32) |
-                          pf.ftLastWriteTime.dwLowDateTime;
-      xlate_fresh = pt >= et;
-    }
-  }
-  const int xlated = xlate_fresh
-                         ? 0
-                         : trt_pc2xb_translate_file(exe_path.c_str(),
-                                                    (tdir + "\\xb").c_str());
-  if (xlate_fresh) {
-    longan::log_line("host: [PC->XBOX] translate cached (reports current)");
-  } else if (xlated >= 0) {
-    char xl_msg[192];
-    snprintf(xl_msg, sizeof(xl_msg),
-             "host: [PC->XBOX] translated %d import symbols -> %s\\xb_imports.json",
-             xlated, tdir.c_str());
-    longan::log_line(xl_msg);
   }
   // This is the click-to-play provisioning point: the profile above is
   // translated into registered graphics/audio/middleware bridges. Runtime
@@ -2162,7 +2124,17 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     trt_runtime_set_content_root(game_dir.c_str());
   trt_runtime_set_depot((g_local_state + "\\runtime-depot").c_str(),
       synth_prof.is_pe32 ? TRT_PE_MACHINE_I386 : (synth_prof.is_pe64 ? TRT_PE_MACHINE_X64 : 0));
+  longan::prepare_launch_depot(g_local_state, synth_prof);
   trt_resolver* runtime_rs = trt_runtime_resolver();
+
+  // This diagnostic uses the selected image and the registered providers.
+  const std::string tdir = titles_dir + "\\.tiramisu";
+  CreateDirectoryA(tdir.c_str(), nullptr);
+  const int xlated = trt_pc2xb_translate_file(exe_path.c_str(), (tdir + "\\xb").c_str());
+  if (xlated >= 0) {
+    longan::log_line(("host: [PC->XBOX] inspected " + std::to_string(xlated) +
+                      " imports -> " + tdir + "\\xb_imports.json").c_str());
+  }
 
   // Launch preflight: resolve the profile just provisioned against what this
   // host can actually do, so the wall is named once here instead of surfacing

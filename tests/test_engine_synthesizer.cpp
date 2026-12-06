@@ -1101,6 +1101,13 @@ int main() {
     }
     CHECK(!trt_load_pe(fake.c_str(), module.c_str(), 0),
           "a correctly named and shaped DLL with an unexpected digest cannot load");
+    std::string source_path, cache_path;
+    CHECK(trt_runtime_depot_paths("D3DCompiler_42", &source_path, &cache_path) &&
+              source_path == "x86/" + module && cache_path == fake,
+          "the launch worker requests only the canonical catalog path for the guest architecture");
+    CHECK(!trt_runtime_depot_paths("../x86/d3dcompiler_42.dll", &source_path, &cache_path) &&
+              !trt_runtime_verify_depot_file(module.c_str(), fake.c_str()),
+          "the launch worker rejects arbitrary requests and won't publish a substituted binary");
     trt_runtime_set_depot(depot.c_str(), TRT_PE_MACHINE_X64);
     CHECK(trt_runtime_find_dll(module.c_str(), path, sizeof(path)) == 0 &&
               path == depot + "/x64/" + module,
@@ -1420,6 +1427,13 @@ int main() {
           "needs-db: executable stem is the fallback key");
     CHECK(!trt_game_needs_lookup("Definitely Not A Game 98765", nullptr, &n),
           "needs-db: unknown titles do not match");
+    CHECK(trt_game_needs_lookup_for_app(3146520, "Muck", "Muck.exe", &n) &&
+              !n.anticheat && std::string(n.sources).find("steamdb.info") != std::string::npos,
+          "needs-db: the installed Steam AppID wins and keeps its provenance");
+    CHECK(!trt_game_needs_lookup_for_app(99999999, "ELDEN RING!", "EldenRing.exe", &n),
+          "needs-db: an unknown explicit AppID cannot inherit a different game's profile");
+    CHECK(trt_game_needs_lookup("Rivals of Aether II", nullptr, &n),
+          "needs-db: alternate title names remain associated with the same AppID");
 
     mkdir("tests/out/needs_games", 0755);
     const std::string root = "tests/out/needs_games/Muck";
@@ -1433,10 +1447,40 @@ int main() {
               std::find(prof.needs_runtimes.begin(), prof.needs_runtimes.end(),
                         "vcrun2022") != prof.needs_runtimes.end(),
           "needs-db: profile carries the record's runtimes");
-    CHECK(std::find(prof.synthetic_shims.begin(), prof.synthetic_shims.end(),
-                    "msvcp140.dll:bridge_msvcrt") !=
-              prof.synthetic_shims.end(),
-          "needs-db: runtime shims merge into the profile's shim list");
+    CHECK(std::find(prof.needs_bridge_hints.begin(), prof.needs_bridge_hints.end(),
+                    "msvcp140.dll:bridge_msvcrt") != prof.needs_bridge_hints.end() &&
+              std::find(prof.synthetic_shims.begin(), prof.synthetic_shims.end(),
+                        "msvcp140.dll:bridge_msvcrt") == prof.synthetic_shims.end(),
+          "needs-db: recipe hints are separate from active translation layers");
+
+    const std::string overlay = "tests/out/needs_games/overlay";
+    const std::string reports = "tests/out/needs_games/reports";
+    std::filesystem::create_directories(overlay);
+    std::filesystem::create_directories(reports);
+    const auto altered = overlay + "/Engine.exe";
+    make_pe_with_imports(altered, 0x10b, {"d3dcompiler_42.dll", "opengl32.dll"});
+    trt_mounted_launch launch{
+        "Mounted title", root.c_str(), "bin/Engine.exe", altered.c_str(),
+        reports.c_str(), 3146520, false,
+    };
+    trt_engine_profile mounted_profile;
+    CHECK(trt_synthesize_mounted_launch(&launch, &mounted_profile) &&
+              mounted_profile.is_pe32 &&
+              mounted_profile.main_exe_rel == "bin/Engine.exe" &&
+              mounted_profile.main_exe_abs == altered &&
+              mounted_profile.game_name == "Mounted title" &&
+              mounted_profile.steam_appid == 3146520 &&
+              std::binary_search(mounted_profile.startup_modules.begin(),
+                                 mounted_profile.startup_modules.end(), "d3dcompiler_42.dll"),
+          "mounted launch scans the override bytes while keeping the guest path and install identity");
+    CHECK(std::filesystem::exists(reports + "/.tiramisu/profile.json"),
+          "mounted launch stores diagnostics in its writable profile");
+    launch.disc_image = true;
+    CHECK(trt_synthesize_mounted_launch(&launch, &mounted_profile) &&
+              mounted_profile.main_exe_rel == "bin/Engine.exe" &&
+              mounted_profile.main_exe_abs == altered &&
+              mounted_profile.steam_appid == 3146520,
+          "mounted disc scans the materialized PE without losing its guest path or install identity");
 
     const std::string er = "tests/out/needs_games/Elden Ring";
     mkdir(er.c_str(), 0755);
