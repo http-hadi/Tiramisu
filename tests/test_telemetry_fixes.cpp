@@ -265,6 +265,21 @@ static void test_abi_and_pe32_crt() {
   check(trt_abi_arg_count("msvcrt.dll", "_CIpow") == 0 &&
             x86_is_cdecl("msvcrt.dll", "_CIpow") == 1,
         "_CIpow ABI");
+  check(trt_abi_arg_count("MSVCRT.dll", "__p__fmode") == 0 &&
+            x86_is_cdecl("MSVCRT.dll", "__p__fmode") == 1,
+        "__p__fmode ABI (Sekiro MSVCRT, uppercase)");
+  check(trt_abi_arg_count("msvcrt.dll", "__p__commode") == 0 &&
+            x86_is_cdecl("msvcrt.dll", "__p__commode") == 1,
+        "__p__commode ABI");
+  check(trt_abi_arg_count("msvcrt.dll", "__p__acmdln") == 0 &&
+            x86_is_cdecl("msvcrt.dll", "__p__acmdln") == 1,
+        "__p__acmdln ABI");
+  check(trt_abi_arg_count("msvcrt.dll", "_adjust_fdiv") == 0 &&
+            x86_is_cdecl("msvcrt.dll", "_adjust_fdiv") == 1,
+        "_adjust_fdiv ABI");
+  check(trt_abi_arg_count("msvcrt.dll", "_ftol") == 0 &&
+            x86_is_cdecl("msvcrt.dll", "_ftol") == 1,
+        "_ftol ABI");
   check(trt_abi_arg_count("api-ms-win-crt-math-l1-1-0.dll", "_libm_sse2_pow_precise") == 0 &&
             x86_is_cdecl("api-ms-win-crt-math-l1-1-0.dll", "_libm_sse2_pow_precise") == 1,
         "_libm_sse2_pow_precise ABI");
@@ -316,6 +331,56 @@ static void test_abi_and_pe32_crt() {
   x86_dispatch_import(&ctx, -1, "msvcrt.dll", "_CIpow", &nargs, &is_cdecl);
   check((ctx.regs.fpu_top & 7) == 7 && std::fabs(ctx.regs.fpu[7] - 1024.0) < 1e-6,
         "_CIpow computes 2^10 in ST(0)");
+
+  // Sekiro MSVCRT data exports: stable guest cells, CRT defaults.
+  uint32_t fmode = x86_dispatch_import(&ctx, -1, "MSVCRT.dll", "__p__fmode",
+                                       &nargs, &is_cdecl);
+  check(fmode != 0 && x86_mem_read32(&ctx, fmode) == 0x4000u,
+        "__p__fmode points at a cell holding _O_TEXT (0x4000)");
+  x86_mem_write32(&ctx, fmode, 0x8000u); // guest _set_fmode writes through
+  uint32_t fmode2 = x86_dispatch_import(&ctx, -1, "MSVCRT.dll", "__p__fmode",
+                                        &nargs, &is_cdecl);
+  check(fmode2 == fmode && x86_mem_read32(&ctx, fmode) == 0x8000u,
+        "__p__fmode returns the same cell across calls (write coherent)");
+  uint32_t commode = x86_dispatch_import(&ctx, -1, "msvcrt.dll", "__p__commode",
+                                         &nargs, &is_cdecl);
+  check(commode != 0 && commode != fmode &&
+            x86_mem_read32(&ctx, commode) == 0u,
+        "__p__commode points at a distinct cell holding 0");
+  uint32_t acmdln = x86_dispatch_import(&ctx, -1, "msvcrt.dll", "__p__acmdln",
+                                        &nargs, &is_cdecl);
+  uint32_t cmd = acmdln ? x86_mem_read32(&ctx, acmdln) : 0;
+  check(acmdln != 0 && cmd != 0 && ctx.mem.base[cmd] != 0,
+        "__p__acmdln points at a cell holding the command line");
+
+  // _adjust_fdiv is a no-op (emulator FPU is already host double).
+  // (ctx.running is 0 here: x86_cpu_init memsets the context and this
+  // function only sets running=1 later, in the RaiseException section,
+  // so assert on the dispatch return value, not on running.)
+  uint32_t adj = x86_dispatch_import(&ctx, -1, "msvcrt.dll", "_adjust_fdiv",
+                                     &nargs, &is_cdecl);
+  check(adj == 0u && ctx.execution == 0,
+        "_adjust_fdiv returns 0 and does not stop the guest");
+
+  // _ftol: ST(0) truncated toward zero, fistp pops the stack.
+  ctx.regs.fpu_top = 6;
+  ctx.regs.fpu[6] = 3.7;
+  ctx.regs.fpu_tags[6] = 0;
+  uint32_t ft = x86_dispatch_import(&ctx, -1, "msvcrt.dll", "_ftol",
+                                    &nargs, &is_cdecl);
+  check(ft == 3u && (ctx.regs.fpu_top & 7) == 7,
+        "_ftol truncates 3.7 -> 3 and pops ST(0)");
+  ctx.regs.fpu_top = 6;
+  ctx.regs.fpu[6] = -2.9;
+  ctx.regs.fpu_tags[6] = 0;
+  ft = x86_dispatch_import(&ctx, -1, "msvcrt.dll", "_ftol", &nargs, &is_cdecl);
+  check(ft == 0xFFFFFFFEu && (ctx.regs.fpu_top & 7) == 7,
+        "_ftol truncates -2.9 -> -2 and pops ST(0)");
+  ctx.regs.fpu_top = 6;
+  ctx.regs.fpu[6] = 1e20;
+  ctx.regs.fpu_tags[6] = 0;
+  ft = x86_dispatch_import(&ctx, -1, "msvcrt.dll", "_ftol", &nargs, &is_cdecl);
+  check(ft == 0x80000000u, "_ftol out-of-range -> indefinite 0x80000000");
 
   // SSE2 _libm_sse2_pow_precise(xmm0=3.0, xmm1=4.0) -> xmm0 == 81.0
   double d0 = 3.0, d1 = 4.0, dr = 0.0;

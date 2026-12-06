@@ -2271,6 +2271,8 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"msvcrt","__getmainargs",5},{"msvcrt","__wgetmainargs",5},
         {"msvcrt","__p___argc",0},{"msvcrt","__p___argv",0},{"msvcrt","__p___wargv",0},
         {"msvcrt","__p__environ",0},{"msvcrt","__p__wenviron",0},{"msvcrt","__p___initenv",0},
+        {"msvcrt","__p__fmode",0},{"msvcrt","__p__commode",0},{"msvcrt","__p__acmdln",0},
+        {"msvcrt","_adjust_fdiv",0},{"msvcrt","_ftol",0},
         {"msvcrt","___lc_codepage_func",0},
         {"msvcrt","_get_narrow_winmain_command_line",0},
         {"msvcrt","_get_wide_winmain_command_line",0},
@@ -3763,6 +3765,9 @@ struct x86_crt_state {
     uint32_t cmd_a_va = 0;
     uint32_t cmd_w_va = 0;
     uint32_t lc_cp_va = 0;
+    uint32_t fmode_va = 0;
+    uint32_t commode_va = 0;
+    uint32_t acmdln_va = 0;
     uint32_t fpu_cw = 0x0009001Fu;
     int new_mode = 0;
     std::recursive_mutex crt_locks[64];
@@ -4099,6 +4104,31 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
 
     if (x86_handle_ci_math(ctx, symbol, out)) return 1;
     if (x86_handle_libm_sse2(ctx, symbol, out)) return 1;
+    if (sym_eq(symbol, "_adjust_fdiv")) {
+        // MSVCRT startup sets the x87 precision for division; the
+        // emulator already computes in host double (53-bit), so there
+        // is nothing to adjust. (Sekiro CRT init calls this.)
+        *out = 0;
+        return 1;
+    }
+    if (sym_eq(symbol, "_ftol")) {
+        // MSVCRT double->long: ST(0) truncated toward zero (the CRT
+        // forces truncation explicitly), fistp pops the stack;
+        // out-of-range/NaN yields the x87 indefinite value, as fistp
+        // does. (Sekiro CRT init calls this.)
+        double v = ctx->regs.fpu[ctx->regs.fpu_top & 7];
+        int32_t r;
+        if (std::isnan(v) || v >= 2147483648.0 || v < -2147483648.0) {
+            r = (int32_t)0x80000000;
+        } else {
+            r = (int32_t)std::trunc(v);
+        }
+        int t0 = ctx->regs.fpu_top & 7;
+        ctx->regs.fpu_tags[t0] = 3; // empty
+        ctx->regs.fpu_top = (uint32_t)((ctx->regs.fpu_top + 1) & 7);
+        *out = (uint32_t)r;
+        return 1;
+    }
 
     if (sym_eq(symbol, "_setjmp") || sym_eq(symbol, "_setjmp3")) {
         uint32_t env = args[0];
@@ -4262,6 +4292,35 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
         x86_crt_state& st = x86_crt_for(ctx);
         x86_crt_ensure_argv(ctx, st);
         *out = st.wenv_va;
+        return 1;
+    }
+    if (sym_eq(symbol, "__p__fmode") || sym_eq(symbol, "__p__commode") ||
+        sym_eq(symbol, "__p__acmdln")) {
+        // MSVCRT data exports: pointers to the CRT globals. The cells
+        // live in guest memory at stable addresses, so the guest CRT
+        // init and _set_fmode/_set_commode see the same values the
+        // guest reads back. (Sekiro CRT init reads all three.)
+        x86_crt_state& st = x86_crt_for(ctx);
+        x86_crt_ensure_argv(ctx, st);
+        if (sym_eq(symbol, "__p__fmode")) {
+            if (!st.fmode_va) {
+                st.fmode_va = x86_guest_alloc(ctx, 4u, 1);
+                if (st.fmode_va) x86_mem_write32(ctx, st.fmode_va, 0x4000u); // _O_TEXT
+            }
+            *out = st.fmode_va;
+        } else if (sym_eq(symbol, "__p__commode")) {
+            if (!st.commode_va) {
+                st.commode_va = x86_guest_alloc(ctx, 4u, 1);
+                if (st.commode_va) x86_mem_write32(ctx, st.commode_va, 0u); // deferred commit
+            }
+            *out = st.commode_va;
+        } else {
+            if (!st.acmdln_va) {
+                st.acmdln_va = x86_guest_alloc(ctx, 4u, 1);
+                if (st.acmdln_va) x86_mem_write32(ctx, st.acmdln_va, st.cmd_a_va);
+            }
+            *out = st.acmdln_va;
+        }
         return 1;
     }
     if (sym_eq(symbol, "__p___argc") || sym_eq(symbol, "__p___argv") ||
