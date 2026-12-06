@@ -65,8 +65,12 @@ void note_once(std::atomic<bool>& flag, const char* msg) {
 
 // Reject NULL handles cleanly with ERROR_INVALID_HANDLE; accept pseudo handles
 // (-1 / -2 / -10..-12) and synthetic bridge handles.
+extern "C" void trt_telemetry_guard(const char* validator, u64 handle)
+    __attribute__((weak));
+
 bool handle_ok(void* h) {
   if (!h) {
+    if (trt_telemetry_guard) trt_telemetry_guard("handle_ok", 0);
     trt_SetLastError(k_err_invalid_handle);
     return false;
   }
@@ -74,8 +78,11 @@ bool handle_ok(void* h) {
 }
 
 bool valid_file_handle(void* h) {
-  return h && h != (void*)(uintptr_t)-1 &&
-         (trt_file_is_regular_open(h) || trt_file_is_dir(h));
+  const bool ok = h && h != (void*)(uintptr_t)-1 &&
+                  (trt_file_is_regular_open(h) || trt_file_is_dir(h));
+  if (!ok && h && h != (void*)(uintptr_t)-1 && trt_telemetry_guard)
+    trt_telemetry_guard("valid_file_handle", (u64)(uintptr_t)h);
+  return ok;
 }
 
 struct group_affinity {  // GROUP_AFFINITY

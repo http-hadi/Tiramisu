@@ -300,4 +300,59 @@ bool launch_worker_fault_read(const std::string& local_state,
   return read_checkpoint(local_state, "launch-worker-fault.bin", report);
 }
 
+bool launch_fault_detail_write(const std::string& local_state,
+                               const launch_fault_detail& detail) noexcept {
+  static std::atomic_flag writer = ATOMIC_FLAG_INIT;
+  if (local_state.empty() || writer.test_and_set()) return false;
+  struct release_writer {
+    std::atomic_flag& value;
+    ~release_writer() { value.clear(); }
+  } release{writer};
+  try {
+    const std::string path = local_state + k_sep + "launch-fault-detail.bin";
+    const std::string temporary = path + ".tmp";
+    FILE* file = fopen(temporary.c_str(), "wb");
+    if (!file) return false;
+    const uint32_t fields[] = {
+        0x31444654u, detail.code,
+        static_cast<uint32_t>(detail.addr & 0xFFFFFFFFu),
+        static_cast<uint32_t>(detail.addr >> 32), detail.tid};
+    const bool written = fwrite(fields, sizeof(fields), 1, file) == 1;
+    const bool closed = fclose(file) == 0;
+    if (written && closed) {
+#ifdef _WIN32
+      if (MoveFileExA(temporary.c_str(), path.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+#else
+      if (rename(temporary.c_str(), path.c_str()) == 0) return true;
+#endif
+    }
+    remove(temporary.c_str());
+  } catch (...) {}
+  return false;
+}
+
+bool launch_fault_detail_read(const std::string& local_state,
+                              launch_fault_detail* detail) noexcept {
+  if (local_state.empty() || !detail) return false;
+  try {
+    const std::string path = local_state + k_sep + "launch-fault-detail.bin";
+    FILE* file = fopen(path.c_str(), "rb");
+    if (!file) return false;
+    uint32_t fields[5]{};
+    const bool read = fread(fields, sizeof(fields), 1, file) == 1;
+    const bool exact = fgetc(file) == EOF && !ferror(file);
+    fclose(file);
+    if (!read || !exact || fields[0] != 0x31444654u) return false;
+    detail->code = fields[1];
+    detail->addr = static_cast<uint64_t>(fields[2]) |
+                   (static_cast<uint64_t>(fields[3]) << 32);
+    detail->tid = fields[4];
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 }  // namespace longan

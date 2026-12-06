@@ -741,8 +741,12 @@ int main() {
               evs[3] == "exc:0xe06d7363" && evs[4] == "exc:0x406d1388" &&
               evs[5] == "api:test.dll!Foo" && evs[6] == "loadfail:missing.dll",
           "last-events ring narrates the session in order");
+    trt_telemetry_guard("valid_file_handle", 0x1bad);
     longan::telemetry_crash_input dci;
     dci.fault_code = 0xc0000005;
+    dci.fault_addr = "0x1a2b3";
+    dci.thread_id = 4242;
+    dci.fault_thread = "guest";
     dci.app_version = "0.2.6.1";
     dci.console_family = "series_s";
     dci.os_build = 26100;
@@ -760,8 +764,51 @@ int main() {
               djson2.find("\"missing_apis\":[\"test.dll!Foo x2\"]") !=
                   std::string::npos &&
               djson2.find("\"peak_mem_mb\":") != std::string::npos &&
-              djson2.find("\"presents\":0") != std::string::npos,
-          "crash JSON carries progress, exc census, last events, counts, peak mem, presents");
+              djson2.find("\"presents\":0") != std::string::npos &&
+              djson2.find("\"fault_addr\":\"0x1a2b3\"") != std::string::npos &&
+              djson2.find("\"thread_id\":4242") != std::string::npos &&
+              djson2.find("\"fault_thread\":\"guest\"") != std::string::npos &&
+              djson2.find("\"guard_hit\":\"valid_file_handle h=0x1bad\"") !=
+                  std::string::npos &&
+              djson2.find("\"last_api\":\"") != std::string::npos &&
+              djson2.find("\"loaded_modules\":[") != std::string::npos,
+          "crash JSON carries progress, exc census, last events, counts, peak mem, presents, fault detail, guard hit");
+    {
+      // guest_exit records carry the exit caller + resolved caller module.
+      longan::telemetry_launch_input xli;
+      xli.outcome = longan::launch_outcome::guest_exit;
+      xli.code = 127;
+      xli.fault_module = "GameAssembly.dll";
+      xli.fault_offset = "0x1234";
+      xli.exit_caller = "[GUEST] GameAssembly.dll+0x1234";
+      CHECK(longan::telemetry_record_launch(local_state, true, xli),
+            "exit record queued");
+      const auto xfiles = longan::telemetry_queue_files(local_state);
+      const std::string xjson = xfiles.empty() ? std::string() : slurp(xfiles.back());
+      CHECK(xjson.find("\"exit_caller\":\"[GUEST] GameAssembly.dll+0x1234\"") !=
+                    std::string::npos &&
+                xjson.find("\"fault_module\":\"GameAssembly.dll\"") !=
+                    std::string::npos,
+            "guest_exit JSON names the ExitProcess caller");
+      longan::telemetry_purge_queue(local_state);
+    }
+    {
+      // Fault detail file round-trips (the prev-session host-fault channel).
+      const longan::launch_fault_detail din{0xc0000005u, 0x1a2b3ull, 4242u};
+      CHECK(longan::launch_fault_detail_write(local_state, din),
+            "fault detail written");
+      longan::launch_fault_detail dout;
+      CHECK(longan::launch_fault_detail_read(local_state, &dout) &&
+                dout.code == din.code && dout.addr == din.addr &&
+                dout.tid == din.tid,
+            "fault detail round-trips code/addr/tid");
+      CHECK(longan::launch_fault_detail_write(local_state, {}),
+            "fault detail cleared");
+      longan::launch_fault_detail dout2;
+      CHECK(longan::launch_fault_detail_read(local_state, &dout2) &&
+                dout2.code == 0 && dout2.addr == 0 && dout2.tid == 0,
+            "cleared fault detail reads back zeroed");
+    }
     longan::telemetry_purge_queue(local_state);
 
     const std::string djson = longan::dashboard_settings_json(reloaded);

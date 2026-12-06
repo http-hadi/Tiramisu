@@ -1010,10 +1010,11 @@ std::atomic<longan::launch_outcome> g_launch_outcome{longan::launch_outcome::non
 
 std::atomic<bool> g_worker_fault_recorded{false};
 
-void checkpoint_worker_fault(u32 code) {
+void checkpoint_worker_fault(u32 code, u64 addr, u32 tid) {
   const auto phase = g_launch_phase.load();
   if (phase == longan::launch_phase::none || g_worker_fault_recorded.exchange(true)) return;
   longan::launch_worker_fault_write(g_local_state, {phase, longan::launch_outcome::guest_fault, code});
+  longan::launch_fault_detail_write(g_local_state, {code, addr, tid});
 }
 
 void checkpoint_phase(longan::launch_phase phase) {
@@ -1028,7 +1029,40 @@ static bool describe_fault_pc_parts(uintptr_t pc, char* mod_out, size_t mod_cap,
                                     char* leaf_mod_out, size_t leaf_mod_cap,
                                     bool resolve_guest);
 
-void checkpoint_outcome(longan::launch_outcome outcome, uint32_t code, uintptr_t pc = 0) {
+std::string g_exit_caller_pending;
+
+
+// A previous session whose checkpoint never concluded means the host died
+// mid-launch (the 43 detail-free host faults). Report it now, with the
+// fault detail the dying thread managed to write, then mark the
+// checkpoint concluded so it is only ever reported once.
+static void report_orphaned_session() {
+  longan::launch_checkpoint ckpt;
+  if (!longan::launch_checkpoint_read(g_local_state, &ckpt)) return;
+  if (ckpt.outcome != longan::launch_outcome::running) return;
+  if (!longan::trt_settings_crash_report()) return;
+  longan::launch_fault_detail detail;
+  const bool have_detail = longan::launch_fault_detail_read(g_local_state, &detail) &&
+                           (detail.code != 0 || detail.addr != 0);
+  longan::telemetry_launch_input tin;
+  tin.phase = ckpt.phase;
+  tin.outcome = longan::launch_outcome::host_fault;
+  tin.code = have_detail ? detail.code : ckpt.code;
+  if (have_detail && detail.addr) {
+    char abuf[24];
+    snprintf(abuf, sizeof(abuf), "0x%llx", static_cast<unsigned long long>(detail.addr));
+    tin.fault_addr = abuf;
+    tin.thread_id = detail.tid;
+    tin.fault_thread = "worker";
+  }
+  longan::telemetry_record_launch(g_local_state, true, tin);
+  longan::launch_checkpoint_write(
+      g_local_state, {ckpt.phase, longan::launch_outcome::host_fault, tin.code});
+  longan::launch_fault_detail_write(g_local_state, {});
+}
+
+void checkpoint_outcome(longan::launch_outcome outcome, uint32_t code, uintptr_t pc = 0,
+                        uint32_t tid = 0, const char* thread_role = "") {
   const auto phase = g_launch_phase.load();
   auto expected = longan::launch_outcome::running;
   if (phase != longan::launch_phase::none &&
@@ -1049,7 +1083,18 @@ void checkpoint_outcome(longan::launch_outcome outcome, uint32_t code, uintptr_t
           tin.fault_module = module;
           tin.fault_offset = offset;
         }
+        if (outcome == longan::launch_outcome::host_fault ||
+            outcome == longan::launch_outcome::guest_fault) {
+          char abuf[24];
+          snprintf(abuf, sizeof(abuf), "0x%llx",
+                   static_cast<unsigned long long>(pc));
+          tin.fault_addr = abuf;
+        }
       }
+      tin.thread_id = tid;
+      tin.fault_thread = thread_role;
+      tin.exit_caller = g_exit_caller_pending;
+      g_exit_caller_pending.clear();
       longan::telemetry_record_launch(g_local_state, true, tin);
     } else {
       longan::telemetry_purge_queue(g_local_state);
@@ -1126,8 +1171,19 @@ void force_kill_guest(const char* reason) {
   longan::log_line("host: guest force-killed; budget reset, shelf live");
 }
 
+extern "C" uint64_t trt_telemetry_exit_caller(void);
+
 void host_exit_trap(int code) {
-  checkpoint_outcome(longan::launch_outcome::guest_exit, static_cast<u32>(code));
+  const uintptr_t caller = static_cast<uintptr_t>(trt_telemetry_exit_caller());
+  if (caller) {
+    char mod[160] = {};
+    char off[32] = {};
+    if (describe_fault_pc_parts(caller, mod, sizeof(mod), off, sizeof(off),
+                                nullptr, 0, nullptr, 0, true)) {
+      g_exit_caller_pending = std::string(mod) + "+" + off;
+    }
+  }
+  checkpoint_outcome(longan::launch_outcome::guest_exit, static_cast<u32>(code), caller);
   if (GetCurrentThreadId() == g_guest_tid) {
     g_exit_code = code;
     std::longjmp(g_exit_jmp, 1);
@@ -1239,6 +1295,7 @@ struct guest_fault_snapshot {
   int frame_count;
   bool has_record;
   bool has_context;
+  uint32_t tid = 0;
 };
 
 static int guest_seh_filter(EXCEPTION_POINTERS* ep, guest_fault_snapshot* fault) {
@@ -1248,6 +1305,7 @@ static int guest_seh_filter(EXCEPTION_POINTERS* ep, guest_fault_snapshot* fault)
     return EXCEPTION_CONTINUE_EXECUTION;
   }
   fault->record = *ep->ExceptionRecord;
+  fault->tid = static_cast<uint32_t>(GetCurrentThreadId());
   fault->has_record = true;
   if (ep->ContextRecord && fault->record.ExceptionCode != EXCEPTION_STACK_OVERFLOW) {
     fault->context = *ep->ContextRecord;
@@ -1352,6 +1410,15 @@ static void report_guest_fault(const guest_fault_snapshot& fault) {
     tci.phase = g_launch_phase.load();
     tci.fault_module = t_mod;
     tci.fault_offset = t_off;
+    {
+      char t_addr[24];
+      snprintf(t_addr, sizeof(t_addr), "0x%llx",
+               static_cast<unsigned long long>(
+                   reinterpret_cast<uintptr_t>(record.ExceptionAddress)));
+      tci.fault_addr = t_addr;
+    }
+    tci.thread_id = fault.tid;
+    tci.fault_thread = "guest";
     for (int i = 0; i < fault.frame_count && tci.backtrace.size() < longan::k_telemetry_max_backtrace; ++i) {
       char f_mod[160] = {};
       char f_off[32] = {};
@@ -1390,7 +1457,11 @@ int call_guest_seh(trt_image* img, u64* out_rc, DWORD* out_ex) {
   } __except (guest_seh_filter(GetExceptionInformation(), &fault)) {
     *out_ex = GetExceptionCode();
   }
-  checkpoint_outcome(longan::launch_outcome::guest_fault, *out_ex);
+  checkpoint_outcome(longan::launch_outcome::guest_fault, *out_ex,
+                     fault.has_record
+                         ? reinterpret_cast<uintptr_t>(fault.record.ExceptionAddress)
+                         : 0,
+                     fault.tid, "guest");
   report_guest_fault(fault);
   return 1;
 }
@@ -1619,6 +1690,7 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   checkpoint_phase(longan::launch_phase::preparing);
   g_worker_fault_recorded.store(false);
   longan::launch_worker_fault_write(g_local_state, {});
+  longan::launch_fault_detail_write(g_local_state, {});
   trt_set_guest_worker_fault_reporter(&checkpoint_worker_fault);
   char line[256];
 
@@ -2228,7 +2300,8 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
                "host: trt_map_pe raised host SEH 0x%08x at 0x%llx",
                map_seh_code, (unsigned long long)map_seh_addr);
       longan::log_line(errline);
-      checkpoint_outcome(longan::launch_outcome::host_fault, map_seh_code, map_seh_addr);
+      checkpoint_outcome(longan::launch_outcome::host_fault, map_seh_code, map_seh_addr,
+                         static_cast<uint32_t>(GetCurrentThreadId()), "worker");
       r.map_rc = TRT_ERR_BAD_PE;
     } else {
       r.map_rc = ma.rc;
@@ -2305,7 +2378,8 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
                run_seh_code, (unsigned long long)run_seh_addr, xctx.regs.eip,
                last_import[0] ? last_import : "(none)");
       longan::log_line(errline);
-      checkpoint_outcome(longan::launch_outcome::host_fault, run_seh_code, run_seh_addr);
+      checkpoint_outcome(longan::launch_outcome::host_fault, run_seh_code, run_seh_addr,
+                         static_cast<uint32_t>(GetCurrentThreadId()), "worker");
       rc = X86_EXEC_GUEST_ERROR;
     } else {
       rc = ra.rc;
@@ -3803,6 +3877,7 @@ struct tiramisu_host
       longan::ui_set_telemetry_modal(true);
     }
     if (longan::trt_settings_crash_report()) {
+      report_orphaned_session();
       longan::telemetry_start_upload_async(g_local_state);
     } else {
       longan::telemetry_purge_queue(g_local_state);
@@ -3834,6 +3909,7 @@ struct tiramisu_host
     longan::ui_sfx_confirm();
     if (opt_in) {
       longan::ui_toast(L"Anonymous crash & launch reports enabled", 2.8f);
+      report_orphaned_session();
       longan::telemetry_start_upload_async(g_local_state);
     } else {
       longan::telemetry_purge_queue(g_local_state);
@@ -5501,7 +5577,14 @@ static LONG WINAPI startup_veh_filter(EXCEPTION_POINTERS* ep) {
 // CONTINUE_SEARCH so the OS terminates normally after logging.
 static LONG WINAPI host_unhandled_filter(EXCEPTION_POINTERS* ep) {
   if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
-  checkpoint_outcome(longan::launch_outcome::host_fault, ep->ExceptionRecord->ExceptionCode);
+  checkpoint_outcome(longan::launch_outcome::host_fault, ep->ExceptionRecord->ExceptionCode,
+                     reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress),
+                     static_cast<uint32_t>(GetCurrentThreadId()), "host");
+  longan::launch_fault_detail_write(
+      g_local_state,
+      {static_cast<uint32_t>(ep->ExceptionRecord->ExceptionCode),
+       static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress)),
+       static_cast<uint32_t>(GetCurrentThreadId())});
   char line[256];
   if (ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0xC000001Dul) {
     snprintf(line, sizeof(line), "HOST UNHANDLED: STATUS_ILLEGAL_INSTRUCTION (0xC000001D) at addr=%p (unsupported opcode/AVX2 on Jaguar)",

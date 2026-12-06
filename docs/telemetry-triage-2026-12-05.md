@@ -116,3 +116,38 @@ on missing_apis entries ("name xN"). The receiver whitelist accepts all
 of it. A guest_exit code 127 record now shows how far the game got, what
 it touched last, and what it survived on the way - the next blocker is
 readable from the record instead of guessed.
+
+## Detection completeness v4 (0.2.32.0)
+
+Second completeness round, from the full 725-record gap audit
+(~/workspace/telemetry-crash-log-gap-audit.md: 208 of 293 bad outcomes
+carried no fault code/module/offset; all 43 host faults were
+detail-free; no record had a thread id, exception address, last API,
+exit caller, or loaded-module list). Records now also carry:
+
+- fault_addr + thread_id + fault_thread (guest/worker/host) on crash
+  AND launch records, filled on every host path that knows them:
+  guest SEH conclusion, map/run SEH, the host unhandled filter, and
+  the worker-thread fault reporter (whose callback now also receives
+  the exception address + thread id).
+- last_api: the newest entry of the bridge gap-trace ring (the last
+  traced bridge call before the record was written).
+- guard_hit: the last defensive handle validation that rejected a
+  guest handle (validator + handle value). This is the channel meant
+  to finally name the API behind the shared 0xC0000008 cluster.
+- exit_caller: for guest_exit records, the resolved return address of
+  the ExitProcess call (e.g. "[GUEST] GameAssembly.dll+0x1234"), so a
+  silent exit 127 now says WHO asked to exit. fault_module/offset on
+  a guest_exit record carry the same resolution.
+- loaded_modules: the guest images mapped at record time (<=48), so
+  offsets can be resolved against what was actually loaded.
+- prev-session host faults: a faulting thread now also writes a
+  launch-fault-detail.bin (code/addr/tid, atomic tmp+rename). If the
+  host dies outright, the next launch finds the checkpoint still
+  "running" and emits the host_fault record itself, with the detail
+  attached, exactly once. Game/exe are empty on those records (the
+  session never began) -- the anon id + phase + fault detail carry it.
+
+Still open after v4: last_api only covers gap-traced calls (not every
+bridge entry); the x86 lane fault paths do not yet write the detail
+file; registers stay in the local crash bundle by design.

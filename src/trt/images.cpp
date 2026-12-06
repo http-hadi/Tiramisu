@@ -1221,3 +1221,23 @@ u64 trt_call_guest_img(void* fn, trt_image* img, u64 a, u64 b, u64 c, u64 d) {
 }
 
 } // extern "C"
+
+extern "C" int trt_telemetry_loaded_modules(char* buf, int cap) {
+  if (!buf || cap <= 0) return 0;
+  int n = 0;
+  size_t used = 0;
+  const int count = trt_images_count();
+  for (int i = 0; i < count && n < 64; ++i) {
+    const char* name = trt_images_nth_name(i);
+    if (!name) continue;
+    const size_t len = strlen(name);
+    if (used + len + 2 > static_cast<size_t>(cap)) break;
+    memcpy(buf + used, name, len);
+    used += len;
+    buf[used++] = '\n';
+    ++n;
+  }
+  if (used) buf[used - 1] = '\0';
+  else buf[0] = '\0';
+  return n;
+}

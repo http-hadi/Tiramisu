@@ -27,6 +27,7 @@ inline constexpr size_t k_telemetry_max_gfx_errors = 24;
 inline constexpr size_t k_telemetry_max_progress = 16;
 inline constexpr size_t k_telemetry_max_last_events = 10;
 inline constexpr size_t k_telemetry_max_exc_seen = 12;
+inline constexpr size_t k_telemetry_max_loaded_modules = 48;
 inline constexpr size_t k_telemetry_max_backtrace = 16;
 inline constexpr size_t k_telemetry_max_settings_bytes = 512;
 
@@ -42,6 +43,9 @@ struct telemetry_crash_input {
   launch_phase phase = launch_phase::none;
   std::string fault_module;
   std::string fault_offset;
+  std::string fault_addr;  // raw exception address, hex (never dereferenced)
+  uint32_t thread_id = 0;
+  std::string fault_thread;  // "guest" | "worker" | "host"
   std::string engine;
   std::string settings;  // empty = snapshot live host_settings at record time
   std::vector<std::string> backtrace;  // up to 16 "Module.dll+0xOFFSET" frames
@@ -61,6 +65,10 @@ struct telemetry_launch_input {
   uint32_t code = 0;
   std::string fault_module;
   std::string fault_offset;
+  std::string fault_addr;  // raw exception address, hex (never dereferenced)
+  uint32_t thread_id = 0;
+  std::string fault_thread;  // "guest" | "worker" | "host"
+  std::string exit_caller;   // for guest_exit: who called ExitProcess, resolved
   std::string engine;
   std::string settings;  // empty = snapshot live host_settings at record time
   std::string app_version;
@@ -123,6 +131,8 @@ std::vector<std::string> telemetry_session_last_events(
 std::vector<std::string> telemetry_session_exc_seen(
     size_t max_items = k_telemetry_max_exc_seen);
 uint64_t telemetry_session_peak_mem_mb();
+void telemetry_record_guard_hit(const std::string& hit);
+std::string telemetry_session_guard_hit();
 std::vector<missing_api_hit> telemetry_session_missing_apis(
     size_t max_items = k_telemetry_max_missing_apis);
 std::vector<std::string> telemetry_session_missing_imports(
@@ -172,6 +182,7 @@ void trt_telemetry_gfx_error(const char* err);
 void trt_telemetry_gfx_shader_fail(void);
 void trt_telemetry_progress(const char* name);
 void trt_telemetry_exception(uint32_t code);
+void trt_telemetry_guard(const char* validator, uint64_t handle);
 }
 
 #endif

@@ -2276,7 +2276,10 @@ static int win_thread_seh_filter(void* ep) {
   const auto* exception = static_cast<const EXCEPTION_POINTERS*>(ep);
   const auto reporter = g_guest_worker_fault_reporter.load(std::memory_order_acquire);
   if (reporter && exception && exception->ExceptionRecord)
-    reporter(exception->ExceptionRecord->ExceptionCode);
+    reporter(exception->ExceptionRecord->ExceptionCode,
+             static_cast<u64>(reinterpret_cast<uintptr_t>(
+                 exception->ExceptionRecord->ExceptionAddress)),
+             static_cast<u32>(GetCurrentThreadId()));
   log_worker_fault(ep);
   return EXCEPTION_EXECUTE_HANDLER;
 }

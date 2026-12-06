@@ -60,6 +60,19 @@ bool launch_worker_fault_write(const std::string& local_state,
 bool launch_worker_fault_read(const std::string& local_state,
                               launch_checkpoint* report) noexcept;
 
+// Fault detail captured on the faulting thread before it dies (exception
+// code, fault address, thread id), so the next launch can attach real
+// detail to a session the host did not survive. All-zero = no detail.
+struct launch_fault_detail {
+  uint32_t code = 0;
+  uint64_t addr = 0;
+  uint32_t tid = 0;
+};
+bool launch_fault_detail_write(const std::string& local_state,
+                               const launch_fault_detail& detail) noexcept;
+bool launch_fault_detail_read(const std::string& local_state,
+                              launch_fault_detail* detail) noexcept;
+
 }  // namespace longan
 
 #endif

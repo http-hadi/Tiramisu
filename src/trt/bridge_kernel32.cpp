@@ -4936,7 +4936,23 @@ void* find_first_file(const u16* name, void* found) {
 // build) there is genuinely nothing after this call. In the offline boot
 // harness the trap hook longjmps back to the harness so the run continues.
 // NAMED either way — "BOOT EXITED" is the harness's report.
+static std::atomic<u64> g_exit_caller_addr{0};
+
+extern "C" u64 trt_telemetry_exit_caller(void) {
+  return g_exit_caller_addr.load(std::memory_order_relaxed);
+}
+
+extern "C" const char* trt_telemetry_last_api(void) {
+  trt_launch_api_entry entries[1]{};
+  u64 calls = 0;
+  if (gap_trace_launch_tail(entries, 1, &calls) == 0) return "";
+  return entries[0].name ? entries[0].name : "";
+}
+
 void TRT_STDCALL trt_ExitProcess(u32 code) {
+  g_exit_caller_addr.store(
+      static_cast<u64>(reinterpret_cast<uintptr_t>(__builtin_return_address(0))),
+      std::memory_order_relaxed);
   char line[128];
   snprintf(line, sizeof(line), "kernel32: ExitProcess(%u) called", code);
   boot_log(line);
