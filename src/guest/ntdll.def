@@ -12,3 +12,4 @@ EXPORTS
     RaiseFailFastException
     RtlGetVersion
     RtlNtStatusToDosError
+    LdrGetProcedureAddress

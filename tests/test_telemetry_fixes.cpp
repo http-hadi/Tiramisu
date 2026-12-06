@@ -10,6 +10,7 @@
 #include "../src/trt/trt.h"
 #include "../src/trt/x86_cpu.h"
 #include "../src/trt/bridge_reg.h"
+#include "../src/trt/bridge_crypt32.h"
 #include "../src/trt/images.h"
 
 #include <cerrno>
@@ -31,6 +32,8 @@ uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
                              int* out_nargs, int* out_cdecl);
 i32 TRT_GUEST_ABI trt_ucrt_open_osfhandle(i64 osf, i32 flags);
 void trt_sync_reset_launch_stats(void);
+u32 TRT_STDCALL trt_GetLastError(void);
+void TRT_STDCALL trt_SetLastError(u32 error);
 }
 
 static size_t g_pass = 0;
@@ -62,6 +65,77 @@ static void test_log(const char*) {}
 template <typename Fn>
 static Fn resolve_fn(const char* mod, const char* sym) {
   return reinterpret_cast<Fn>(trt_resolve_module(nullptr, mod, sym, 0));
+}
+
+static void test_unity_loader_and_crypto() {
+  struct ansi_string { u16 length, maximum; u32 pad; const char* buffer; };
+  auto ldr = resolve_fn<u32(TRT_GUEST_ABI*)(void*, const ansi_string*, u32, void**)>(
+      "ntdll.dll", "LdrGetProcedureAddress");
+  auto midi = resolve_fn<u32(TRT_GUEST_ABI*)(void*, u32*)>("winmm.dll", "midiInGetID");
+  check(ldr && midi, "native loader and MIDI input query exports resolve");
+  if (ldr) {
+    const char name[] = "GetLastErrorIgnored";
+    const ansi_string counted{12, 12, 0, name};
+    void* kernel = trt_images_synthetic_handle("kernel32.dll");
+    void* address = nullptr;
+    trt_SetLastError(321);
+    check(ldr(kernel, &counted, 0, &address) == 0 &&
+              address == trt_resolve_export("kernel32.dll", "GetLastError", 0) &&
+              trt_GetLastError() == 321, "native loader honors ANSI_STRING length and last error");
+    const ansi_string missing{18, 18, 0, name};
+    check(ldr(kernel, &missing, 0, &address) == 0xc000007au &&
+              trt_GetLastError() == 321, "native lookup miss returns NTSTATUS and preserves last error");
+    void* winsock = trt_images_synthetic_handle("wsock32.dll");
+    check(ldr(winsock, nullptr, 12, &address) == 0 &&
+              address == trt_resolve_export("wsock32.dll", "inet_ntoa", 0),
+          "native ordinal lookup reaches the real Winsock bridge");
+    if (address) {
+      auto format = reinterpret_cast<char*(TRT_GUEST_ABI*)(u32)>(address);
+      check(strcmp(format(0x0100007fu), "127.0.0.1") == 0,
+            "Winsock ordinal 12 formats an IPv4 address");
+    }
+  }
+  if (midi) {
+    u32 device = 42;
+    check(midi(reinterpret_cast<void*>(uintptr_t(1)), &device) == 5 && device == 42,
+          "midiInGetID rejects an invalid handle without inventing a capture device");
+  }
+  check(trt_abi_arg_count("ntdll.dll", "LdrGetProcedureAddress") == 4 &&
+        trt_abi_arg_count("crypt32.dll", "CryptEncodeObject") == 5 &&
+        trt_abi_arg_count("advapi32.dll", "CryptEncrypt") == 7 &&
+        trt_abi_arg_count("advapi32.dll", "CryptImportKey") == 6,
+        "PE32 loader and crypto arities are known");
+  auto encode = resolve_fn<decltype(&trt_CryptEncodeObject)>("crypt32.dll", "CryptEncodeObject");
+  auto import = resolve_fn<decltype(&trt_CryptImportKey)>("advapi32.dll", "CryptImportKey");
+  check(encode && import && trt_resolve_export("advapi32.dll", "CryptEncrypt", 0),
+        "Unity crypto exports bind to Tiramisu");
+  if (encode) {
+    const u8 null_parameters[] = {0x05, 0x00};
+    const u8 public_key[] = {1, 2, 3};
+    const trt_crypt_public_key_info info{"1.2.840.113549.1.1.1",
+        {2, null_parameters}, {3, public_key}, 0};
+    const u8 expected[] = {0x30, 0x15, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86,
+        0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+        0x03, 0x04, 0x00, 0x01, 0x02, 0x03};
+    const auto* type = reinterpret_cast<const char*>(uintptr_t(8));
+    u32 size = 0;
+    check(encode(1, type, &info, nullptr, &size) && size == sizeof(expected),
+          "CryptEncodeObject supports DER size queries");
+    u8 out[sizeof(expected)]{};
+    size = 1;
+    check(!encode(1, type, &info, out, &size) && size == sizeof(expected) &&
+              trt_GetLastError() == 234 && out[0] == 0,
+          "CryptEncodeObject reports the required size without writing short buffers");
+    check(encode(1, type, &info, out, &size) && memcmp(out, expected, sizeof(out)) == 0,
+          "CryptEncodeObject writes a valid SubjectPublicKeyInfo");
+  }
+  if (import) {
+    const u8 short_blob[] = {8, 2, 0, 0, 0x0e, 0x66, 0, 0, 16, 0, 0, 0};
+    u64 output_key = 42;
+    check(!import(0xc4190001u, short_blob, sizeof(short_blob), 0, 0, &output_key) &&
+              !output_key && trt_GetLastError() == 0x80090005u,
+          "CryptImportKey rejects short AES key data before calling the crypto backend");
+  }
 }
 
 static void test_handles_and_sync() {
@@ -1221,6 +1295,7 @@ int main(int argc, char** argv) {
   }
 
   test_oledlg_module();
+  test_unity_loader_and_crypto();
   test_legacy_crt_and_dwm();
   test_volume_space();
   test_vc10_math_and_dde_lifetime();

@@ -757,6 +757,10 @@ u32 TRT_GUEST_ABI trt_waveInGetErrorTextW(u32 err, u16* buf, u32 len) {
   return 4;
 }
 u32 TRT_GUEST_ABI trt_midiInGetNumDevs(void) { WINMM_LOG_UNIMPL_ONCE(); return 0; }
+u32 TRT_GUEST_ABI trt_midiInGetID(void*, u32*) {
+  // No MIDI input device is advertised and midiInOpen cannot create a handle.
+  return 5;  // MMSYSERR_INVALHANDLE
+}
 u32 TRT_GUEST_ABI trt_midiInOpen(void** ph, u32 dev, u64 cb, u64 inst, u32 fl) {
   WINMM_LOG_UNIMPL_ONCE();
   (void)dev; (void)cb; (void)inst; (void)fl;
@@ -1079,6 +1083,7 @@ int trt_bridge_register_winmm(void) {
       {"timeSetEvent", (void*)&trt_timeSetEvent},
       {"timeKillEvent", (void*)&trt_timeKillEvent},
       {"midiInGetNumDevs", (void*)&trt_midiInGetNumDevs},
+      {"midiInGetID", (void*)&trt_midiInGetID},
       {"midiInOpen", (void*)&trt_midiInOpen},
       {"midiInClose", (void*)&trt_midiInHandleOp},
       {"midiInStart", (void*)&trt_midiInHandleOp},

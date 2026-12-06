@@ -10,3 +10,9 @@ EXPORTS
     GetTokenInformation
     ConvertStringSecurityDescriptorToSecurityDescriptorW
     ConvertSidToStringSidW
+    CryptAcquireContextA
+    CryptReleaseContext
+    CryptImportKey
+    CryptEncrypt
+    CryptDecrypt
+    CryptDestroyKey

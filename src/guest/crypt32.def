@@ -8,3 +8,4 @@ EXPORTS
     CertVerifyCertificateChainPolicy
     CertFreeCertificateContext
     CertFreeCertificateChain
+    CryptEncodeObject

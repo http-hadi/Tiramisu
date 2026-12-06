@@ -148,6 +148,7 @@ struct x86_context {
     uint32_t seh_sentinel;
     uint32_t command_line_a;  // guest VA, initialized on first query
     uint32_t command_line_w;
+    uint32_t inet_ntoa_buffer;
 };
 
 void x86_halt(x86_context* ctx, uint32_t address);

@@ -1491,20 +1491,6 @@ int TRT_GUEST_ABI trt_RegEnumKeyA(u64 hkey, u32 index, char* name,
   return REG_SUCCESS;
 }
 
-int TRT_GUEST_ABI trt_CryptDecrypt(u64 hKey, u64 hHash, int final, u32 flags,
-                                   u8* data, u32* data_len) {
-  (void)hKey; (void)hHash; (void)final; (void)flags; (void)data;
-  (void)data_len;
-  trt_core_log("advapi32: CryptDecrypt -> FALSE (no crypto keys on console)");
-  return 0;
-}
-
-int TRT_GUEST_ABI trt_CryptDestroyKey(u64 hKey) {
-  (void)hKey;
-  trt_core_log("advapi32: CryptDestroyKey -> FALSE (no crypto keys)");
-  return 0;
-}
-
 int TRT_GUEST_ABI trt_CryptEnumProvidersW(u32 index, u32* reserved, u32 flags,
                                           u32* prov_type, u16* prov_name,
                                           u32* prov_name_len) {
@@ -1830,6 +1816,8 @@ int trt_bridge_register_registry(void) {
       {"CryptDestroyHash", (void*)&trt_CryptDestroyHash},
       {"CryptDecrypt", (void*)&trt_CryptDecrypt},
       {"CryptDestroyKey", (void*)&trt_CryptDestroyKey},
+      {"CryptImportKey", (void*)&trt_CryptImportKey},
+      {"CryptEncrypt", (void*)&trt_CryptEncrypt},
       {"CryptEnumProvidersW", (void*)&trt_CryptEnumProvidersW},
       {"CryptExportKey", (void*)&trt_CryptExportKey},
       {"CryptGetProvParam", (void*)&trt_CryptGetProvParam},

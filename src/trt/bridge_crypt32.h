@@ -47,6 +47,30 @@ void trt_hash_init(trt_hash_ctx* ctx, u32 alg);
 void trt_hash_update(trt_hash_ctx* ctx, const u8* data, u32 len);
 void trt_hash_final(trt_hash_ctx* ctx, u8* out);
 
+int TRT_GUEST_ABI trt_CryptImportKey(u64 provider, const u8* data, u32 size,
+                                   u64 public_key, u32 flags, u64* key);
+int TRT_GUEST_ABI trt_CryptEncrypt(u64 key, u64 hash, int final, u32 flags,
+                                  u8* data, u32* size, u32 capacity);
+int TRT_GUEST_ABI trt_CryptDecrypt(u64 key, u64 hash, int final, u32 flags,
+                                  u8* data, u32* size);
+int TRT_GUEST_ABI trt_CryptDestroyKey(u64 key);
+void trt_crypto_keys_reset(void);
+
+struct trt_crypt_blob {
+  u32 size;
+  const u8* bytes;
+};
+
+struct trt_crypt_public_key_info {
+  const char* algorithm;
+  struct trt_crypt_blob parameters;
+  struct trt_crypt_blob public_key;
+  u32 unused_bits;
+};
+
+int TRT_GUEST_ABI trt_CryptEncodeObject(u32 encoding, const char* type,
+                                       const void* info, u8* encoded, u32* size);
+
 #ifdef __cplusplus
 }
 #endif

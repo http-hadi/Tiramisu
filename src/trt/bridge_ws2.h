@@ -14,6 +14,7 @@ extern "C" {
 
 int trt_bridge_register_ws2(void);
 void* trt_ws2_resolve(const char* symbol);
+char* TRT_GUEST_ABI trt_ws2_inet_ntoa(u32 address);
 
 #ifdef __cplusplus
 }

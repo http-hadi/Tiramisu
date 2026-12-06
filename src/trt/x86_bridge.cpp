@@ -7,6 +7,9 @@
 // writes the 32-bit result back to EAX.
 #include "x86_cpu.h"
 #include "apiset.h"
+#include "bridge_crypt32.h"
+#include "bridge_ntdll.h"
+#include "bridge_ws2.h"
 #include "trt.h"
 #include "images.h"
 #include "pe.h"
@@ -24,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <new>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -1168,6 +1172,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"ntdll","RtlLookupFunctionEntry",3},{"ntdll","RtlVirtualUnwind",8},
         {"ntdll","RtlPcToFileHeader",2},{"ntdll","RtlNtStatusToDosError",1},
         {"ntdll","RtlInitUnicodeString",2},{"ntdll","RtlInitAnsiString",2},
+        {"ntdll","LdrGetProcedureAddress",4},
         {"ntdll","RtlFreeUnicodeString",1},{"ntdll","RtlFreeAnsiString",1},
         {"ntdll","RtlFreeOemString",1},{"ntdll","RtlAnsiStringToUnicodeString",3},
         {"ntdll","RtlUnicodeStringToAnsiString",3},{"ntdll","RtlCompareUnicodeString",3},
@@ -1201,6 +1206,8 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"advapi32","CryptHashData",4},{"advapi32","CryptGetHashParam",5},
         {"advapi32","CryptSetHashParam",4},{"advapi32","CryptDestroyHash",1},
         {"advapi32","CryptDestroyKey",1},{"advapi32","CryptDecrypt",6},
+        {"advapi32","CryptImportKey",6},{"advapi32","CryptEncrypt",7},
+        {"crypt32","CryptEncodeObject",5},
         {"advapi32","CryptExportKey",6},{"advapi32","CryptGetProvParam",5},
         {"advapi32","CryptGetUserKey",3},{"advapi32","CryptEnumProvidersW",6},
         {"advapi32","CryptSignHashW",6},{"advapi32","SystemFunction036",2},
@@ -1350,6 +1357,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"ws2_32","freeaddrinfo",1},
         {"ws2_32","getaddrinfo",4},
         {"winmm","midiOutShortMsg",2},
+        {"winmm","midiInGetID",2},
         {"winmm","timeKillEvent",1},
         {"winmm","midiOutGetNumDevs",0},
         {"winmm","midiOutGetDevCapsW",3},
@@ -3387,10 +3395,161 @@ static int x86_pe32_thread_runtime(x86_context* ctx, const char* module,
     return 0;
 }
 
+static u32 x86_module_proc(x86_context* ctx, u32 module, const char* symbol,
+                            u16 ordinal, bool* known) {
+    *known = false;
+    auto* image = trt_images_by_handle(reinterpret_cast<void*>(uintptr_t(module)));
+    if (image && image->is_pe32) {
+        *known = true;
+        void* fn = trt_pe_find_export(trt_runtime_backend(), nullptr, image, symbol, ordinal);
+        if (fn) return image->guest_base + (u32)((uintptr_t)fn - (uintptr_t)image->base);
+    }
+    const char* name = (module == 0 || module == ctx->image_va) ? nullptr : x86_mod_name(module);
+    if (!name) return 0;
+    *known = true;
+    const char* resolved = name;
+    void* fn = x86_resolve_dynamic(name, symbol, ordinal, &resolved);
+    return fn ? trt_pe32_bind_dynamic(resolved, symbol, ordinal, fn) : 0;
+}
+
+static bool x86_crypto32(x86_context* ctx, const char* module, const char* symbol,
+                          const u32* args, u32* out) {
+    const bool advapi = mod_eq(module, "advapi32");
+    const bool import = advapi && sym_eq(symbol, "CryptImportKey");
+    const bool encrypt = advapi && sym_eq(symbol, "CryptEncrypt");
+    const bool decrypt = advapi && sym_eq(symbol, "CryptDecrypt");
+    const bool encode = mod_eq(module, "crypt32") && sym_eq(symbol, "CryptEncodeObject");
+    const bool acquire = advapi && (sym_eq(symbol, "CryptAcquireContextA") ||
+                                    sym_eq(symbol, "CryptAcquireContextW"));
+    if (!(import || encrypt || decrypt || encode || acquire)) return false;
+    const auto fail = [&](u32 error = 87u) {
+        ctx->last_error = error;
+        *out = 0;
+        return true;
+    };
+    const auto pointer = [&](u32 va) -> u8* { return va ? ctx->mem.base + va : nullptr; };
+    if (acquire) {
+        if (!x86_nt_span(ctx, args[0], 4)) return fail();
+        void* provider = nullptr;
+        using acquire_fn = int(TRT_GUEST_ABI*)(void**, const void*, const void*, u32, u32);
+        const auto fn = reinterpret_cast<acquire_fn>(trt_resolve_export(module, symbol, 0));
+        if (!fn || !fn(&provider, nullptr, nullptr, args[3], args[4]))
+            return fail(fn ? trt_GetLastError() : 127u);
+        x86_mem_write32(ctx, args[0], (u32)reinterpret_cast<uintptr_t>(provider));
+        *out = 1;
+        return true;
+    }
+    if (import) {
+        if (!x86_nt_span(ctx, args[1], args[2]) || !x86_nt_span(ctx, args[5], 4))
+            return fail();
+        u64 key = 0;
+        *out = trt_CryptImportKey(args[0], pointer(args[1]), args[2], args[3], args[4], &key);
+        x86_mem_write32(ctx, args[5], static_cast<u32>(key));
+        return *out ? true : fail(trt_GetLastError());
+    }
+    const u32 length_pointer = args[encode ? 4 : 5];
+    if (!x86_nt_span(ctx, length_pointer, 4)) return fail();
+    const u32 data_pointer = args[encode ? 3 : 4];
+    u32 length = x86_mem_read32(ctx, length_pointer);
+    const u32 capacity = encrypt ? args[6] : length;
+    if (data_pointer && !x86_nt_span(ctx, data_pointer, std::max(capacity, 1u))) return fail();
+    if (encrypt) {
+        *out = trt_CryptEncrypt(args[0], args[1], args[2], args[3],
+                               pointer(data_pointer), &length, capacity);
+    } else if (decrypt) {
+        *out = trt_CryptDecrypt(args[0], args[1], args[2], args[3], pointer(data_pointer), &length);
+    } else {
+        const u32 info = args[2];
+        const void* native = nullptr;
+        trt_crypt_blob octets{};
+        trt_crypt_public_key_info public_key{};
+        char oid[257]{};
+        auto read_blob = [&](u32 va, trt_crypt_blob& blob) {
+            blob.size = x86_mem_read32(ctx, va);
+            const u32 bytes = x86_mem_read32(ctx, va + 4);
+            if (blob.size && !x86_nt_span(ctx, bytes, blob.size)) return false;
+            blob.bytes = pointer(bytes);
+            return true;
+        };
+        switch (args[1]) {
+            case 8:
+                if (!x86_nt_span(ctx, info, 24) ||
+                    !x86_process_text(ctx, x86_mem_read32(ctx, info), false, false) ||
+                    !x86_read_cstr(ctx, x86_mem_read32(ctx, info), oid, sizeof(oid)) ||
+                    !read_blob(info + 4, public_key.parameters) ||
+                    !read_blob(info + 12, public_key.public_key)) return fail();
+                public_key.algorithm = oid;
+                public_key.unused_bits = x86_mem_read32(ctx, info + 20);
+                native = &public_key;
+                break;
+            case 19: {
+                if (!x86_nt_span(ctx, info, 20)) return fail();
+                const u32 bits = x86_mem_read32(ctx, info + 12);
+                if (bits > 16384 || !x86_nt_span(ctx, info, 20 + bits / 8)) return fail();
+                native = pointer(info);
+                break;
+            }
+            case 25:
+                if (!x86_nt_span(ctx, info, 8) || !read_blob(info, octets)) return fail();
+                native = &octets;
+                break;
+            default:
+                return fail(0x80092004u);  // CRYPT_E_NOT_FOUND
+        }
+        *out = trt_CryptEncodeObject(args[0], reinterpret_cast<const char*>(uintptr_t(args[1])),
+                                     native, pointer(data_pointer), &length);
+    }
+    x86_mem_write32(ctx, length_pointer, length);
+    return *out ? true : fail(trt_GetLastError());
+}
+
 static int x86_pe32_runtime(x86_context* ctx, const char* module,
                             const char* symbol, const uint32_t* args,
                             uint32_t* out) {
     if (!ctx->mem.base) return 0;  // 64-bit guest: the classic bridges apply
+    if (x86_crypto32(ctx, module, symbol, args, out)) return 1;
+    if ((mod_eq(module, "wsock32") || mod_eq(module, "ws2_32")) &&
+        (sym_eq(symbol, "inet_ntoa") || sym_eq(symbol, "#12"))) {
+        if (!ctx->inet_ntoa_buffer) ctx->inet_ntoa_buffer = x86_guest_alloc(ctx, 16, 0);
+        if (ctx->inet_ntoa_buffer)
+            memcpy(ctx->mem.base + ctx->inet_ntoa_buffer, trt_ws2_inet_ntoa(args[0]), 16);
+        *out = ctx->inet_ntoa_buffer;
+        return 1;
+    }
+    if (mod_eq(module, "ntdll") && sym_eq(symbol, "LdrGetProcedureAddress")) {
+        *out = 0xc000000du;  // STATUS_INVALID_PARAMETER
+        if (!x86_nt_span(ctx, args[3], 4)) return 1;
+        std::string name;
+        if (args[1]) {
+            if (!x86_nt_span(ctx, args[1], 8)) return 1;
+            const u16 length = x86_mem_read16(ctx, args[1]);
+            const u16 maximum = x86_mem_read16(ctx, args[1] + 2);
+            const u32 buffer = x86_mem_read32(ctx, args[1] + 4);
+            if (length > maximum || (length && !x86_nt_span(ctx, buffer, length))) return 1;
+            if (length) {
+                const char* bytes = reinterpret_cast<const char*>(ctx->mem.base + buffer);
+                if (memchr(bytes, '\0', length)) return 1;
+                try {
+                    name.assign(bytes, length);
+                } catch (const std::bad_alloc&) {
+                    *out = 0xc0000017u;
+                    return 1;
+                }
+            }
+        } else if (!args[2] || args[2] > 0xffff) {
+            return 1;
+        }
+        bool known = false;
+        const auto ordinal = args[1] ? 0 : static_cast<u16>(args[2]);
+        const u32 address = x86_module_proc(ctx, args[0], args[1] ? name.c_str() : nullptr,
+                                            ordinal, &known);
+        *out = address ? 0 : known ? 0xc000007au : 0xc0000135u;
+        if (address) x86_mem_write32(ctx, args[3], address);
+        const char* mod = x86_mod_name(args[0]);
+        if (!mod) mod = trt_images_name(reinterpret_cast<void*>(uintptr_t(args[0])));
+        trt_ntdll_trace_ldr(mod, args[1] ? name.c_str() : nullptr, ordinal, *out);
+        return 1;
+    }
     if (x86_toolhelp_module_export(module, symbol)) {
         const bool wide = symbol[strlen(symbol) - 1] == 'W';
         const u32 size = wide ? 1064u : 548u;
@@ -3522,83 +3681,30 @@ static int x86_pe32_runtime(x86_context* ctx, const char* module,
         return 1;
     }
     if (sym_eq(symbol, "GetProcAddress")) {
-        const uint32_t hmod = args[0];
-        char sym[128] = {0};
-        uint32_t ordinal = 0;
-        bool by_ordinal = false;
-        // A name pointer below 64 KB is really an ordinal (the standard
-        // MAKEINTRESOURCE idiom).
-        if (args[1] < 0x10000u) {
-            by_ordinal = true;
-            ordinal = args[1] & 0xFFFFu;
-        } else {
-            x86_read_cstr(ctx, args[1], sym, sizeof(sym));
+        const u32 handle = args[0];
+        char symbol_name[128]{};
+        const bool by_ordinal = args[1] < 0x10000u;
+        const auto ordinal = by_ordinal ? static_cast<u16>(args[1]) : 0;
+        if (!by_ordinal) x86_read_cstr(ctx, args[1], symbol_name, sizeof(symbol_name));
+        bool known = false;
+        *out = x86_module_proc(ctx, handle, by_ordinal ? nullptr : symbol_name, ordinal, &known);
+        if (ctx->log) {
+            const char* name = x86_mod_name(handle);
+            if (!name) name = trt_images_name(reinterpret_cast<void*>(uintptr_t(handle)));
+            char ord[16], line[288];
+            snprintf(ord, sizeof(ord), "#%u", unsigned(ordinal));
+            const char* display = by_ordinal ? ord : symbol_name;
+            if (*out)
+                snprintf(line, sizeof(line), "x86: GetProcAddress(%s!%s) -> 0x%08X",
+                         name ? name : "?", display, *out);
+            else if (known)
+                snprintf(line, sizeof(line), "x86: GetProcAddress(%s!%s) -> 0 (NAMED GAP)",
+                         name ? name : "?", display);
+            else
+                snprintf(line, sizeof(line), "x86: GetProcAddress(handle 0x%08X, \"%s\") -> 0 (unknown module)",
+                         handle, display);
+            ctx->log(line);
         }
-        // Guest DLL (PE32 or PE64) loaded by the loader: resolve its export
-        // table directly and hand back the export's GUEST VA (emulated code
-        // calling emulated code). This bypasses the trap mechanism, which is
-        // only for host (64-bit) bridges.
-        trt_image* gimg = trt_images_by_handle((void*)(uintptr_t)hmod);
-        if (gimg && gimg->is_pe32) {
-            void* fn = trt_pe_find_export(trt_runtime_backend(), nullptr, gimg,
-                                          by_ordinal ? nullptr : sym,
-                                          by_ordinal ? (u16)ordinal : 0);
-            // trt_pe_find_export returns a host pointer (base+func_rva); convert
-            // to guest VA.
-            if (fn) {
-                const u32 guest_va = gimg->guest_base +
-                    (u32)((uintptr_t)fn - (uintptr_t)gimg->base);
-                char line[288];
-                snprintf(line, sizeof(line),
-                         "x86: GetProcAddress(guest %s!%s) -> guest VA 0x%08X",
-                         by_ordinal ? "#ordinal" : sym, by_ordinal ? "#ordinal" : sym,
-                         guest_va);
-                if (ctx->log) ctx->log(line);
-                *out = guest_va;
-                return 1;
-            }
-        }
-
-        const char* modname = (hmod == 0 || hmod == ctx->image_va) ? "" : x86_mod_name(hmod);
-        char line[288];
-        if (!modname || !modname[0]) {
-            snprintf(line, sizeof(line),
-                     "x86: GetProcAddress(handle 0x%08X, \"%s\") -> 0 (handle is "
-                     "not a known 32-bit module)",
-                     hmod, by_ordinal ? "#ordinal" : sym);
-            if (ctx->log) ctx->log(line);
-            *out = 0;
-            return 1;
-        }
-        const char* resolved_mod = modname;
-        void* fn = x86_resolve_dynamic(modname, by_ordinal ? nullptr : sym,
-                                       ordinal, &resolved_mod);
-        if (!fn) {
-            snprintf(line, sizeof(line),
-                     "x86: GetProcAddress(%s!%s) -> 0 (NAMED GAP: no bridge for "
-                     "this symbol)",
-                     modname, by_ordinal ? "#ordinal" : sym);
-            if (ctx->log) ctx->log(line);
-            *out = 0;
-            return 1;
-        }
-        const uint32_t trap =
-            trt_pe32_bind_dynamic(resolved_mod, by_ordinal ? nullptr : sym, ordinal, fn);
-        if (!trap) {
-            snprintf(line, sizeof(line),
-                     "x86: GetProcAddress(%s!%s) -> 0 (trap table full)",
-                     modname, by_ordinal ? "#ordinal" : sym);
-            if (ctx->log) ctx->log(line);
-            *out = 0;
-            return 1;
-        }
-        snprintf(line, sizeof(line),
-                 "x86: GetProcAddress(%s!%s) -> trap 0x%08X (bound as %s!%s, "
-                 "32-bit direct call to a 64-bit bridge)",
-                 modname, by_ordinal ? "#ordinal" : sym, trap, resolved_mod,
-                 by_ordinal ? "#ordinal" : sym);
-        if (ctx->log) ctx->log(line);
-        *out = trap;
         return 1;
     }
     if (sym_eq(symbol, "GetModuleFileNameA") || sym_eq(symbol, "GetModuleFileNameW")) {

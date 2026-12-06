@@ -3,9 +3,12 @@
 // and ETW provider no-ops. api-ms-win-eventing-provider-* and
 // api-ms-win-core-rtlsupport-* route here via apiset.cpp.
 #include "bridge_ntdll.h"
+#include "images.h"
 #include "thunk.h"
 
 #include <mutex>
+#include <new>
+#include <string>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +42,7 @@ int TRT_STDCALL trt_VirtualProtect(void* addr, u64 bytes, u32 prot, u32* old_pro
 u64 TRT_STDCALL trt_VirtualQuery(const void* addr, void* mbi_out, u64 len);
 u32 TRT_STDCALL trt_GetLastError(void);
 void TRT_STDCALL trt_SetLastError(u32 e);
+void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name);
 int TRT_STDCALL trt_MultiByteToWideChar(u32 cp, u32 flags, const char* src,
                                         i32 src_len, u16* dst, i32 dst_len);
 int TRT_STDCALL trt_WideCharToMultiByte(u32 cp, u32 flags, const u16* src,
@@ -86,6 +90,10 @@ u32 trt_ntstatus_to_dos_error(u32 status) {
     case 0xC00000BAu: return 5;     // ERROR_ACCESS_DENIED (is directory)
     case 0xC00000BBu: return 50;    // ERROR_NOT_SUPPORTED
     case 0xC0000120u: return 995;   // ERROR_OPERATION_ABORTED
+    case 0xC000007Au: return 127;   // ERROR_PROC_NOT_FOUND
+    case 0xC0000135u: return 126;   // ERROR_MOD_NOT_FOUND
+    case 0xC0000138u:
+    case 0xC0000139u: return 127;   // ERROR_PROC_NOT_FOUND
     case 0x80000005u: return 234;   // ERROR_MORE_DATA
     case 0x80000006u: return 18;    // ERROR_NO_MORE_FILES
     case 0x8000001Au: return 259;   // ERROR_NO_MORE_ITEMS
@@ -98,6 +106,7 @@ u32 trt_ntstatus_to_dos_error(u32 status) {
 namespace {
 
 constexpr u32 k_status_ok = 0x00000000u;
+std::atomic<unsigned> g_ldr_successes{0};
 constexpr u32 k_status_not_implemented = 0xC0000002u;
 constexpr u32 k_status_invalid_handle = 0xC0000008u;
 constexpr u32 k_status_invalid_parameter = 0xC000000Du;
@@ -432,6 +441,38 @@ struct nt_ansi_str {
   u32 pad;
   char* buffer;
 };
+
+u32 TRT_GUEST_ABI nt_LdrGetProcedureAddress(void* module, const nt_ansi_str* name,
+                                             u32 ordinal, void** address) {
+  gap_trace_record("LdrGetProcedureAddress");
+  if (!address || (name && (name->length > name->max_length ||
+          (!name->buffer && name->length)))) return k_status_invalid_parameter;
+  if (!name && (ordinal == 0 || ordinal > 0xffff)) return k_status_invalid_parameter;
+
+  std::string symbol;
+  if (name && name->length) {
+    if (memchr(name->buffer, '\0', name->length)) return k_status_invalid_parameter;
+    try {
+      symbol.assign(name->buffer, name->length);
+    } catch (const std::bad_alloc&) {
+      return 0xC0000017u;  // STATUS_NO_MEMORY
+    }
+  }
+  const char* lookup = name ? symbol.c_str()
+                            : reinterpret_cast<const char*>(static_cast<uintptr_t>(ordinal));
+  const u32 previous_error = trt_GetLastError();
+  void* resolved = trt_GetProcAddress(module, lookup);
+  const u32 error = resolved ? 0 : trt_GetLastError();
+  trt_SetLastError(previous_error);
+  gap_trace_record("LdrGetProcedureAddress");
+  const u32 status = resolved ? 0 : error == 6 ? 0xC0000135u : 0xC000007Au;
+  if (resolved) *address = resolved;
+
+  const char* mod = trt_images_name(module);
+  if (!mod && trt_images_is_synthetic(module)) mod = trt_images_synth_name(module);
+  trt_ntdll_trace_ldr(mod, name ? symbol.c_str() : nullptr, ordinal, status);
+  return status;
+}
 
 struct nt_unicode_str {
   u16 length;
@@ -1251,6 +1292,21 @@ static u32 TRT_GUEST_ABI nt_NtQueryDirectoryFileEx(
 
 } // namespace
 
+void trt_ntdll_trace_ldr(const char* module, const char* symbol, u32 ordinal, u32 status) {
+  if (!status && (g_ldr_successes.load(std::memory_order_relaxed) >= 48 ||
+      g_ldr_successes.fetch_add(1, std::memory_order_relaxed) >= 48)) return;
+  char ordinal_name[16];
+  if (!symbol) snprintf(ordinal_name, sizeof(ordinal_name), "#%u", ordinal);
+  char line[300];
+  snprintf(line, sizeof(line), "ntdll: LdrGetProcedureAddress(%.64s!%.160s) -> 0x%08x",
+           module ? module : "?", symbol ? symbol : ordinal_name, status);
+  trt_core_log(line);
+}
+
+void trt_ntdll_reset_ldr_trace(void) {
+  g_ldr_successes.store(0, std::memory_order_relaxed);
+}
+
 // .242 DIAG: NTALLOC accessors for VIDEO-SAMPLE (vk_backend.hpp).
 unsigned long long trt_ntalloc_calls(void) {
   return g_ntalloc242_calls.load(std::memory_order_relaxed);
@@ -1281,6 +1337,7 @@ int trt_bridge_register_ntdll(void) {
       {"wine_get_version", (void*)&nt_wine_get_version},
       {"RtlVerifyVersionInfo", (void*)&nt_RtlVerifyVersionInfo},
       {"RtlGetDeviceFamilyInfoEnum", (void*)&nt_RtlGetDeviceFamilyInfoEnum},
+      {"LdrGetProcedureAddress", (void*)&nt_LdrGetProcedureAddress},
       {"RtlInitAnsiString", (void*)&nt_RtlInitAnsiString},
       {"RtlInitUnicodeString", (void*)&nt_RtlInitUnicodeString},
       {"RtlAnsiStringToUnicodeString", (void*)&nt_RtlAnsiStringToUnicodeString},

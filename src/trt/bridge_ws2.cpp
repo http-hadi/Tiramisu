@@ -42,6 +42,16 @@
 #  include <unistd.h>
 #endif
 
+extern "C" char* TRT_GUEST_ABI trt_ws2_inet_ntoa(u32 address) {
+  // The runtime uses little-endian x86/x64. The bytes of IN_ADDR are already
+  // in network order, with the first octet at the lowest memory address.
+  thread_local char text[16];
+  snprintf(text, sizeof(text), "%u.%u.%u.%u", address & 255u,
+           (address >> 8) & 255u, (address >> 16) & 255u, address >> 24);
+  return text;
+}
+
+
 namespace {
 
 void ws2_log(const char* s) { trt_core_log(s); }
@@ -394,7 +404,6 @@ u16* dup_utf8_to_u16(const char* s) {
 }
 
 // ---------- thread-local buffers for legacy WS 1.1 getters ----------------
-__thread char t_inet_ntoa_buf[32];
 
 struct legacy_hostent_buf {
   win64_hostent ent;
@@ -958,14 +967,6 @@ u32 TRT_GUEST_ABI ws2_inet_addr(const char* cp) {
   return (u32)::inet_addr(cp);
 }
 
-char* TRT_GUEST_ABI ws2_inet_ntoa(u32 in_addr_v) {
-  struct in_addr a;
-  a.s_addr = in_addr_v;
-  const char* s = ::inet_ntoa(a);
-  if (!s) return nullptr;
-  snprintf(t_inet_ntoa_buf, sizeof(t_inet_ntoa_buf), "%s", s);
-  return t_inet_ntoa_buf;
-}
 
 i32 TRT_GUEST_ABI ws2_inet_pton(i32 af, const char* src, void* dst) {
   int r = ::inet_pton(af_win_to_posix(af), src, dst);
@@ -2143,6 +2144,7 @@ const trt_named_fn k_wsock32_fns[] = {
     {"htons",          (void*)&ws2_htons},
     {"ioctlsocket",    (void*)&ws2_ioctlsocket},
     {"inet_addr",      (void*)&ws2_inet_addr},
+    {"inet_ntoa",      (void*)&trt_ws2_inet_ntoa},
     {"listen",         (void*)&ws2_listen},
     {"ntohl",          (void*)&ws2_ntohl},
     {"ntohs",          (void*)&ws2_ntohs},
@@ -2171,6 +2173,7 @@ const trt_named_fn k_wsock32_fns[] = {
     {"#9",   (void*)&ws2_htons},
     {"#10",  (void*)&ws2_ioctlsocket},
     {"#11",  (void*)&ws2_inet_addr},
+    {"#12",  (void*)&trt_ws2_inet_ntoa},
     {"#13",  (void*)&ws2_listen},
     {"#14",  (void*)&ws2_ntohl},
     {"#15",  (void*)&ws2_ntohs},
@@ -2188,7 +2191,6 @@ const trt_named_fn k_wsock32_fns[] = {
     {"#116", (void*)&ws2_WSACleanup},
     {"#151", (void*)&ws2___WSAFDIsSet},
 #if !defined(_WIN32)
-    {"inet_ntoa",      (void*)&ws2_inet_ntoa},
     {"gethostbyaddr",  (void*)&ws2_gethostbyaddr},
     {"gethostbyname",  (void*)&ws2_gethostbyname},
     {"getprotobyname", (void*)&ws2_getprotobyname},
@@ -2197,7 +2199,6 @@ const trt_named_fn k_wsock32_fns[] = {
     {"gethostname",    (void*)&ws2_gethostname},
     {"WSAAsyncGetHostByName", (void*)&ws2_WSAAsyncGetHostByName},
     {"WSACancelAsyncRequest", (void*)&ws2_WSACancelAsyncRequest},
-    {"#12",  (void*)&ws2_inet_ntoa},
     {"#51",  (void*)&ws2_gethostbyaddr},
     {"#52",  (void*)&ws2_gethostbyname},
     {"#53",  (void*)&ws2_getprotobyname},

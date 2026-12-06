@@ -830,6 +830,10 @@ int main() {
         "modtrace: fallback kernel32.dll!GetDiBits -> system (no bridge impl)");
     longan::telemetry_observe_log(
         "kernel32: GetProcAddress(unityplayer.dll!SomeEntry) -> NULL");
+    longan::telemetry_observe_log(
+        "ntdll: LdrGetProcedureAddress(kernel32.dll!OtherEntry) -> 0xc000007a");
+    longan::telemetry_observe_log(
+        "ntdll: LdrGetProcedureAddress(wsock32.dll!#12) -> 0x00000000");
     const auto apis = longan::telemetry_session_missing_apis();
     bool saw_fb = false;
     for (const auto& hit : apis) {
@@ -842,6 +846,11 @@ int main() {
     }
     CHECK(saw_fb && saw_gp,
           "observer censuses OS fall-throughs and GetProcAddress NULLs by name");
+    CHECK(imports.size() == 2 && imports[1] == "kernel32.dll!OtherEntry",
+          "observer names the failed native lookup only");
+    const auto events = longan::telemetry_session_last_events();
+    CHECK(!events.empty() && events.back() == "ldr:wsock32.dll!#12",
+          "observer includes successful native loader resolution in the event tail");
   }
 
   system((std::string("rm -rf ") + root_tmpl).c_str());

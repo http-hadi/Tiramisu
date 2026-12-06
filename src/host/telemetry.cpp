@@ -1130,6 +1130,24 @@ void telemetry_observe_log(const char* line) {
     return;
   }
 
+  // Native loader lookups can bypass kernel32's export. Record both the
+  // bounded success trace and named misses in the launch report.
+  constexpr std::string_view ldr_prefix = "ntdll: LdrGetProcedureAddress(";
+  if (sv.starts_with(ldr_prefix)) {
+    const size_t end = sv.find(") -> ", ldr_prefix.size());
+    if (end != std::string_view::npos && end > ldr_prefix.size()) {
+      const auto query = sv.substr(ldr_prefix.size(), end - ldr_prefix.size());
+      const auto status = sv.substr(end + 5);
+      if (query.find('!') != std::string_view::npos) {
+        if (status == "0xc000007a" || status == "0xc0000138" || status == "0xc0000139")
+          telemetry_record_missing_import(std::string(query));
+        else if (status == "0x00000000")
+          telemetry_note_event("ldr:" + std::string(query));
+      }
+    }
+    return;
+  }
+
   // 7) "kernel32: GetProcAddress(mod!sym) -> NULL"
   if (sv.starts_with("kernel32: GetProcAddress(")) {
     const size_t end = sv.find(") -> NULL", 25);

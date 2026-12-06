@@ -7,6 +7,7 @@
 #include "x86_32.h"
 #include "dynamic_api.h"
 #include "bridge_crypt32.h"
+#include "bridge_ntdll.h"
 
 #include <memory>
 #include <deque>
@@ -1021,6 +1022,8 @@ void trt_images_reset(void) {
   // (The trap registry is NOT reset: trap addresses in already-mapped IATs
   // stay valid for the process lifetime.)
   trt_pe32_guest_reset();
+  trt_crypto_keys_reset();
+  trt_ntdll_reset_ldr_trace();
   std::lock_guard<std::mutex> lk(g_img_mu);
   g_image_count = 0;
   g_main_image = nullptr;
