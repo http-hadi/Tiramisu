@@ -1260,19 +1260,20 @@ std::string update_page_html() {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tiramisu Update</title>
 <style>
-body{font-family:-apple-system,system-ui,sans-serif;background:#14100c;color:#f3e9d2;margin:0;padding:20px}
-h1{font-size:22px;margin:0 0 4px}
-.sub{color:#b8a888;margin:0 0 18px}
-.card{background:#221b13;border:1px solid #4a3a22;border-radius:14px;padding:16px;margin:0 0 14px}
-button,a.btn{display:block;width:100%;box-sizing:border-box;text-align:center;background:#e8c87a;color:#221a0c;border:0;border-radius:10px;padding:14px;font-size:16px;font-weight:600;text-decoration:none;margin:8px 0}
-a.btn.ghost{background:#33291a;color:#f3e9d2;border:1px solid #4a3a22}
-.bar{height:10px;background:#33291a;border-radius:5px;overflow:hidden;margin:10px 0 4px}
-.bar>div{height:100%;background:#e8c87a;width:0%}
-ol{margin:8px 0 0;padding-left:20px;line-height:1.55}
-.dim{color:#b8a888;font-size:14px}
-.err{color:#ff9a8a}
+)HTML" TRT_WEB_STYLE R"HTML(
+body { width: min(620px, 100% - 36px); padding-block: 36px; }
+h1 { margin-bottom: 9px; }
+.sub, .dim { color: var(--muted); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 19px; margin: 0 0 14px; }
+button,a.btn { display: block; width: 100%; text-align: center; background: var(--accent); color: var(--on-accent); border: 1px solid transparent; padding: 12px; font-weight: 650; text-decoration: none; margin: 8px 0; }
+a.btn.ghost { background: var(--raised); color: var(--ink); border-color: var(--line); }
+.bar { height: 5px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 10px 0 5px; }
+.bar>div { height: 100%; background: var(--accent); width: 0%; }
+ol { margin: 8px 0 0; padding-left: 22px; }
+.dim { font-size: 14px; } .err { color: var(--danger); }
 </style></head><body>
-<h1>Tiramisu Update</h1>
+<p><a href="/">← Console companion</a></p>
+<h1>Software update</h1>
 <p class="sub">Installed: <b id="cur">?</b> &middot; Latest: <b id="lat">?</b></p>
 <div class="card" id="main"><p>Checking update status&hellip;</p></div>
 <div class="card"><b>How to install</b>

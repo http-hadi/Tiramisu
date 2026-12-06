@@ -113,7 +113,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
     return (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch min-h-[540px]">
         {/* Left Rail: Drive & Partition Filter */}
-        <aside className="lg:col-span-3 tiramisu-glass rounded-[26px] p-5 border border-white/10 flex flex-col justify-between gap-4">
+        <aside className="lg:col-span-3 tiramisu-glass rounded-lg p-5 border border-white/10 flex flex-col justify-between gap-4">
           <div className="space-y-4">
             <div className="px-1">
               <h1 className="text-[18px] font-bold tracking-tight text-white">
@@ -200,7 +200,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
         <section className="lg:col-span-9 flex flex-col gap-4">
           {/* Top Inspector Strip for Selected Game */}
           {inspectedGame && (
-            <div className="relative rounded-[26px] overflow-hidden border border-white/12 bg-[#141218] min-h-[188px] p-6 flex flex-col justify-between shadow-xl">
+            <div className="relative rounded-lg overflow-hidden border border-white/12 bg-[#141218] min-h-[188px] p-6 flex flex-col justify-between shadow-xl">
               <img
                 src={inspectedGame.heroImage}
                 alt={inspectedGame.title}
@@ -311,7 +311,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
           )}
 
           {/* Game Cover Art Grid (Real cover art for all 12 games) */}
-          <div className="tiramisu-glass rounded-[26px] p-5 border border-white/10 flex-1">
+          <div className="tiramisu-glass rounded-lg p-5 border border-white/10 flex-1">
             {filteredLibraryGames.length === 0 ? (
               <div className="py-12 text-center">
                 <p className="text-sm text-[#b5aeb0]">
@@ -343,7 +343,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
                           setInspectedGameId(game.id);
                         }
                       }}
-                      className={`group relative rounded-[18px] overflow-hidden bg-[#16141b] text-left transition-all duration-200 cursor-pointer focus:outline-none ${
+                      className={`group relative rounded-lg overflow-hidden bg-[#16141b] text-left transition-all duration-200 cursor-pointer focus:outline-none ${
                         isFocused
                           ? 'ring-2 ring-white shadow-[0_0_22px_rgba(255,255,255,0.22)]'
                           : 'ring-1 ring-white/10 hover:ring-white/35'
@@ -395,7 +395,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
     return (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch min-h-[540px]">
         {/* Left Game Target Selector */}
-        <aside className="lg:col-span-4 tiramisu-glass rounded-[26px] p-5 border border-white/10 flex flex-col justify-between gap-4">
+        <aside className="lg:col-span-4 tiramisu-glass rounded-lg p-5 border border-white/10 flex flex-col justify-between gap-4">
           <div>
             <div className="px-1 mb-3">
               <h1 className="text-[18px] font-bold tracking-tight text-white">
@@ -456,7 +456,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
         </aside>
 
         {/* Right Load Order Table */}
-        <section className="lg:col-span-8 tiramisu-glass rounded-[26px] p-6 border border-white/10 flex flex-col justify-between gap-4">
+        <section className="lg:col-span-8 tiramisu-glass rounded-lg p-6 border border-white/10 flex flex-col justify-between gap-4">
           <div>
             <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-white/10">
               <div className="flex items-center gap-3.5">
@@ -579,7 +579,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
     return (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch min-h-[540px]">
         {/* Left Rail: Xbox Dev Mode Utility Selector */}
-        <aside className="lg:col-span-3 tiramisu-glass rounded-[26px] p-5 border border-white/10 flex flex-col justify-between gap-4">
+        <aside className="lg:col-span-3 tiramisu-glass rounded-lg p-5 border border-white/10 flex flex-col justify-between gap-4">
           <div className="space-y-2">
             <div className="px-1 mb-3">
               <h1 className="text-[18px] font-bold tracking-tight text-white">
@@ -661,7 +661,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
         </aside>
 
         {/* Right Utility Workspace */}
-        <section className="lg:col-span-9 tiramisu-glass rounded-[26px] p-6 border border-white/10 flex flex-col justify-between">
+        <section className="lg:col-span-9 tiramisu-glass rounded-lg p-6 border border-white/10 flex flex-col justify-between">
           {activeToolPane === 'devportal' && (
             <div className="space-y-5">
               <div className="flex items-center justify-between border-b border-white/10 pb-4">
@@ -932,7 +932,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch min-h-[540px]">
       {/* Left Category List */}
-      <aside className="lg:col-span-3 tiramisu-glass rounded-[26px] p-5 border border-white/10 flex flex-col justify-between">
+      <aside className="lg:col-span-3 tiramisu-glass rounded-lg p-5 border border-white/10 flex flex-col justify-between">
         <div className="space-y-1.5">
           <div className="px-1 mb-3">
             <h1 className="text-[18px] font-bold tracking-tight text-white">
@@ -978,7 +978,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
       </aside>
 
       {/* Right Settings Rows */}
-      <section className="lg:col-span-9 tiramisu-glass rounded-[26px] p-6 border border-white/10 flex flex-col justify-between">
+      <section className="lg:col-span-9 tiramisu-glass rounded-lg p-6 border border-white/10 flex flex-col justify-between">
         {settingsCategory === 'sandbox' && (
           <div className="divide-y divide-white/10">
             <div className="pb-4">
@@ -1209,27 +1209,28 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
         {settingsCategory === 'shell' && (
           <div className="divide-y divide-white/10">
             <div className="pb-4">
-              <h2 className="text-xl font-bold text-white">Dashboard Appearance & Gooey Physics</h2>
+              <h2 className="text-xl font-bold text-white">Dashboard Appearance</h2>
               <p className="text-xs text-[#a8a0a3] mt-0.5">
-                Tune SVG metaball viscosity and ambient horizon ribbon animations
+                Choose how the featured artwork changes as you browse.
               </p>
             </div>
 
             <div className="py-4 flex items-center justify-between gap-4">
               <div>
-                <div className="text-sm font-semibold text-white">Navigation & Carousel Gooey Viscosity</div>
+                <div className="text-sm font-semibold text-white">Motion</div>
                 <div className="text-xs text-[#9e9699] mt-0.5">
-                  Controls SVG feGaussianBlur + feColorMatrix alpha threshold on sliding pills
+                  The dashboard also follows your system motion preference.
                 </div>
               </div>
               <div className="flex items-center gap-1.5 bg-white/[0.05] p-1 rounded-full border border-white/10">
-                {(['standard', 'ultra'] as const).map((mode) => (
+                {(['subtle', 'reduced'] as const).map((mode) => (
                   <button
                     key={mode}
                     type="button"
-                    onClick={() => onUpdateDevSettings({ gooeyFilterMode: mode })}
+                    onClick={() => onUpdateDevSettings({ motion: mode })}
+                    aria-pressed={devSettings.motion === mode}
                     className={`px-4 py-1.5 rounded-full text-xs font-bold capitalize cursor-pointer ${
-                      devSettings.gooeyFilterMode === mode
+                      devSettings.motion === mode
                         ? 'tiramisu-pill-accent'
                         : 'text-[#d5cecc] hover:text-white'
                     }`}
@@ -1243,7 +1244,7 @@ export const SecondaryViews: React.FC<SecondaryViewsProps> = ({
         )}
 
         <div className="pt-4 border-t border-white/10 flex items-center justify-between text-xs text-[#9e9699]">
-          <span>Changes are saved immediately to LocalFolder\tiramisu_config.json</span>
+          <span>Changes apply to this preview</span>
           <span className="font-mono text-[#cbbab5]">[B] Return Home</span>
         </div>
       </section>

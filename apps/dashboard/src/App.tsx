@@ -4,21 +4,8 @@
  */
 
 import React, { useState, useEffect, useCallback } from 'react';
-import {
-  Play,
-  List,
-  Settings,
-  Box,
-  Layers,
-  ChevronRight,
-  Bookmark,
-  HardDrive,
-  FolderOpen,
-  Plus,
-  Check,
-  RefreshCw,
-} from 'lucide-react';
-import { AmbientWaveBackground } from './components/AmbientWaveBackground';
+import { HardDrive, FolderOpen, Plus } from 'lucide-react';
+import { HomeDashboard } from './components/HomeDashboard';
 import { TopNavigation } from './components/TopNavigation';
 import { SecondaryViews } from './components/SecondaryViews';
 import { TiramisuWindow } from './components/TiramisuWindow';
@@ -31,7 +18,6 @@ import {
   INITIAL_GAMES,
   INITIAL_MODS,
   INITIAL_DEV_SETTINGS,
-  LIBRARY_BAR_HEIGHTS,
   calculateStorageMetrics,
   stepCardSelection,
 } from './utils/dashboardLogic';
@@ -43,8 +29,7 @@ export default function App() {
   const [games, setGames] = useState<GameItem[]>(INITIAL_GAMES);
   const [mods, setMods] = useState<ModItem[]>(INITIAL_MODS);
   const [devSettings, setDevSettings] = useState<DevModeSettings>(INITIAL_DEV_SETTINGS);
-  const [selectedCardIndex, setSelectedCardIndex] = useState<number>(0);
-  const [heroSlideIndex, setHeroSlideIndex] = useState<number>(0);
+  const [selectedCardIndex, setSelectedCardIndex] = useState<number>(1);
   const [searchQuery, setSearchQuery] = useState<string>('');
 
   // Real Windows State
@@ -137,8 +122,9 @@ export default function App() {
       }
 
       if (
-        document.activeElement?.tagName === 'INPUT' ||
-        document.activeElement?.tagName === 'TEXTAREA'
+        e.defaultPrevented ||
+        (e.target instanceof HTMLElement &&
+          e.target.closest('button, a, input, textarea, select, [contenteditable=true]'))
       ) {
         return;
       }
@@ -164,10 +150,6 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleKeyDown]);
-
-  useEffect(() => {
-    setHeroSlideIndex(selectedCardIndex % 3);
-  }, [selectedCardIndex]);
 
   const handleUpdateDevSettings = (patch: Partial<DevModeSettings>) => {
     setDevSettings((prev) => ({ ...prev, ...patch }));
@@ -276,31 +258,20 @@ export default function App() {
   };
 
   return (
-    <div
-      data-state={launchingGame ? 'playing' : activeTab}
-      className="relative min-h-screen w-full bg-[#08070a] text-white flex flex-col justify-between overflow-x-hidden select-none"
-    >
-      {/* Ambient Sweeping Aurora Light Waves & Global SVG Gooey Metaball Filters */}
-      <AmbientWaveBackground
-        accentGlow={activeGame.glowColor}
-        gooeyIntensity={devSettings.gooeyFilterMode}
+    <div data-state={launchingGame ? 'playing' : activeTab} data-motion={devSettings.motion} className="dashboard">
+      <TopNavigation
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onOpenHome={() => setActiveTab('home')}
+        onOpenNetworkModal={() => setShowNetworkWindow(true)}
+        onOpenArchModal={() => setShowDevAccountWindow(true)}
       />
 
-      {/* Main 16:9 Xbox Series X|S Dashboard Viewport Container */}
-      <div className="relative z-10 w-full max-w-[1440px] mx-auto px-8 py-6 my-auto flex flex-col justify-center gap-5">
-        {/* Top Row: Capsule Navigation Bar + Clock + Wi-Fi + Tiramisu Bear Avatar */}
-        <TopNavigation
-          activeTab={activeTab}
-          onSelectTab={(tab) => setActiveTab(tab)}
-          clockTime="7:42 PM"
-          clockDate="Sun, Nov 22"
-          onOpenNetworkModal={() => setShowNetworkWindow(true)}
-          onOpenArchModal={() => setShowDevAccountWindow(true)}
-        />
-
-        <p className="text-xs text-[#cbb8b4]">Design preview · Sample library</p>
-
-        {/* Center & Bottom Workspace */}
+      <div className="workspace">
+        <div className="workspace-context">
+          <span>{devSettings.consoleModel}</span>
+          <span title="Uses sample data in your browser">Design preview</span>
+        </div>
         {activeTab !== 'home' ? (
           <main className="flex flex-col justify-start my-1">
             <SecondaryViews
@@ -329,315 +300,24 @@ export default function App() {
             />
           </main>
         ) : (
-          <main className="flex flex-col justify-start gap-6">
-            {/* Upper Split Grid: Hero Spotlight (Left ~74%) + Library & Storage Cards (Right ~26%) */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-              {/* Left Hero Banner Card */}
-              <section
-                aria-label="Featured game spotlight"
-                className="lg:col-span-9 relative rounded-[28px] overflow-hidden border border-white/[0.11] bg-[#151419] min-h-[315px] lg:min-h-[346px] flex flex-col justify-between p-7 shadow-[0_24px_60px_rgba(0,0,0,0.8)]"
-              >
-                {/* Dynamic Hero Artwork Layer */}
-                <div
-                  key={activeGame.id}
-                  className="absolute inset-0 pointer-events-none transition-opacity duration-300"
-                >
-                  {activeGame.id === 'gow3' ? (
-                    <>
-                      <img
-                        src={activeGame.heroImage}
-                        alt="God of War III Kratos Hero"
-                        referrerPolicy="no-referrer"
-                        className="absolute right-0 top-0 h-full w-[66%] object-cover object-left-top scale-[1.09] origin-top-left"
-                      />
-                      <div
-                        className="absolute inset-0"
-                        style={{
-                          background:
-                            'linear-gradient(90deg, #151419 0%, #151419 33%, rgba(21,20,25,0.82) 45%, rgba(21,20,25,0.0) 66%), radial-gradient(circle at 18% 25%, rgba(65,55,68,0.24) 0%, transparent 55%)',
-                        }}
-                      />
-                    </>
-                  ) : (
-                    <>
-                      <img
-                        src={activeGame.heroImage}
-                        alt={activeGame.title}
-                        referrerPolicy="no-referrer"
-                        className="absolute right-0 top-0 h-full w-[72%] object-cover object-center opacity-90"
-                      />
-                      <div
-                        className="absolute inset-0"
-                        style={{
-                          background:
-                            'linear-gradient(90deg, #141217 0%, #141217 34%, rgba(20,18,23,0.84) 54%, rgba(20,18,23,0.12) 100%)',
-                        }}
-                      />
-                    </>
-                  )}
-                </div>
-
-                {/* Top Left: Resume Action Pill */}
-                <div className="relative z-10 flex items-center justify-between">
-                  <button
-                    type="button"
-                    onClick={() => setLaunchingGame(activeGame)}
-                    className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full bg-[#252329]/90 hover:bg-[#302d35] border border-white/12 text-[14px] font-semibold text-white/95 shadow-sm transition-colors duration-150 cursor-pointer"
-                  >
-                    <Play className="w-3.5 h-3.5 fill-white text-white" />
-                    <span>Resume</span>
-                  </button>
-                </div>
-
-                {/* Middle Left: Game Emblem / Title Lockup + Last Played Metadata */}
-                <div className="relative z-10 my-auto pt-2">
-                  {activeGame.id === 'gow3' ? (
-                    <div className="w-[360px] sm:w-[415px] max-w-full select-none -ml-1">
-                      <img
-                        src="/assets/tiramisu/logo_gow3.png"
-                        alt="GOD OF WAR III"
-                        referrerPolicy="no-referrer"
-                        className="w-full h-auto object-contain drop-shadow-[0_8px_20px_rgba(0,0,0,0.85)]"
-                        style={{
-                          maskImage:
-                            'radial-gradient(ellipse 95% 84% at 50% 50%, black 68%, transparent 100%)',
-                          WebkitMaskImage:
-                            'radial-gradient(ellipse 95% 84% at 50% 50%, black 68%, transparent 100%)',
-                        }}
-                      />
-                    </div>
-                  ) : (
-                    <div className="max-w-lg">
-                      <h1
-                        className="text-4xl sm:text-5xl font-extrabold tracking-wider text-white uppercase drop-shadow-[0_4px_20px_rgba(0,0,0,0.8)]"
-                        style={{ fontFamily: 'var(--font-serif)' }}
-                      >
-                        {activeGame.shortTitle}
-                      </h1>
-                      {activeGame.subtitle && (
-                        <p className="text-sm font-bold tracking-[0.25em] text-[#cbbab5] mt-1 uppercase">
-                          {activeGame.subtitle}
-                        </p>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Clean Unboxed Metadata with Subtle Dot Separator */}
-                  <div className="flex items-center gap-2 text-[15px] font-medium text-[#e0dadd]/90 mt-2.5">
-                    <span>Last Played</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">{activeGame.lastPlayed}</span>
-                  </div>
-                </div>
-
-                {/* Bottom Row: Fixed-Geometry Play Button (NO HOVER EXPAND) + Chapters Window Button + Config Window Button + Gooey Carousel Dots */}
-                <div className="relative z-10 flex items-end justify-between gap-4 pt-3">
-                  <div className="relative flex items-center gap-3.5">
-                    <button
-                      type="button"
-                      onClick={() => setLaunchingGame(activeGame)}
-                      className="tiramisu-pill-accent relative flex items-center justify-center gap-3 px-11 py-3.5 rounded-full text-[17px] font-bold text-[#171316] transition-colors duration-150 hover:brightness-105 active:brightness-95 cursor-pointer whitespace-nowrap shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
-                    >
-                      <Play className="w-5 h-5 fill-[#171316] text-[#171316]" />
-                      <span>Play</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setChaptersWindowGameId(activeGame.id)}
-                      aria-label={`Open Save States and Chapters window for ${activeGame.title}`}
-                      className="w-12 h-12 rounded-full bg-[#27242c]/90 hover:bg-[#34303b] border border-white/14 flex items-center justify-center text-white/90 hover:text-white transition-colors duration-150 cursor-pointer shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#cbbab5]"
-                    >
-                      <List className="w-5 h-5" />
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setConfigWindowGameId(activeGame.id)}
-                      aria-label={`Open UWP Launch Configuration window for ${activeGame.title}`}
-                      className="w-12 h-12 rounded-full bg-[#27242c]/90 hover:bg-[#34303b] border border-white/14 flex items-center justify-center text-white/90 hover:text-white transition-colors duration-150 cursor-pointer shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#cbbab5]"
-                    >
-                      <Settings className="w-5 h-5" />
-                    </button>
-                  </div>
-
-                  {/* Bottom-Right Gooey Morphing Carousel Indicator Dots */}
-                  <div
-                    role="group"
-                    aria-label="Featured spotlight slide selector"
-                    className="flex items-center gap-2 gooey-filter pb-1 pr-1"
-                  >
-                    {[0, 1, 2].map((dotIdx) => {
-                      const isActiveDot = heroSlideIndex === dotIdx;
-                      return (
-                        <button
-                          key={dotIdx}
-                          type="button"
-                          aria-label={`Featured spotlight slide ${dotIdx + 1}`}
-                          onClick={() => {
-                            setHeroSlideIndex(dotIdx);
-                            setSelectedCardIndex(dotIdx);
-                          }}
-                          className="relative h-2.5 flex items-center justify-center cursor-pointer focus:outline-none"
-                        >
-                          <span
-                            className={`block rounded-full transition-all duration-500 ease-[cubic-bezier(0.22,1.35,0.36,1)] ${
-                              isActiveDot
-                                ? 'w-7 h-2 bg-white shadow-[0_0_10px_rgba(255,255,255,0.85)]'
-                                : 'w-2 h-2 bg-white/35 hover:bg-white/60'
-                            }`}
-                          />
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </section>
-
-              {/* Right Column: Library Stat Card + Storage Bar Card */}
-              <div className="lg:col-span-3 flex flex-col justify-between gap-4">
-                {/* Top Card: Library 184 Games + 7-Bar Equalizer */}
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('library')}
-                  aria-label="Open Library of 184 Games"
-                  className="tiramisu-glass group flex-1 rounded-[26px] p-5 border border-white/10 flex flex-col justify-between text-left transition-colors duration-200 hover:border-white/25 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#cbbab5]"
-                >
-                  <div className="flex items-center justify-between w-full">
-                    <div className="flex items-center gap-2.5">
-                      <Box className="w-5 h-5 text-[#d7d0d2] stroke-[1.9]" />
-                      <span className="text-[17px] font-semibold text-white tracking-tight">
-                        Library
-                      </span>
-                    </div>
-                    <ChevronRight className="w-5 h-5 text-white/60 group-hover:text-white group-hover:translate-x-0.5 transition-all" />
-                  </div>
-
-                  <div className="flex items-end justify-between gap-3 pt-3">
-                    <div>
-                      <div className="text-[44px] font-bold leading-none tracking-tight text-white tabular-nums">
-                        184
-                      </div>
-                      <div className="text-[14px] font-medium text-[#b5aeb0] mt-1.5">
-                        Games
-                      </div>
-                    </div>
-
-                    {/* 7 Vertical Pill Bars matching the concept */}
-                    <div
-                      aria-hidden="true"
-                      className="flex items-end gap-2 h-16 pb-0.5 pr-1"
-                    >
-                      {LIBRARY_BAR_HEIGHTS.map((heightPct, idx) => {
-                        const isHighlighted = idx >= 2 && idx <= 4;
-                        return (
-                          <span
-                            key={idx}
-                            style={{
-                              height: `${heightPct}%`,
-                              transformOrigin: 'bottom',
-                            }}
-                            className={`w-[7px] rounded-full transition-all duration-300 ${
-                              isHighlighted
-                                ? 'bg-white shadow-[0_0_10px_rgba(255,255,255,0.45)]'
-                                : 'bg-white/25 group-hover:bg-white/35'
-                            }`}
-                          />
-                        );
-                      })}
-                    </div>
-                  </div>
-                </button>
-
-                {/* Bottom Card: Storage 412.6 GB / 1.0 TB + Gooey Liquid Progress Pill */}
-                <button
-                  type="button"
-                  onClick={() => setShowStorageWindow(true)}
-                  aria-label={`Open Storage Partition Manager Window: ${storageMetrics.usedGb} GB of ${storageMetrics.totalTb} TB used`}
-                  className="tiramisu-glass group flex-1 rounded-[26px] p-5 border border-white/10 flex flex-col justify-between text-left transition-colors duration-200 hover:border-white/25 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#cbbab5]"
-                >
-                  <div className="flex items-center justify-between w-full">
-                    <div className="flex items-center gap-2.5">
-                      <Layers className="w-5 h-5 text-[#d7d0d2] stroke-[1.9]" />
-                      <span className="text-[17px] font-semibold text-white tracking-tight">
-                        Storage
-                      </span>
-                    </div>
-                    <ChevronRight className="w-5 h-5 text-white/60 group-hover:text-white group-hover:translate-x-0.5 transition-all" />
-                  </div>
-
-                  <div className="pt-2">
-                    <div className="text-[17px] tracking-tight tabular-nums mb-3">
-                      <span className="font-bold text-white">
-                        {storageMetrics.usedGb} GB
-                      </span>{' '}
-                      <span className="font-medium text-[#b5aeb0]">
-                        / {storageMetrics.totalTb} TB
-                      </span>
-                    </div>
-
-                    {/* Thick Rounded Progress Track with Gooey White Fill */}
-                    <div className="w-full h-[22px] rounded-full bg-white/[0.18] overflow-hidden relative p-[2px]">
-                      <div className="w-full h-full flex items-center gooey-soft-filter">
-                        <div
-                          style={{ width: `${storageMetrics.percentage}%` }}
-                          className="h-full rounded-full bg-[#f2eff0] relative flex items-center justify-end transition-all duration-700 ease-[cubic-bezier(0.22,1.35,0.36,1)]"
-                        >
-                          <span className="w-4 h-4 rounded-full bg-white animate-goo-blob mr-0.5" />
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </button>
-              </div>
-            </div>
-
-            {/* Bottom Section: Continue Playing Row with 5 Exact Game Cards (Clean Header matching concept) */}
-            <section aria-label="Continue Playing" className="pt-1">
-              <div className="flex items-center justify-between mb-3.5 px-1">
-                <div className="flex items-center gap-2.5">
-                  <Bookmark className="w-5 h-5 text-[#d5cecc] stroke-[2]" />
-                  <h2 className="text-[20px] font-bold tracking-tight text-white">
-                    Continue Playing
-                  </h2>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-                {continuePlayingGames.map((game, idx) => {
-                  const isSelected = idx === selectedCardIndex;
-                  return (
-                    <button
-                      key={game.id}
-                      type="button"
-                      onClick={() => {
-                        if (isSelected) {
-                          setLaunchingGame(game);
-                        } else {
-                          setSelectedCardIndex(idx);
-                        }
-                      }}
-                      aria-label={`${game.title}, last played ${game.lastPlayed}`}
-                      aria-pressed={isSelected}
-                      className={`group relative aspect-[16/10.2] w-full rounded-[22px] overflow-hidden bg-[#16141a] cursor-pointer focus:outline-none transition-all duration-200 ${
-                        isSelected
-                          ? 'ring-[2.5px] ring-white shadow-[0_0_28px_rgba(255,255,255,0.28)]'
-                          : 'ring-1 ring-white/10 hover:ring-white/40'
-                      }`}
-                    >
-                      <img
-                        src={game.cardImage}
-                        alt={game.title}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                      />
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          </main>
+          <HomeDashboard
+            game={activeGame}
+            recent={continuePlayingGames}
+            libraryCount={games.length}
+            storage={storageMetrics}
+            selected={selectedCardIndex}
+            select={setSelectedCardIndex}
+            play={setLaunchingGame}
+            openChapters={() => setChaptersWindowGameId(activeGame.id)}
+            openConfig={() => setConfigWindowGameId(activeGame.id)}
+            openLibrary={() => setActiveTab('library')}
+            openStorage={() => setShowStorageWindow(true)}
+          />
         )}
+        <footer className="workspace-foot">
+          <span>Sample library</span>
+          <span><kbd>←</kbd><kbd>→</kbd> Select <kbd>Enter</kbd> Play</span>
+        </footer>
       </div>
 
       {/* ============================================================================
@@ -645,16 +325,11 @@ export default function App() {
        * ========================================================================== */}
       {launchingGame && (
         <TiramisuWindow
-          title={`${launchingGame.title} — UWP Exclusive Game Host`}
+          title={`${launchingGame.title} — Launch preview`}
           subtitle={`Title ID: ${launchingGame.titleId} · ${launchingGame.storageDrive}`}
           systemPath={launchingGame.executablePath}
           onClose={() => setLaunchingGame(null)}
           maxWidthClass="max-w-3xl"
-          footerHints={[
-            { keyLabel: 'A', action: 'Enter Exclusive Fullscreen' },
-            { keyLabel: 'X', action: 'Save States' },
-            { keyLabel: 'B', action: 'Suspend to Quick Resume' },
-          ]}
         >
           <div className="space-y-5">
             <div className="rounded-2xl overflow-hidden aspect-[16/9] relative border border-white/12 bg-[#100e14]">
@@ -667,7 +342,7 @@ export default function App() {
               <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent flex flex-col justify-between p-5">
                 <div className="flex items-center justify-between">
                   <span className="px-3 py-1 rounded-full bg-black/60 border border-white/15 font-mono text-xs text-[#cbbab5]">
-                    {devSettings.consoleModel} · DirectX 12 SwapChain Active
+                    {devSettings.consoleModel} · Sample launch
                   </span>
                   <span className="px-3 py-1 rounded-full bg-black/60 border border-white/15 font-mono text-xs text-white tabular-nums">
                     {launchingGame.fpsTarget} FPS · {launchingGame.resolution}
@@ -680,7 +355,7 @@ export default function App() {
                       Command Line: {launchingGame.executablePath} {launchingGame.launchArgs}
                     </div>
                     <div className="text-lg font-bold text-white mt-0.5">
-                      Ready in UWP Exclusive Game Container (13.5 GB Allocated)
+                      Launch configuration preview
                     </div>
                   </div>
                 </div>
@@ -735,11 +410,6 @@ export default function App() {
           systemPath={`E:\\DevelopmentFiles\\Saves\\${chaptersWindowGame.titleId}\\`}
           onClose={() => setChaptersWindowGameId(null)}
           maxWidthClass="max-w-3xl"
-          footerHints={[
-            { keyLabel: 'A', action: 'Load Selected State' },
-            { keyLabel: 'X', action: 'Create Snapshot' },
-            { keyLabel: 'B', action: 'Close Window' },
-          ]}
         >
           <div className="space-y-5">
             {/* Create New Snapshot Bar */}
@@ -809,11 +479,6 @@ export default function App() {
           systemPath={configWindowGame.executablePath}
           onClose={() => setConfigWindowGameId(null)}
           maxWidthClass="max-w-3xl"
-          footerHints={[
-            { keyLabel: 'A', action: 'Save & Apply' },
-            { keyLabel: 'Y', action: 'Test Launch' },
-            { keyLabel: 'B', action: 'Close Window' },
-          ]}
         >
           <div className="divide-y divide-white/10 text-sm">
             {/* Executable & Launch Args */}
@@ -945,11 +610,6 @@ export default function App() {
           systemPath="E:\DevelopmentFiles & D:\Tiramisu"
           onClose={() => setShowStorageWindow(false)}
           maxWidthClass="max-w-4xl"
-          footerHints={[
-            { keyLabel: 'A', action: 'Toggle Mount / Install' },
-            { keyLabel: 'X', action: 'Switch Drive (E:\\ ↔ D:\\)' },
-            { keyLabel: 'B', action: 'Close Window' },
-          ]}
         >
           <div className="space-y-5">
             {/* Volume Summary Strip */}

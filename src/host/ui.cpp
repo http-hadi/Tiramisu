@@ -1,6 +1,6 @@
 // tiramisu/src/host/ui.cpp
 // Native Direct2D / DirectWrite implementation of the Tiramisu Xbox Series X|S
-// Obsidian & Champagne Glassmorphic Dashboard UI.
+// Tiramisu dashboard, controllers, settings, and in-game overlays.
 #include "ui.h"
 #include "dashboard_motion_editor.h"
 #include "host_log.h"
@@ -12,7 +12,6 @@
 #include "settings.h"
 #include "steam_client.h"
 #include "webxfer.h"
-#include "tiramisu_mascot.h"
 #include "ui_sfx.h"
 
 #include <algorithm>
@@ -89,9 +88,6 @@ ID2D1SolidColorBrush* g_br_stm_danger = nullptr;    // #d94a4a
 int g_applied_theme = -1;
 int g_applied_bg_style = -1;
 int g_applied_bg_brightness = -1;
-D2D1_COLOR_F g_champ_hi = D2D1::ColorF(0.905f, 0.855f, 0.835f, 1.0f);
-D2D1_COLOR_F g_champ_lo = D2D1::ColorF(0.796f, 0.725f, 0.702f, 1.0f);
-
 void ui_apply_theme_if_dirty() {
   const int preset = motion::theme_index(trt_settings_theme_preset());
   const int style = trt_settings_bg_style();
@@ -108,13 +104,11 @@ void ui_apply_theme_if_dirty() {
     g_br_accent2->SetColor(D2D1::ColorF(th.accent2[0], th.accent2[1], th.accent2[2], 1.0f));
   }
   if (g_br_glass) {
-    g_br_glass->SetColor(D2D1::ColorF(th.glass[0], th.glass[1], th.glass[2], 0.86f));
+    g_br_glass->SetColor(D2D1::ColorF(th.glass[0], th.glass[1], th.glass[2], 0.97f));
   }
   if (g_br_glass2) {
-    g_br_glass2->SetColor(D2D1::ColorF(th.glass2[0], th.glass2[1], th.glass2[2], 0.92f));
+    g_br_glass2->SetColor(D2D1::ColorF(th.glass2[0], th.glass2[1], th.glass2[2], 1.0f));
   }
-  g_champ_hi = D2D1::ColorF(th.champ_hi[0], th.champ_hi[1], th.champ_hi[2], 1.0f);
-  g_champ_lo = D2D1::ColorF(th.champ_lo[0], th.champ_lo[1], th.champ_lo[2], 1.0f);
   g_applied_theme = preset;
   g_applied_bg_style = style;
   g_applied_bg_brightness = bright;
@@ -131,8 +125,7 @@ IDWriteTextFormat* g_f_small = nullptr;   // 14pt Normal
 IDWriteTextFormat* g_f_mono = nullptr;    // 13.5pt Consolas
 IDWriteTextFormat* g_f_btn = nullptr;     // 12.5pt Bold centered
 
-// Mascot avatar & dynamic cover / HD hero GPU bitmaps
-ID2D1Bitmap* g_mascot_bmp = nullptr;
+// Game artwork and the optional boot background, owned by the renderer.
 struct gpu_cover {
   ID2D1Bitmap* bmp = nullptr;
   uint64_t version = 0;
@@ -645,6 +638,7 @@ void stroke_rrect(float x, float y, float w, float h, float rad, ID2D1Brush* br,
 }
 
 void draw_top_specular_rim(float x, float y, float w, float rad, float alpha = 0.24f) {
+  if (!motion::enabled(motion::glass)) return;
   const float inset = std::min(rad * 0.85f, w * 0.22f);
   D2D1_GRADIENT_STOP st[3] = {
       {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
@@ -677,55 +671,20 @@ void draw_top_specular_rim(float x, float y, float w, float rad, float alpha = 0
 
 #include "dashboard_motion_drawing.inl"
 
-void draw_glass_card(float x, float y, float w, float h, float rad = 24.0f,
-                     bool focused = false) {
-  const float r = sc(rad);
-  // Crisp luminous obsidian frosted-glass gradient
-  D2D1_GRADIENT_STOP stops[2] = {
-      {0.0f, D2D1::ColorF(0.145f, 0.155f, 0.192f, 0.84f)},
-      {1.0f, D2D1::ColorF(0.082f, 0.088f, 0.112f, 0.90f)}};
-  float sweep = 0;
+void draw_surface(float x, float y, float w, float h, float rad = 12.0f,
+                  bool focused = false) {
+  const float r = sc(std::min(rad, 12.0f));
+  fill_rrect(x, y, w, h, r, focused ? g_br_glass2 : g_br_glass);
   if (motion::enabled(motion::glass)) {
-    sweep = .5f + .5f * std::sin(g_anim_time * .33f);
-    stops[0].color = D2D1::ColorF(.16f + sweep * .04f, .18f, .23f, .72f);
-    stops[1].color = D2D1::ColorF(.07f, .085f, .11f, .88f);
+    const float sweep = .5f + .5f * std::sin(g_anim_time * .33f);
+    draw_top_specular_rim(x, y, w, r, .10f + sweep * .25f);
   }
-  ID2D1GradientStopCollection* gsc = nullptr;
-  if (SUCCEEDED(g_ctx->CreateGradientStopCollection(stops, 2, &gsc))) {
-    ID2D1LinearGradientBrush* lgb = nullptr;
-    if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties({x + sweep * w, y}, {x, y + h}), gsc, &lgb))) {
-      fill_rrect(x, y, w, h, r, lgb);
-      lgb->Release();
-    }
-    gsc->Release();
-  } else {
-    fill_rrect(x, y, w, h, r, g_br_glass);
-  }
-  draw_top_specular_rim(x, y, w, r, focused ? 0.42f : 0.22f);
-  stroke_rrect(x, y, w, h, r, focused ? g_br_white : g_br_border,
-               focused ? sc(2.4f) : sc(1.2f));
+  stroke_rrect(x, y, w, h, r, focused ? g_br_accent : g_br_border,
+               focused ? sc(2.2f) : sc(1.0f));
 }
 
-void draw_champagne_pill(float x, float y, float w, float h) {
-  const float r = h * 0.5f;
-  D2D1_GRADIENT_STOP stops[2] = {
-      {0.0f, g_champ_hi},
-      {1.0f, g_champ_lo}};
-  ID2D1GradientStopCollection* gsc = nullptr;
-  if (SUCCEEDED(g_ctx->CreateGradientStopCollection(stops, 2, &gsc))) {
-    ID2D1LinearGradientBrush* lgb = nullptr;
-    if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties({x, y}, {x, y + h}), gsc,
-            &lgb))) {
-      fill_rrect(x, y, w, h, r, lgb);
-      lgb->Release();
-    }
-    gsc->Release();
-  } else {
-    fill_rrect(x, y, w, h, r, g_br_accent);
-  }
-  draw_top_specular_rim(x, y, w, r, 0.45f);
+void draw_primary_control(float x, float y, float w, float h) {
+  fill_rrect(x, y, w, h, std::min(sc(7.0f), h * .5f), g_br_accent);
 }
 
 // Crisp Xbox Controller face button badge (ONLY drawn when controller active!)
@@ -865,43 +824,14 @@ void draw_clipped_cover(ID2D1Bitmap* bmp, float x, float y, float w, float h, fl
   geom->Release();
 }
 
-// Steam's Room background: vertical navy gradient #101822 -> #1b2838 + top-right radial glow #2a475e
+// Keep Steam's blue accent on a matte canvas.
 void draw_steam_background() {
-  D2D1_GRADIENT_STOP st[2] = {
-      {0.0f, D2D1::ColorF(16.0f / 255.0f, 24.0f / 255.0f, 34.0f / 255.0f, 1.0f)},
-      {1.0f, D2D1::ColorF(27.0f / 255.0f, 40.0f / 255.0f, 56.0f / 255.0f, 1.0f)}};
-  ID2D1GradientStopCollection* gsc = nullptr;
-  if (SUCCEEDED(g_ctx->CreateGradientStopCollection(st, 2, &gsc))) {
-    ID2D1LinearGradientBrush* lgb = nullptr;
-    if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties({0.0f, 0.0f}, {0.0f, g_h}),
-            gsc, &lgb))) {
-      g_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, g_w, g_h), lgb);
-      lgb->Release();
-    }
-    gsc->Release();
-  }
-  D2D1_GRADIENT_STOP rst[2] = {
-      {0.0f, D2D1::ColorF(42.0f / 255.0f, 71.0f / 255.0f, 94.0f / 255.0f, 0.72f)},
-      {1.0f, D2D1::ColorF(42.0f / 255.0f, 71.0f / 255.0f, 94.0f / 255.0f, 0.0f)}};
-  ID2D1GradientStopCollection* rgsc = nullptr;
-  if (SUCCEEDED(g_ctx->CreateGradientStopCollection(rst, 2, &rgsc))) {
-    ID2D1RadialGradientBrush* rgb = nullptr;
-    if (SUCCEEDED(g_ctx->CreateRadialGradientBrush(
-            D2D1::RadialGradientBrushProperties(
-                D2D1::Point2F(g_w * 0.88f, g_h * 0.08f),
-                D2D1::Point2F(0.0f, 0.0f), g_w * 0.55f, g_h * 0.65f),
-            rgsc, &rgb))) {
-      g_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, g_w, g_h), rgb);
-      rgb->Release();
-    }
-    rgsc->Release();
-  }
+  g_ctx->Clear(D2D1::ColorF(0x131a20));
 }
 
-// Background is rendered by the 60 FPS D3D11 HLSL PSP XMB silk-wave shader in
-// swapchain.cpp — keep the top luminous and clean so the nav bar pops brightly.
+// Subtle scrim over the optional procedural background.
 void draw_ambient_background() {
+  if (motion::session.current().effect == motion::classic && trt_settings_bg_style() == 2) return;
   D2D1_GRADIENT_STOP st[2] = {
       {0.0f, D2D1::ColorF(0.03f, 0.035f, 0.05f, 0.16f)},
       {1.0f, D2D1::ColorF(0.03f, 0.035f, 0.05f, 0.0f)}};
@@ -1169,31 +1099,8 @@ void draw_top_navigation() {
                          sx(40.0f), sy(34.0f), L"RB");
       }
 
-      // Outer capsule shell — bright frosted obsidian-silver glass + top rim
-      {
-        D2D1_GRADIENT_STOP nst[2] = {
-            {0.0f, D2D1::ColorF(0.185f, 0.198f, 0.242f, 0.86f)},
-            {1.0f, D2D1::ColorF(0.105f, 0.112f, 0.142f, 0.92f)}};
-        ID2D1GradientStopCollection* gsc = nullptr;
-        if (SUCCEEDED(g_ctx->CreateGradientStopCollection(nst, 2, &gsc))) {
-          ID2D1LinearGradientBrush* lgb = nullptr;
-          if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-                  D2D1::LinearGradientBrushProperties(
-                      {nl.nav_x, nl.nav_y}, {nl.nav_x, nl.nav_y + nl.nav_h}),
-                  gsc, &lgb))) {
-            fill_rrect(nl.nav_x, nl.nav_y, nl.nav_w, nl.nav_h, nl.nav_h * 0.5f, lgb);
-            lgb->Release();
-          }
-          gsc->Release();
-        } else {
-          fill_rrect(nl.nav_x, nl.nav_y, nl.nav_w, nl.nav_h, nl.nav_h * 0.5f, g_br_glass);
-        }
-      }
-      draw_top_specular_rim(nl.nav_x, nl.nav_y, nl.nav_w, nl.nav_h * 0.5f, 0.34f);
-      stroke_rrect(nl.nav_x, nl.nav_y, nl.nav_w, nl.nav_h, nl.nav_h * 0.5f,
-                   g_br_border_hi, sc(1.2f));
+      draw_surface(nl.nav_x, nl.nav_y, nl.nav_w, nl.nav_h, 10.0f);
 
-      // Sliding champagne-taupe pill
       const float inset = sc(7.0f);
       const float pill_x =
           nl.nav_x + inset + g_nav_pill_pos * (nl.nav_w - 2.0f * inset) / (float)UI_TAB_COUNT;
@@ -1201,7 +1108,7 @@ void draw_top_navigation() {
       const float stretch = motion::enabled(motion::fluid_tabs)
                                 ? std::min(sc(17.f), std::abs(nav_spring.velocity) * sc(3))
                                 : 0;
-      draw_champagne_pill(pill_x - stretch * .5f, nl.nav_y + inset, pill_w + stretch,
+      draw_primary_control(pill_x - stretch * .5f, nl.nav_y + inset, pill_w + stretch,
                           nl.nav_h - 2.0f * inset);
 
       // 5 Primary Tabs matching TopNavigation.tsx
@@ -1232,13 +1139,6 @@ void draw_top_navigation() {
                           g_br_border, sc(1.0f));
         }
       }
-
-      // Glowing champagne under-bar cleanly centered beneath the active tab pill
-      const float ub_w = sx(66.0f);
-      const float ub_h = sy(4.0f);
-      const float ub_x = pill_x + (pill_w - ub_w) * 0.5f;
-      fill_rrect(ub_x, nl.nav_y + nl.nav_h + sy(6.0f), ub_w, ub_h, ub_h * 0.5f,
-                 g_br_accent);
     }
   }
 
@@ -1246,15 +1146,10 @@ void draw_top_navigation() {
   {
     const float island_cx = nl.island_x + nl.island_w * 0.5f;
     const float island_cy = nl.island_y + nl.island_h * 0.5f;
-    anim_scope stat_a(g_intro_t, 0.08f, 0.46f, sx(16.0f), -sy(30.0f), 0.96f,
+    anim_scope stat_a(g_intro_t, 0.08f, 0.46f, 0.0f, -sy(12.0f), 0.96f,
                       island_cx, island_cy);
     if (stat_a.visible) {
-      // Frosted glass capsule shell tinted by active theme brushes
-      const float rad = nl.island_h * 0.5f;
-      fill_rrect(nl.island_x, nl.island_y, nl.island_w, nl.island_h, rad, g_br_glass);
-      draw_top_specular_rim(nl.island_x, nl.island_y, nl.island_w, rad, 0.28f);
-      stroke_rrect(nl.island_x, nl.island_y, nl.island_w, nl.island_h, rad,
-                   g_br_border_hi, sc(1.0f));
+      draw_surface(nl.island_x, nl.island_y, nl.island_w, nl.island_h, 10.0f);
 
       // 1. Clock block (left-aligned stack at island left padding)
       text_out_line(g_f_h2, nl.clock_x, nl.island_y + sy(2.0f), nl.clock_w, sy(30.0f),
@@ -1338,14 +1233,16 @@ void draw_top_navigation() {
       // 3. Wi-Fi icon (same size/state logic)
       draw_wifi_icon(nl.wifi_cx, nl.wifi_cy, nl.wifi_size, !g_transfer_url.empty());
 
-      // 4. Tiramisu Mascot Avatar (glass ring + clipped bitmap) as right end-cap
-      fill_rrect(nl.av_x, nl.av_y, nl.av_sz, nl.av_sz, nl.av_sz * 0.5f, g_br_glass2);
-      if (g_mascot_bmp) {
-        draw_clipped_cover(g_mascot_bmp, nl.av_x + sc(2.0f), nl.av_y + sc(2.0f),
-                           nl.av_sz - sc(4.0f), nl.av_sz - sc(4.0f), nl.av_sz * 0.5f);
+      const float mark = sc(8.0f);
+      const float cx = nl.av_x + nl.av_sz * .5f;
+      const float cy = nl.av_y + nl.av_sz * .5f;
+      stroke_rrect(nl.av_x, nl.av_y, nl.av_sz, nl.av_sz, sc(8.0f), g_br_border_hi, sc(1.0f));
+      for (int stroke = 0; stroke < 3; ++stroke) {
+        const float y = cy + sc(5.0f * (stroke - 1));
+        g_ctx->DrawLine({cx - mark, y + sc(2.0f)},
+                        {cx + mark - sc(2.0f * stroke), y - sc(3.0f)}, g_br_accent, sc(2.0f));
       }
-      stroke_rrect(nl.av_x, nl.av_y, nl.av_sz, nl.av_sz, nl.av_sz * 0.5f,
-                   g_br_border_hi, sc(1.3f));
+
     }
   }
 }
@@ -1421,7 +1318,7 @@ void draw_home_screen() {
   const float anim_clk = std::min(g_intro_t, g_tab_t);
 
   // --- HERO SPOTLIGHT CARD (1920px HD Key Art, Bright Vivid Exposure) ---
-  const float hero_rad = sc(28.0f);
+  const float hero_rad = sc(12.0f);
   {
     anim_scope hero_a(anim_clk, 0.06f, 0.52f, 0.0f, sy(28.0f), 0.965f,
                       pad_x + hero_w * 0.5f, top_y + hero_h * 0.5f);
@@ -1559,7 +1456,7 @@ void draw_home_screen() {
               my = g_controller_active ? -sy(1.5f) : .09f * (g_ptr_y - act_y - play_h * .5f);
             }
             motion_transform magnet(D2D1::Matrix3x2F::Translation(mx, my));
-            draw_champagne_pill(hp_x, act_y, play_w, play_h);
+            draw_primary_control(hp_x, act_y, play_w, play_h);
             if (g_controller_active) {
               draw_xbox_btn(hp_x + sx(28.0f), act_y + play_h * 0.5f, sc(12.0f), L'A', g_br_xbox_a,
                             true);
@@ -1619,7 +1516,7 @@ void draw_home_screen() {
     anim_scope lib_a(anim_clk, 0.14f, 0.48f, sx(44.0f), sy(10.0f), 0.96f,
                      right_x + right_w * 0.5f, top_y + card_h * 0.5f);
     if (lib_a.visible) {
-      draw_glass_card(right_x, top_y, right_w, card_h, 24.0f, false);
+      draw_surface(right_x, top_y, right_w, card_h, 24.0f, false);
       text_out(g_f_nav, right_x + sx(22.0f), top_y + sy(18.0f), right_w - sx(60.0f),
                sy(28.0f), L"◫  Library", g_br_white);
       text_out(g_f_nav, right_x + right_w - sx(34.0f), top_y + sy(18.0f), sx(20.0f),
@@ -1662,7 +1559,7 @@ void draw_home_screen() {
     anim_scope sto_a(anim_clk, 0.22f, 0.48f, sx(50.0f), sy(16.0f), 0.96f,
                      right_x + right_w * 0.5f, st_y + card_h * 0.5f);
     if (sto_a.visible) {
-      draw_glass_card(right_x, st_y, right_w, card_h, 24.0f, false);
+      draw_surface(right_x, st_y, right_w, card_h, 24.0f, false);
       text_out(g_f_nav, right_x + sx(22.0f), st_y + sy(18.0f), right_w - sx(60.0f),
                sy(28.0f), L"▤  Storage", g_br_white);
       text_out(g_f_nav, right_x + right_w - sx(34.0f), st_y + sy(18.0f), sx(20.0f),
@@ -1741,7 +1638,7 @@ void draw_home_screen() {
     anim_scope ec_a(anim_clk, 0.28f, 0.45f, 0.0f, sy(36.0f), 0.96f,
                     pad_x + full_w * 0.5f, cards_y + card_h2 * 0.5f);
     if (ec_a.visible) {
-      draw_glass_card(pad_x, cards_y, full_w, card_h2, 22.0f, false);
+      draw_surface(pad_x, cards_y, full_w, card_h2, 22.0f, false);
       text_out_line(g_f_h2, pad_x + sx(24.0f), cards_y + sy(44.0f), full_w - sx(48.0f),
                     sy(36.0f), L"Your installed Xbox games will appear here", g_br_white,
                     DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1782,7 +1679,7 @@ void draw_home_screen() {
         }
       }
 
-      draw_glass_card(cx, cy, card_w, card_h2, 20.0f, sel);
+      draw_surface(cx, cy, card_w, card_h2, 20.0f, sel);
       ID2D1Bitmap* cover = get_cover_bitmap(gm.key_utf8);
       if (cover) {
         draw_clipped_cover(cover, cx, cy, card_w, card_h2, rad, 1.0f, true, sel || hov);
@@ -1824,7 +1721,7 @@ void draw_library_screen() {
   const float right_w = full_w - left_w - gap;
 
   // Left Rail: Real Library Summary & Drives
-  draw_glass_card(pad_x, top_y, left_w, full_h, 24.0f);
+  draw_surface(pad_x, top_y, left_w, full_h, 24.0f);
   text_out(g_f_h2, pad_x + sx(22.0f), top_y + sy(22.0f), left_w - sx(44.0f),
            sy(34.0f), L"Game Library", g_br_white);
   wchar_t sub[64];
@@ -1845,7 +1742,7 @@ void draw_library_screen() {
     const bool act = (g_lib_filter == i);
     const bool hov = ptr_in(fx, fy, fw, sy(38.0f));
     if (act) {
-      draw_champagne_pill(fx, fy, fw, sy(38.0f));
+      draw_primary_control(fx, fy, fw, sy(38.0f));
     } else {
       fill_rrect(fx, fy, fw, sy(38.0f), sy(19.0f), hov ? g_br_glass2 : g_br_pill_bg);
       stroke_rrect(fx, fy, fw, sy(38.0f), sy(19.0f),
@@ -1894,7 +1791,7 @@ void draw_library_screen() {
 
   if (g_lib_filter == 1) {
     // USB & External Drive Downloads Browser
-    draw_glass_card(right_x, top_y, right_w, insp_h, 24.0f);
+    draw_surface(right_x, top_y, right_w, insp_h, 24.0f);
     text_out_line(g_f_small, right_x + sx(26.0f), top_y + sy(20.0f), right_w - sx(52.0f),
                   sy(22.0f), L"USB & EXTERNAL STORAGE (NTFS · exFAT · FAT32)",
                   g_br_accent, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1930,7 +1827,7 @@ void draw_library_screen() {
 
     const float by = top_y + insp_h - sy(58.0f);
     if (has_usb) {
-      draw_champagne_pill(right_x + sx(26.0f), by, sx(236.0f), sy(40.0f));
+      draw_primary_control(right_x + sx(26.0f), by, sx(236.0f), sy(40.0f));
       if (g_controller_active) {
         draw_xbox_btn(right_x + sx(48.0f), by + sy(20.0f), sc(10.0f), L'A',
                       g_br_xbox_a, true);
@@ -1966,7 +1863,7 @@ void draw_library_screen() {
                  sy(8.0f), sy(4.0f), g_br_accent);
     }
 
-    draw_glass_card(right_x, grid_y, right_w, grid_h, 24.0f);
+    draw_surface(right_x, grid_y, right_w, grid_h, 24.0f);
     if (g_usb_items.empty()) {
       text_out_line(g_f_body, right_x + sx(24.0f), grid_y + grid_h * 0.42f,
                     right_w - sx(48.0f), sy(36.0f),
@@ -2016,7 +1913,7 @@ void draw_library_screen() {
   }
 
   // Right Top: Selected Game Inspector Banner
-  draw_glass_card(right_x, top_y, right_w, insp_h, 24.0f);
+  draw_surface(right_x, top_y, right_w, insp_h, 24.0f);
   const bool has_game =
       !g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size();
   if (has_game) {
@@ -2092,7 +1989,7 @@ void draw_library_screen() {
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
     const float by = top_y + insp_h - sy(58.0f);
-    draw_champagne_pill(right_x + sx(26.0f), by, sx(152.0f), sy(40.0f));
+    draw_primary_control(right_x + sx(26.0f), by, sx(152.0f), sy(40.0f));
     if (g_controller_active) {
       draw_xbox_btn(right_x + sx(50.0f), by + sy(20.0f), sc(10.0f), L'A',
                     g_br_xbox_a, true);
@@ -2171,7 +2068,7 @@ void draw_library_screen() {
   }
 
   // Right Bottom: 4-Column Cover Art Grid
-  draw_glass_card(right_x, grid_y, right_w, grid_h, 24.0f);
+  draw_surface(right_x, grid_y, right_w, grid_h, 24.0f);
 
   const int cols = 4;
   const float gpad = sx(18.0f);
@@ -2210,7 +2107,7 @@ void draw_library_screen() {
     if (!lc_a.visible) continue;
     motion_transform artTilt(card_tilt(cx, cy, cw, ch, sel || hov));
 
-    draw_glass_card(cx, cy, cw, ch, 16.0f, sel);
+    draw_surface(cx, cy, cw, ch, 16.0f, sel);
     ID2D1Bitmap* cover = get_cover_bitmap(g_games[i].key_utf8);
     if (cover)
       draw_clipped_cover(cover, cx, cy, cw, ch, rad, 1.0f, true, sel || hov);
@@ -3184,7 +3081,7 @@ void draw_tools_screen() {
   const float right_w = full_w - left_w - gap;
 
   // Left Card: LAN File Transfer & Scannable QR Code (NEVER CLIPPED!)
-  draw_glass_card(pad_x, top_y, left_w, full_h, 24.0f);
+  draw_surface(pad_x, top_y, left_w, full_h, 24.0f);
   text_out(g_f_h2, pad_x + sx(26.0f), top_y + sy(22.0f), left_w - sx(52.0f),
            sy(34.0f), L"LAN File Transfer", g_br_white);
   text_out(g_f_small, pad_x + sx(26.0f), top_y + sy(56.0f), left_w - sx(52.0f),
@@ -3244,7 +3141,7 @@ void draw_tools_screen() {
 
   // Right Column Top: Interactive Xbox Console Tools (selectable + clickable!)
   const float sys_h = sy(322.0f);
-  draw_glass_card(right_x, top_y, right_w, sys_h, 24.0f);
+  draw_surface(right_x, top_y, right_w, sys_h, 24.0f);
   text_out(g_f_nav, right_x + sx(24.0f), top_y + sy(16.0f), right_w * 0.45f,
            sy(28.0f),
            g_tools_title.empty() ? L"Console Tools" : g_tools_title.c_str(),
@@ -3287,7 +3184,7 @@ void draw_tools_screen() {
     const float bx = rx + rw - bw - sx(10.0f);
     const float by = ry + (trow_h - sy(5.0f) - bh) * 0.5f;
     if (sel || g_tools[i].badge == L"ON") {
-      draw_champagne_pill(bx, by, bw, bh);
+      draw_primary_control(bx, by, bw, bh);
       text_out_line(g_f_small, bx + sx(4.0f), by, bw - sx(8.0f), bh,
                     g_tools[i].badge.c_str(), g_br_ink,
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -3302,7 +3199,7 @@ void draw_tools_screen() {
   // Right Column Bottom: Live Console Log Tail
   const float log_y = top_y + sys_h + gap;
   const float log_h = full_h - sys_h - gap;
-  draw_glass_card(right_x, log_y, right_w, log_h, 24.0f);
+  draw_surface(right_x, log_y, right_w, log_h, 24.0f);
   text_out(g_f_nav, right_x + sx(24.0f), log_y + sy(16.0f), right_w - sx(48.0f),
            sy(28.0f), L"Live Console Log", g_br_white);
 
@@ -3346,7 +3243,7 @@ void draw_settings_screen() {
   const float right_w = full_w - left_w - gap;
 
   // Left Summary Rail
-  draw_glass_card(pad_x, top_y, left_w, full_h, 24.0f);
+  draw_surface(pad_x, top_y, left_w, full_h, 24.0f);
   text_out(g_f_h2, pad_x + sx(22.0f), top_y + sy(22.0f), left_w - sx(44.0f),
            sy(34.0f), L"System Settings", g_br_white);
   text_out(g_f_small, pad_x + sx(22.0f), top_y + sy(58.0f), left_w - sx(44.0f),
@@ -3357,7 +3254,7 @@ void draw_settings_screen() {
     const float x = pad_x + sx(18.0f);
     const float y = top_y + sy(116.0f + 48.0f * i);
     const float w = left_w - sx(36.0f);
-    if (i == section) draw_champagne_pill(x, y, w, sy(40.0f));
+    if (i == section) draw_primary_control(x, y, w, sy(40.0f));
     else fill_rrect(x, y, w, sy(40.0f), sy(20.0f),
                     ptr_in(x, y, w, sy(40.0f)) ? g_br_glass2 : g_br_pill_bg);
     text_out_line(g_f_body, x + sx(16.0f), y, w - sx(32.0f), sy(40.0f),
@@ -3387,7 +3284,7 @@ void draw_settings_screen() {
            g_br_dim);
 
   // Right Settings Rows Card
-  draw_glass_card(right_x, top_y, right_w, full_h, 24.0f);
+  draw_surface(right_x, top_y, right_w, full_h, 24.0f);
   if (g_set_rows.empty()) {
     text_out(g_f_body, right_x + sx(26.0f), top_y + sy(26.0f),
              right_w - sx(52.0f), sy(40.0f), L"Loading settings...", g_br_dim);
@@ -3436,7 +3333,7 @@ void draw_settings_screen() {
       disp_val = L"◀  " + disp_val + L"  ▶";
     }
     if (is_on || sel) {
-      draw_champagne_pill(vx, vy, val_w, val_h);
+      draw_primary_control(vx, vy, val_w, val_h);
       text_out_line(g_f_small, vx + sx(8.0f), vy, val_w - sx(16.0f), val_h,
                     disp_val.c_str(), g_br_ink,
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -3461,7 +3358,7 @@ void draw_settings_screen() {
 }
 
 // ============================================================================
-// IN-GAME STEAM COMMUNITY & QUICK OVERLAY (Matching Obsidian & Champagne)
+// IN-GAME STEAM COMMUNITY & QUICK OVERLAY
 // ============================================================================
 void draw_quick_menu() {
   const float pw = sx(1040.0f);
@@ -3477,7 +3374,7 @@ void draw_quick_menu() {
     dim->Release();
   }
 
-  draw_glass_card(px, py, pw, ph, 26.0f, false);
+  draw_surface(px, py, pw, ph, 26.0f, false);
   stroke_rrect(px, py, pw, ph, sc(26.0f), g_br_accent, sc(1.6f));
 
   // Header
@@ -3529,7 +3426,7 @@ void draw_quick_menu() {
     const float ry = col_y + i * row_h;
     const bool sel = (i == g_qm_selected);
     if (sel) {
-      draw_champagne_pill(px + sx(24.0f), ry, left_w - sx(12.0f), row_h - sy(8.0f));
+      draw_primary_control(px + sx(24.0f), ry, left_w - sx(12.0f), row_h - sy(8.0f));
       text_out(g_f_body, px + sx(44.0f), ry, left_w - sx(48.0f), row_h - sy(8.0f),
                nav_items[i], g_br_ink, DWRITE_TEXT_ALIGNMENT_LEADING,
                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -3543,7 +3440,7 @@ void draw_quick_menu() {
   }
 
   // Right Column: Live Friends & Achievements
-  draw_glass_card(right_x, col_y, right_w, col_h, 20.0f);
+  draw_surface(right_x, col_y, right_w, col_h, 20.0f);
   text_out(g_f_small, right_x + sx(20.0f), col_y + sy(16.0f), right_w - sx(40.0f),
            sy(24.0f), g_qm_selected == 4 ? L"STEAM NOTIFICATIONS" : L"STEAM FRIENDS",
            g_br_accent);
@@ -3641,7 +3538,7 @@ void draw_telemetry_modal() {
   }
 
   const telemetry_modal_layout l = get_telemetry_modal_layout();
-  draw_glass_card(l.px, l.py, l.pw, l.ph, 26.0f, false);
+  draw_surface(l.px, l.py, l.pw, l.ph, 26.0f, false);
   stroke_rrect(l.px, l.py, l.pw, l.ph, sc(26.0f), g_br_accent, sc(1.6f));
 
   const float pad_x = sx(36.0f);
@@ -3749,7 +3646,7 @@ void draw_telemetry_modal() {
     const bool hov = ptr_in(bx, l.btn_y, l.btn_w, l.btn_h);
     const bool sel = (g_telemetry_modal_sel == idx) || hov;
     if (sel) {
-      draw_champagne_pill(bx, l.btn_y, l.btn_w, l.btn_h);
+      draw_primary_control(bx, l.btn_y, l.btn_w, l.btn_h);
       text_out_line(g_f_body, bx + sx(10.0f), l.btn_y, l.btn_w - sx(20.0f), l.btn_h,
                     label, g_br_ink, DWRITE_TEXT_ALIGNMENT_CENTER,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -3814,7 +3711,7 @@ void draw_update_modal() {
   const update_download_state dstate =
       (dst.version == g_update_info.version) ? dst.state
                                              : update_download_state::idle;
-  draw_glass_card(l.px, l.py, l.pw, l.ph, 26.0f, false);
+  draw_surface(l.px, l.py, l.pw, l.ph, 26.0f, false);
   stroke_rrect(l.px, l.py, l.pw, l.ph, sc(26.0f), g_br_accent, sc(1.6f));
 
   const float pad_x = sx(36.0f);
@@ -3897,7 +3794,7 @@ void draw_update_modal() {
     const bool hov = ptr_in(bx, l.btn_y, bw, l.btn_h);
     const bool sel = (g_update_modal_sel == idx) || hov;
     if (sel) {
-      draw_champagne_pill(bx, l.btn_y, bw, l.btn_h);
+      draw_primary_control(bx, l.btn_y, bw, l.btn_h);
       text_out_line(g_f_body, bx + sx(10.0f), l.btn_y, bw - sx(20.0f),
                     l.btn_h, label, g_br_ink, DWRITE_TEXT_ALIGNMENT_CENTER,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -4602,27 +4499,27 @@ int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
   };
 
   create_brush(D2D1::ColorF(1.000f, 1.000f, 1.000f, 1.0f), &g_br_white);
-  create_brush(D2D1::ColorF(0.875f, 0.812f, 0.788f, 1.0f), &g_br_accent);
-  create_brush(D2D1::ColorF(0.788f, 0.710f, 0.682f, 1.0f), &g_br_accent2);
+  create_brush(D2D1::ColorF(0.843f, 0.925f, 0.659f, 1.0f), &g_br_accent);
+  create_brush(D2D1::ColorF(0.704f, 0.797f, 0.541f, 1.0f), &g_br_accent2);
   create_brush(D2D1::ColorF(0.078f, 0.075f, 0.094f, 1.0f), &g_br_ink);
   create_brush(D2D1::ColorF(0.895f, 0.885f, 0.905f, 1.0f), &g_br_sub);
-  create_brush(D2D1::ColorF(0.675f, 0.660f, 0.700f, 1.0f), &g_br_dim);
+  create_brush(D2D1::ColorF(0.683f, 0.722f, 0.663f, 1.0f), &g_br_dim);
   create_brush(D2D1::ColorF(0.110f, 0.118f, 0.149f, 0.86f), &g_br_glass);
   create_brush(D2D1::ColorF(0.165f, 0.176f, 0.220f, 0.92f), &g_br_glass2);
-  create_brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f), &g_br_border);
+  create_brush(D2D1::ColorF(0.75f, 0.80f, 0.70f, 0.23f), &g_br_border);
   create_brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.38f), &g_br_border_hi);
   create_brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f), &g_br_pill_bg);
   create_brush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.62f), &g_br_shadow);
-  create_brush(D2D1::ColorF(0.03f, 0.035f, 0.05f, 0.58f), &g_br_scrim);
-  create_brush(D2D1::ColorF(0.03f, 0.035f, 0.05f, 0.82f), &g_br_scrim_deep);
+  create_brush(D2D1::ColorF(0.043f, 0.053f, 0.038f, 0.65f), &g_br_scrim);
+  create_brush(D2D1::ColorF(0.043f, 0.053f, 0.038f, 0.87f), &g_br_scrim_deep);
   create_brush(D2D1::ColorF(0.208f, 0.780f, 0.349f, 1.0f), &g_br_xbox_a);
   create_brush(D2D1::ColorF(0.898f, 0.282f, 0.302f, 1.0f), &g_br_xbox_b);
   create_brush(D2D1::ColorF(0.169f, 0.541f, 1.000f, 1.0f), &g_br_xbox_x);
   create_brush(D2D1::ColorF(0.961f, 0.718f, 0.000f, 1.0f), &g_br_xbox_y);
 
   // Steam's Room hardcoded palette (never overridden by theme presets)
-  create_brush(D2D1::ColorF(23.0f / 255.0f, 32.0f / 255.0f, 46.0f / 255.0f, 0.92f), &g_br_stm_panel);
-  create_brush(D2D1::ColorF(32.0f / 255.0f, 45.0f / 255.0f, 64.0f / 255.0f, 0.96f), &g_br_stm_panel_hi);
+  create_brush(D2D1::ColorF(0.110f, 0.125f, 0.102f, 1.0f), &g_br_stm_panel);
+  create_brush(D2D1::ColorF(0.141f, 0.161f, 0.137f, 1.0f), &g_br_stm_panel_hi);
   create_brush(D2D1::ColorF(102.0f / 255.0f, 192.0f / 255.0f, 244.0f / 255.0f, 0.25f), &g_br_stm_border);
   create_brush(D2D1::ColorF(26.0f / 255.0f, 159.0f / 255.0f, 1.0f, 1.0f), &g_br_stm_blue);
   create_brush(D2D1::ColorF(102.0f / 255.0f, 192.0f / 255.0f, 244.0f / 255.0f, 1.0f), &g_br_stm_blue_hi);
@@ -4660,12 +4557,7 @@ int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
   }
   ui_apply_theme_if_dirty();
 
-  // Upload embedded Tiramisu mascot badge bitmap (avatar_bear.png)
-  D2D1_BITMAP_PROPERTIES mp = D2D1::BitmapProperties(
-      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                        D2D1_ALPHA_MODE_PREMULTIPLIED));
-  g_ctx->CreateBitmap(D2D1::SizeU(k_mascot_w, k_mascot_h), k_mascot_bgra,
-                      k_mascot_w * 4, mp, &g_mascot_bmp);
+
   return S_OK;
 }
 
@@ -4689,7 +4581,6 @@ void ui_shutdown() {
     if (p) { p->Release(); p = nullptr; }
   };
   rel(g_boot_bmp);
-  rel(g_mascot_bmp);
   rel(g_br_white); rel(g_br_accent); rel(g_br_accent2); rel(g_br_ink);
   rel(g_br_sub); rel(g_br_dim); rel(g_br_glass); rel(g_br_glass2);
   rel(g_br_border); rel(g_br_border_hi); rel(g_br_pill_bg); rel(g_br_shadow);
@@ -5377,7 +5268,7 @@ static void draw_overlay() {
   g_ctx->SetTransform(D2D1::Matrix3x2F::Scale(D2D1::SizeF(scale, scale),
                                               D2D1::Point2F(g_w * 0.5f, g_h * 0.5f)));
 
-  draw_glass_card(L.px, L.py, L.pw, L.ph, 26.0f, false);
+  draw_surface(L.px, L.py, L.pw, L.ph, 26.0f, false);
   stroke_rrect(L.px, L.py, L.pw, L.ph, sc(26.0f), g_br_accent, sc(1.6f));
 
   // Header: game name (left), guest FPS (right), session clock (subline).
@@ -5408,7 +5299,7 @@ static void draw_overlay() {
     const float ry = L.row_y0 + slot * L.row_h;
     const float rh = L.row_h - sy(8.0f);
     if (selected) {
-      draw_champagne_pill(L.row_x, ry, L.row_w, rh);
+      draw_primary_control(L.row_x, ry, L.row_w, rh);
       text_out(g_f_body, L.row_x + sx(20.0f), ry, L.row_w - sx(40.0f), rh,
                label, g_br_ink, DWRITE_TEXT_ALIGNMENT_LEADING,
                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);

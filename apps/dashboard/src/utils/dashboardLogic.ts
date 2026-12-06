@@ -61,7 +61,7 @@ export interface DevModeSettings {
   autoHdr: boolean;
   controllerDeadzonePct: number;
   controllerVibration: boolean;
-  gooeyFilterMode: 'standard' | 'ultra';
+  motion: 'subtle' | 'reduced';
 }
 
 export const INITIAL_DEV_SETTINGS: DevModeSettings = {
@@ -80,7 +80,7 @@ export const INITIAL_DEV_SETTINGS: DevModeSettings = {
   autoHdr: true,
   controllerDeadzonePct: 8,
   controllerVibration: true,
-  gooeyFilterMode: 'standard',
+  motion: 'subtle',
 };
 
 export const INITIAL_GAMES: GameItem[] = [
@@ -559,7 +559,6 @@ export const INITIAL_MODS: ModItem[] = [
   },
 ];
 
-export const LIBRARY_BAR_HEIGHTS = [24, 34, 48, 56, 86, 62, 68];
 
 export function calculateStorageMetrics(games: GameItem[], baseSystemGb = 0.0, totalTb = 1.0) {
   const installedGamesGb = games

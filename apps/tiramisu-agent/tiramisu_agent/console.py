@@ -27,36 +27,36 @@ from .commands import COMMANDS, NAV
 
 CSS = """
 Screen { background: $background; color: $foreground; }
-#top { height: 3; padding: 0 2; border-bottom: solid $primary; background: $surface; }
-#tool-row { height: 3; margin: 0 2; align-vertical: middle; }
+#top { height: 3; padding: 0 2; border-bottom: solid $secondary 45%; background: $surface; }
+#tool-row { height: 3; margin: 1 2 0 2; align-vertical: middle; }
 #tool-row Button { margin-right: 1; }
-#frame { height: 1fr; margin: 0 2; }
-#nav { width: 25; height: 1fr; margin-right: 1; border: round $primary; background: $surface; }
-#main-panel { width: 1fr; height: 1fr; border: round $primary; background: $background; }
-#panel-title { height: 2; padding: 0 1; border-bottom: solid $secondary; color: $primary; }
+#frame { height: 1fr; margin: 1 2; }
+#nav { width: 25; height: 1fr; margin-right: 2; border-right: solid $secondary 45%; background: $background; }
+#main-panel { width: 1fr; height: 1fr; background: $background; }
+#panel-title { height: 2; padding: 0 1; color: $foreground; text-style: bold; }
 #feed { height: 1fr; padding: 0 1; scrollbar-size-vertical: 1; scrollbar-gutter: stable; }
-#context { width: 31; height: 1fr; margin-left: 1; padding: 0 1; border: round $secondary; }
-#suggest, #destination { height: 1; margin: 0 3; color: $secondary; }
-#compose-box { height: 5; padding: 0 1; margin: 0 2; border: round $primary; }
-#prompt { height: 1fr; width: 1fr; border: none; background: $background; }
+#context { width: 31; height: 1fr; margin-left: 2; padding: 0 1; border-left: solid $secondary 45%; }
+#suggest, #destination { height: 1; margin: 0 3; color: $text-muted; }
+#compose-box { height: 5; padding: 0 1; margin: 0 2; border: solid $secondary; background: $surface; }
+#prompt { height: 1fr; width: 1fr; border: none; background: $surface; }
 #send { min-width: 8; margin-left: 1; align-vertical: middle; }
 #foot { height: 1; margin: 0 3; color: $text-muted; }
-#setup { height: 1fr; border: round $primary; margin: 0 2 1 2; padding: 1 2; }
-#setup-inner { width: 100%; max-width: 86; height: auto; }
-#setup-title { height: auto; color: $primary; text-style: bold; margin-bottom: 1; }
+#setup { height: 1fr; margin: 0 2 1 2; padding: 1 2; align-horizontal: center; }
+#setup-inner { width: 100%; max-width: 76; height: auto; }
+#setup-title { height: auto; color: $foreground; text-style: bold; margin-bottom: 1; }
 #setup-info { height: auto; margin-bottom: 1; }
-#setup-choice { margin-bottom: 1; height: auto; max-height: 10; border: round $secondary; }
+#setup-choice { margin-bottom: 1; height: auto; max-height: 10; background: $surface; }
 #setup-row { height: auto; }
 #setup-row Button { margin-right: 1; }
 #primary { min-width: 15; }
 #secondary { min-width: 16; }
-#setup-input, #setup-model, #setup-thread, #setup-url { background: $surface; border: round $primary; }
-#setup-input:focus, #setup-model:focus, #setup-thread:focus, #setup-url:focus { border: round $secondary; }
+#setup-input, #setup-model, #setup-thread, #setup-url { background: $surface; border: solid $secondary; }
+#setup-input:focus, #setup-model:focus, #setup-thread:focus, #setup-url:focus { border: solid $primary; }
 .center { text-align: center; height: auto; }
 .hidden { display: none; }
-ModalScreen { align: center middle; background: $background 70%; }
-#dialog { width: 85%; max-width: 100; height: 75%; border: round $primary; background: $surface; padding: 1 2; }
-.dialog-title { height: 2; color: $primary; }
+ModalScreen { align: center middle; background: $background 78%; }
+#dialog { width: 85%; max-width: 100; height: 75%; border: solid $secondary; background: $surface; padding: 1 2; }
+.dialog-title { height: 2; color: $foreground; text-style: bold; }
 #review-body, #results { height: 1fr; }
 Button { min-width: 7; }
 """
@@ -186,8 +186,7 @@ class Console(AgentController, App):
                                   surface=surface, panel=surface, success=success, warning=warn, error=error,
                                   dark=name != "frost"))
         self.theme = "agent"
-        for selector in ("#main-panel", "#nav", "#context", "#compose-box", "#setup"):
-            self.query_one(selector).styles.border = (self.config.border, accent)
+        self.query_one("#compose-box").styles.border = (self.config.border, alt)
         self.chrome()
 
     def layout(self, size=None, *, focus=True):
@@ -214,7 +213,7 @@ class Console(AgentController, App):
         width = width or self.size.width
         height = height or self.size.height
         p = self.colors
-        title = Text("Tiramisu Agent", p[4], no_wrap=True, overflow="ellipsis")
+        title = Text("▰  Tiramisu Agent", p[4], no_wrap=True, overflow="ellipsis")
         if self.preview:
             title.append("   Preview", p[7])
         elif self.live:

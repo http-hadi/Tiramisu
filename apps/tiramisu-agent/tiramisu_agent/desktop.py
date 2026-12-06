@@ -1,17 +1,15 @@
-"""Pixel-based host interface for the three supplied Tiramisu mockups."""
+"""Graphical host interface for the Tiramisu terminal controller."""
 from __future__ import annotations
 
 import asyncio
 import io
-from functools import lru_cache
 import json
 from pathlib import Path
 import subprocess
-import sys
 import tkinter as tk
 from tkinter import filedialog, simpledialog, ttk
 
-from PIL import Image, ImageDraw, ImageFont, ImageTk
+from PIL import Image, ImageTk
 from rich.console import Console as RichConsole
 
 from .clients import discover, open_client, register
@@ -21,29 +19,8 @@ from .controller import AgentController
 from .engine import EngineError, clean, endpoint, setup_address
 from .settings import THEMES
 
-BG = "#0c0810"
-FG = "#eee7f0"
-MUTED = "#b5aab9"
-LAVENDER = "#e8abef"
-GREEN = "#6af48d"
-FOCUS = "#ddace7"
-
+BG, SURFACE, FG, MUTED, ACCENT, LINE, GREEN, WARN, _ = THEMES["midnight"]
 OUTPUT_SIZE = 24000
-
-
-@lru_cache(maxsize=40)
-def overlay_font(pixels, bold):
-    fonts = ["DejaVuSansMono-Bold.ttf" if bold else "DejaVuSansMono.ttf"]
-    if sys.platform == "win32":
-        fonts += [r"C:\Windows\Fonts\consolab.ttf" if bold else r"C:\Windows\Fonts\consola.ttf"]
-    elif sys.platform == "darwin":
-        fonts += ["/System/Library/Fonts/Menlo.ttc"]
-    for font in fonts:
-        try:
-            return ImageFont.truetype(font, pixels)
-        except OSError:
-            continue
-    return ImageFont.load_default(size=pixels)
 
 
 class CanvasFeed:
@@ -74,7 +51,7 @@ class DesktopConsole(AgentController):
         self.root.minsize(640, 360)
         self.initialize_controller(config, preview=preview, setup=setup, transient=False)
         self.reference = reference
-        width, height = reference_image(self.screen_name).size
+        width, height = reference_image(self.screen_name).size if self.reference else (1280, 720)
         self.root.geometry(f"{width}x{height}")
         saved = config.engine if config.transport == "legacy" else ""
         try:
@@ -116,7 +93,6 @@ class DesktopConsole(AgentController):
         self.geometry = (1, 0, 0)
         self.frame_photo = None
         self.frame_key = None
-        self.overlay_photos = []
         self.widget = None
         self.output_widget = None
         self.output_window = None
@@ -228,64 +204,54 @@ class DesktopConsole(AgentController):
         self.canvas.create_rectangle(*self.point(x1, y1), *self.point(x2, y2), fill=color,
                                      outline=outline, tags="overlay")
 
-    def label(self, x, y, value, *, size=16, color=FG, anchor=tk.W, bold=False):
+    def label(self, x, y, value, *, size=16, color=None, anchor=tk.W, bold=False, mono=False):
         pixels = max(8, round(size * self.geometry[0]))
-        font = overlay_font(pixels, bold)
-        left, top, right, bottom = font.getbbox(value)
-        if right <= left or bottom <= top:
-            return
-        image = Image.new("RGBA", (right - left, bottom - top))
-        ImageDraw.Draw(image).text((-left, -top), value, font=font, fill=color)
-        photo = ImageTk.PhotoImage(image, master=self.root)
-        self.overlay_photos.append(photo)
-        self.canvas.create_image(*self.point(x, y), image=photo, anchor=anchor, tags="overlay")
-
-    def artwork_patch(self, box, x, y, width=None, height=None):
-        """Composite original pixels for row chrome and badges at the current scale."""
-        tile = reference_image(self.screen_name).crop(box)
-        scale = self.geometry[0]
-        size = (max(1, round((width or tile.width) * scale)), max(1, round((height or tile.height) * scale)))
-        if tile.size != size:
-            tile = tile.resize(size, Image.Resampling.LANCZOS)
-        photo = ImageTk.PhotoImage(tile, master=self.root)
-        self.overlay_photos.append(photo)
-        self.canvas.create_image(*self.point(x, y), image=photo, anchor=tk.NW, tags="overlay")
+        family = "TkFixedFont" if mono else "TkDefaultFont"
+        self.canvas.create_text(*self.point(x, y), text=value, anchor=anchor, fill=color or self.colors[2],
+                                font=(family, -pixels, "bold" if bold else "normal"), tags="overlay")
 
     def action(self, box, callback):
         self.actions.append((box, callback))
+
+    def button(self, box, caption, callback, primary=False):
+        bg, surface, fg, _, accent, line, *_ = self.colors
+        x1, y1, x2, y2 = box
+        self.rounded(*box, 6, accent if primary else surface, accent if primary else line)
+        self.label((x1+x2)/2, (y1+y2)/2, caption, size=16, color=bg if primary else fg,
+                   anchor=tk.CENTER, bold=True)
+        self.action(box, callback)
 
     def draw(self):
         self.resize_job = None
         if self.closed:
             return
-        frame = reference_image(self.screen_name)
+        frame = reference_image(self.screen_name) if self.reference else None
+        design_w, design_h = frame.size if frame else (1280, 720)
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
-        # The two setup frames are two pixels shorter than the console frame.
-        # Keep native artwork on the pixel grid when switching between them.
-        if self.frame_key and self.frame_key[0] != self.screen_name:
-            previous = reference_image(self.frame_key[0])
-            if (width, height) == previous.size and frame.size != previous.size:
-                self.root.geometry(f"{frame.width}x{frame.height}")
-        scale = min(width / frame.width, height / frame.height)
-        w, h = max(1, round(frame.width * scale)), max(1, round(frame.height * scale))
+        scale = min(width / design_w, height / design_h)
+        w, h = max(1, round(design_w * scale)), max(1, round(design_h * scale))
         dx, dy = (width - w) // 2, (height - h) // 2
         self.geometry = (scale, dx, dy)
-        key = (self.screen_name, w, h)
-        if self.frame_key != key:
-            # Keep the uploaded pixels unchanged at their native dimensions.
-            image = frame if (w, h) == frame.size else frame.resize((w, h), Image.Resampling.LANCZOS)
-            self.frame_photo = ImageTk.PhotoImage(image, master=self.root)
-            self.canvas.delete("artwork")
-            self.canvas.create_image(dx, dy, anchor=tk.NW, image=self.frame_photo, tags="artwork")
-            self.frame_key = key
-        else:
-            self.canvas.coords("artwork", dx, dy)
-        self.canvas.tag_lower("artwork")
         self.canvas.delete("overlay")
-        self.overlay_photos.clear()
         self.actions.clear()
-        if self.reference:
+        if frame:
+            key = (self.screen_name, w, h)
+            if self.frame_key != key:
+                artwork = frame if (w, h) == frame.size else frame.resize((w, h), Image.Resampling.LANCZOS)
+                self.frame_photo = ImageTk.PhotoImage(artwork, master=self.root)
+                self.canvas.delete("artwork")
+                self.canvas.create_image(dx, dy, anchor=tk.NW, image=self.frame_photo, tags="artwork")
+                self.frame_key = key
+            else:
+                self.canvas.coords("artwork", dx, dy)
             return
+        bg, _, fg, muted, accent, line, success, warn, _ = self.colors
+        self.canvas.configure(background=bg)
+        self.rect(40, 78, 1240, 79, color=line)
+        self.label(48, 43, "▰  Tiramisu Agent", size=21, color=accent, bold=True)
+        status = "Offline preview" if self.preview else "Xbox connected" if self.live else "Xbox disconnected"
+        self.label(1228, 43, status, size=14, color=warn if self.preview else success if self.live else muted,
+                   anchor=tk.E, mono=True)
         if self.screen_name == "connect":
             self.draw_connect()
         elif self.screen_name == "provider":
@@ -293,37 +259,27 @@ class DesktopConsole(AgentController):
         else:
             self.draw_console()
         if 0 <= self.focus_index < len(self.actions):
-            self.rect(*self.actions[self.focus_index][0], color="", outline=FOCUS)
+            self.rect(*self.actions[self.focus_index][0], color="", outline=accent)
         self.place_widgets()
 
     def draw_connect(self):
-        if self.address.get() and not self.widget:
-            self.rect(304, 472, 1038, 505, "#110c17")
-            self.label(312, 488, self.address.get()[:62], size=18)
-        elif self.setup_transport == "gateway":
-            self.rect(250, 473, 1038, 504, "#130d19")
-            self.label(312, 488, "Enter the authenticated gateway URL", color=MUTED)
+        _, surface, fg, muted, accent, line, *_ = self.colors
+        self.label(250, 217, "Connect your Xbox", size=44, bold=True)
+        self.label(250, 272, "Use the IP address shown in Tiramisu’s Tools tab.", size=18, color=muted)
+        self.label(250, 421, "Gateway address" if self.setup_transport == "gateway" else "Xbox IP address",
+                   color=muted)
+        box = (250, 451, 1038, 512)
+        self.rounded(*box, 7, surface, line)
+        if not self.widget:
+            self.label(274, 482, self.address.get()[:72] or
+                       ("https://gateway.example" if self.setup_transport == "gateway" else "192.168.1.100"),
+                       color=fg if self.address.get() else muted, mono=True, size=19)
+        self.action(box, lambda: self.edit("address"))
+        self.button((250, 548, 490, 600), "Connect", self.connect, primary=True)
+        self.button((504, 548, 725, 600), "Advanced setup", self.advanced)
+        self.button((739, 548, 900, 600), "Skip", self.finish_setup)
         if self.setup_status:
-            self.rect(95, 624, 1185, 653)
-            self.label(640, 639, self.setup_status[:122], anchor=tk.CENTER, color=LAVENDER, size=14)
-        self.action((226, 458, 1054, 518), lambda: self.edit("address"))
-        self.action((310, 552, 665, 610), self.connect)
-        self.action((693, 552, 970, 610), self.advanced)
-        if self.preview:
-            self.rect(1058, 646, 1245, 666)
-            self.label(1239, 656, "OFFLINE PREVIEW", anchor=tk.E, color=LAVENDER, size=13)
-
-    def engine_badge(self, provider=False):
-        if self.preview:
-            caption, color = "offline preview", LAVENDER
-        elif self.live is None:
-            caption, color = "console disconnected" if provider else "engine disconnected", MUTED
-        else:
-            caption, color = ("console connected" if provider else "engine online"), GREEN
-        if self.live is not None and not self.preview:
-            return
-        self.rect(874, 8, 1084, 37)
-        self.label(1073, 23, "● " + caption, color=color, anchor=tk.E, size=16)
+            self.label(250, 635, self.setup_status[:105], color=accent, size=15)
 
     def rounded(self, x1, y1, x2, y2, radius, fill, outline):
         points = [(x1+radius,y1),(x2-radius,y1),(x2,y1),(x2,y1+radius),
@@ -340,79 +296,71 @@ class DesktopConsole(AgentController):
             return "break"
 
     def draw_provider(self):
-        self.engine_badge(provider=True)
-        self.rect(96, 249, 1129, 280, "#100b14")
-        self.label(116, 264, "Detected agents", size=16, color=LAVENDER)
-        self.label(1112, 264, f"{len(self.clients)} installed", anchor=tk.E, size=14, color=MUTED)
-        # Draw controls and type at the final device size on every resize.
-        # The reference artwork supplies the undisturbed header, buttons and borders.
-        self.rect(99, 287, 1181, 470, "#100b14")
-        for row in range(3):
+        _, surface, fg, muted, accent, line, *_ = self.colors
+        self.label(96, 151, "Choose an agent", size=38, bold=True)
+        self.label(96, 198, f"{len(self.clients)} installed agents", color=muted)
+        for row, (name, path, icon, kind) in enumerate(self.agents[self.agent_offset:self.agent_offset + 3]):
             index = self.agent_offset + row
-            if index >= len(self.agents):
-                break
-            name, path, icon, kind = self.agents[index]
-            y = 294 + 57 * row
+            y = 237 + 84 * row
             active = index == self.selected
-            self.rounded(105, y, 1173, y + 51, 12,
-                         "#302036" if active else "#160f1a", "#dba9e3" if active else "#47394e")
-            self.label(151, y + 25, icon, size=22, color=LAVENDER, anchor=tk.CENTER)
-            self.label(187, y + 15, name, size=17, color=FG, bold=active)
-            display = path.replace(str(Path.home()) + "/", "~/", 1) if path.startswith(str(Path.home()) + "/") else path
-            self.label(187, y + 36, display if len(display) <= 78 else "…" + display[-77:], size=13, color=MUTED)
-            self.label(1103, y + 25, "Installed" if kind == "external" else "Built-in",
-                       size=13, anchor=tk.E, color=LAVENDER if active else MUTED)
-            self.label(1146, y + 25, "●" if active else "○", anchor=tk.CENTER,
-                       color=LAVENDER if active else MUTED, size=18)
-            self.action((105, y, 1173, y + 51), lambda i=index: self.select_agent(i))
-        self.rect(316, 500, 1182, 564, "#100b14")
-        name = self.agents[self.selected][0] if self.agents else ""
-        self.label(332, 516, self.provider_note or f"Selected  ·  {name}", size=15, color=FG)
-        self.label(332, 546, "Read-only console and workspace tools", size=13, color=MUTED)
-        self.label(1065, 547, f"{self.selected + 1} / {len(self.agents)}", anchor=tk.E, size=14, color=MUTED)
-        for x, glyph, delta in ((1090, "‹", -1), (1140, "›", 1)):
-            self.rounded(x-17, 534, x+17, 560, 7, "#201525", "#4e3957")
-            self.label(x, 547, glyph, anchor=tk.CENTER, size=20, color=LAVENDER)
-            self.action((x-17, 534, x+17, 560), lambda d=delta: self.select_agent(self.selected + d))
-        self.action((1134, 249, 1178, 280), self.rescan)
-        self.action((269, 593, 590, 643), self.use_agent)
-        self.action((616, 593, 790, 643), self.rescan)
-        self.action((817, 593, 1025, 643), self.manual_options)
+            box = (96, y, 1184, y + 72)
+            self.rounded(*box, 7, surface, accent if active else line)
+            self.label(132, y + 35, icon, size=19, color=accent)
+            self.label(176, y + 23, name, size=18, bold=active)
+            self.label(176, y + 49, path if len(path) <= 85 else "…" + path[-84:], size=13, color=muted, mono=True)
+            self.label(1153, y + 35, "Selected" if active else ("Installed" if kind == "external" else "Built in"),
+                       size=13, color=accent if active else muted, anchor=tk.E)
+            self.action(box, lambda i=index: self.select_agent(i))
+        self.label(96, 521, self.provider_note or "Use the arrow keys to browse.", size=14, color=muted)
+        if self.agents:
+            self.label(995, 522, f"{self.selected + 1} / {len(self.agents)}", color=muted, anchor=tk.E, mono=True)
+        self.button((1016, 501, 1082, 544), "↑", lambda: self.select_agent(self.selected - 1))
+        self.button((1092, 501, 1158, 544), "↓", lambda: self.select_agent(self.selected + 1))
+        self.button((96, 576, 362, 626), "Use selected agent", self.use_agent, primary=True)
+        self.button((376, 576, 520, 626), "Rescan", self.rescan)
+        self.button((534, 576, 718, 626), "Manual setup", self.manual_options)
+
+    def show_connection(self):
+        self.step = 1
+        self.focus_index = -1
+        self.redraw()
+
+    def show_agent_picker(self):
+        self.step = 2
+        self.focus_index = -1
+        self.rescan()
 
     def draw_console(self):
-        self.engine_badge()
-        self.artwork_patch((981, 261, 998, 290), 1126, 261, 96)
+        _, surface, fg, muted, accent, line, *_ = self.colors
+        self.button((62, 102, 160, 146), "Xbox", self.show_connection)
+        self.button((172, 102, 348, 146), "Agent & model", self.show_agent_picker)
+        self.button((1068, 102, 1218, 146), "Commands", self.open_commands)
+        self.label(63, 195, self.heading(), size=33, bold=True)
         workspace = Path(self.config.workspace).resolve().name or "default"
-        if len(workspace) > 8:
-            self.artwork_patch((981, 261, 998, 290), 948, 261, 274)
-            self.label(1215, 277, f"workspace: {workspace[:18]}", anchor=tk.E, size=15, color=MUTED)
-        else:
-            self.label(1215, 277, workspace, color=FG, anchor=tk.E, size=15)
-        self.artwork_patch((510, 675, 525, 706), 115, 675, 78)
-        self.label(118, 691, "v0.1.5", size=16, color=MUTED)
-        self.artwork_patch((510, 675, 525, 706), 355, 675, 195)
-        self.label(361, 691, workspace[:20], size=15, color=FG)
-        self.rect(1000, 676, 1255, 707)
-        self.label(1246, 689, "x64  —   │   x86 (JIT)  —", anchor=tk.E, color=MUTED, size=15)
-        if self.busy:
-            self.label(641, 691, "Working…  Ctrl+C cancels", anchor=tk.CENTER, size=14, color=LAVENDER)
-        self.action((1220, 6, 1256, 38), self.open_commands)
-        if self.output:
-            self.rect(65, 265, 620, 290)
-            self.label(70, 277, f"✧  {self.heading() if self.page != 'agent' else 'Tiramisu Agent'}", color=LAVENDER, size=18)
-            self.rect(58, 302, 1222, 492)
-        else:
+        self.label(1219, 195, workspace[:40], color=muted, size=14, anchor=tk.E, mono=True)
+        self.rect(63, 222, 1218, 223, color=line)
+        if not self.output:
             for row, name in enumerate(("analyze", "diagnose", "status", "config")):
-                self.action((91, 344 + row * 35, 1195, 378 + row * 35),
-                            lambda n=name: self.suggest(n))
-        self.action((31, 574, 1250, 650), lambda: self.edit("command"))
+                y = 250 + row * 61
+                self.label(76, y + 20, f"/{name}", size=16, color=accent, mono=True)
+                self.label(255, y + 20, COMMANDS[name], size=15, color=muted)
+                self.rect(63, y + 45, 1218, y + 46, color=line)
+                self.action((63, y, 1218, y + 46), lambda n=name: self.suggest(n))
+        self.label(63, 560, self.prompt_destination, size=14, color=muted)
+        box = (63, 583, 1092, 645)
+        self.rounded(*box, 7, surface, line)
+        if not self.widget:
+            self.label(82, 614, self.command_text.get()[:90] or "Write a prompt or /command", color=muted)
+        self.action(box, lambda: self.edit("command"))
+        self.button((1103, 583, 1218, 645), "Working…" if self.busy else "Run", self.submit_command, primary=True)
+        self.label(64, 677, "Enter sends   ·   Ctrl+K commands   ·   Esc clears focus", size=13, color=muted)
 
     def rebuild_widget(self, role):
         self.destroy_widget()
         variable = self.address if role == "address" else self.command_text
-        self.widget = tk.Entry(self.canvas, textvariable=variable, background="#110c17",
-                               foreground=FG, insertbackground=LAVENDER, borderwidth=0,
-                               highlightthickness=0, selectbackground="#5d396b")
+        self.widget = tk.Entry(self.canvas, textvariable=variable, background=self.colors[1],
+                               foreground=self.colors[2], insertbackground=self.colors[4], borderwidth=0,
+                               highlightthickness=0, selectbackground=self.colors[5])
         self.widget.role = role
         self.widget_id = self.canvas.create_window(0, 0, anchor=tk.NW, window=self.widget)
         self.widget.bind("<Return>", lambda event: self.connect() if role == "address" else self.submit_command())
@@ -447,8 +395,9 @@ class DesktopConsole(AgentController):
         if self.widget and self.widget.role != role:
             self.destroy_widget()
         if self.widget:
-            x, y, width, height = (305, 473, 731, 30) if role == "address" else (93, 592, 1131, 35)
-            self.widget.configure(font=("DejaVu Sans Mono", -max(9, round(18 * scale))))
+            x, y, width, height = (273, 463, 737, 38) if role == "address" else (82, 596, 989, 36)
+            self.widget.configure(background=self.colors[1], foreground=self.colors[2],
+                                  insertbackground=self.colors[4], font=("TkFixedFont", -max(9, round(18 * scale))))
             self.canvas.coords(self.widget_id, *self.point(x, y))
             self.canvas.itemconfigure(self.widget_id, width=round(width * scale), height=round(height * scale))
             self.canvas.tag_raise(self.widget_id)
@@ -456,10 +405,11 @@ class DesktopConsole(AgentController):
             if self.step or not self.output:
                 self.canvas.itemconfigure(self.output_window, state=tk.HIDDEN)
             else:
-                self.output_widget.configure(font=("DejaVu Sans Mono", -max(8, round(15 * scale))))
-                self.canvas.coords(self.output_window, *self.point(61, 303))
+                self.output_widget.configure(background=self.colors[0], foreground=self.colors[2],
+                                             font=("TkFixedFont", -max(8, round(15 * scale))))
+                self.canvas.coords(self.output_window, *self.point(63, 233))
                 self.canvas.itemconfigure(self.output_window, state=tk.NORMAL, width=round(1159 * scale),
-                                          height=round(188 * scale))
+                                          height=round(302 * scale))
                 self.canvas.tag_raise(self.output_window)
 
     def render_output(self):

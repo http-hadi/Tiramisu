@@ -3,75 +3,85 @@
 #ifndef TIRAMISU_WEB_UPLOAD_PAGE_H
 #define TIRAMISU_WEB_UPLOAD_PAGE_H
 
+#include "web_dashboard_style.h"
+
 static const char* k_upload_page =
-  "<!doctype html><html><head><meta charset=utf-8>"
+  "<!doctype html><html lang=en><head><meta charset=utf-8>"
   "<meta name=viewport content='width=device-width,initial-scale=1'>"
-  "<meta name=theme-color content='#08070a'><title>Tiramisu — Xbox LAN Dashboard</title><style>"
-  "*{box-sizing:border-box}"
-  "button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #cbbab5;outline-offset:2px}"
-  "body{background:#08070a;color:#f6f3f2;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
-  "max-width:860px;margin:0 auto;padding:20px;min-height:100vh;"
-  "background-image:radial-gradient(circle at 12% 18%,rgba(246,192,202,.16),transparent 42%),radial-gradient(circle at 88% 92%,rgba(247,188,199,.14),transparent 44%)}"
-  "header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:18px}"
-  "h1{color:#f6f3f2;font-size:24px;margin:0;letter-spacing:-.02em}h2{font-size:15px;color:#cbbab5;margin:0 0 12px;letter-spacing:.02em;text-transform:uppercase}"
-  ".card{background:linear-gradient(180deg,rgba(28,26,31,.88),rgba(19,18,22,.94));border:1px solid rgba(255,255,255,.10);border-radius:20px;padding:18px;margin-bottom:16px;box-shadow:0 16px 40px rgba(0,0,0,.55)}"
-  ".row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}"
-  ".btn{padding:10px 16px;min-height:42px;border:0;border-radius:999px;background:linear-gradient(180deg,#cbbab5,#bdaaa4);color:#161316;font-weight:700;cursor:pointer;font-size:14px}"
-  ".btn:hover{filter:brightness(1.06)}.btn:disabled{opacity:.45;cursor:not-allowed}"
-  ".btn-sec{background:rgba(255,255,255,.09);color:#f6f3f2;border:1px solid rgba(255,255,255,.12)}.btn-danger{background:#7f2230;color:#ffe2e7}"
-  "input,select{background:#121116;color:#f6f3f2;border:1px solid rgba(255,255,255,.14);border-radius:12px;padding:9px 12px;font-size:14px}"
-  ".drop{border:2px dashed rgba(203,186,181,.45);border-radius:16px;padding:24px 16px;text-align:center;color:#d5cecc;background:rgba(255,255,255,.03);margin-bottom:12px;transition:all .15s}"
-  ".drop.over{border-color:#f6f3f2;background:rgba(203,186,181,.12)}"
-  "#bar{height:10px;background:rgba(255,255,255,.12);border-radius:999px;overflow:hidden;margin:12px 0}"
-  "#fill{height:100%;width:0;background:linear-gradient(90deg,#cbbab5,#f6f3f2);transition:width .15s}"
-  ".game{background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.09);border-radius:16px;padding:14px;margin-bottom:10px}"
-  ".game-top{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}"
-  ".game-head{display:flex;align-items:center;gap:12px;min-width:0}"
-  ".cover-thumb{width:84px;height:48px;border-radius:10px;object-fit:cover;background:#16141a;border:1px solid rgba(255,255,255,.12);flex-shrink:0}"
-  ".game-cfg{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}"
-  "@media(max-width:560px){.game-cfg{grid-template-columns:1fr}}"
-  "pre{background:#0e0d11;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:12px;max-height:260px;overflow:auto;font-size:12px;color:#d5cecc;white-space:pre-wrap}"
-  ".pill{display:inline-block;font-size:12px;padding:4px 10px;border-radius:999px;background:rgba(203,186,181,.16);color:#cbbab5;border:1px solid rgba(203,186,181,.3)}"
-  ".connect{display:flex;gap:18px;align-items:center;flex-wrap:wrap}"
-  "#qrx img{width:136px;height:136px;border-radius:12px;background:#fff;padding:6px;display:block}"
-  ".conn-info{flex:1;min-width:220px}"
-  ".conn-url{font-size:18px;font-weight:700;color:#cbbab5;word-break:break-all}"
-  ".conn-sub{font-size:13px;color:#9e9699;margin-top:6px}"
-  ".setrow{display:grid;grid-template-columns:1fr 220px;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.08)}"
-  ".setrow label{font-size:14px;color:#f6f3f2}.setrow input,.setrow select{width:100%}"
-  ".steam-head{background:linear-gradient(135deg,#0f1e3a 0%,#212842 52%,rgba(203,186,181,.38) 100%);border:1px solid rgba(255,255,255,.15);border-radius:16px;padding:16px 18px;margin-bottom:14px;box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}"
-  ".steam-head-sub{margin-top:8px;font-size:14px;font-weight:600;color:#f3ebe8}"
-  ".steam-search-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0 14px}"
-  ".steam-search-row label{font-size:13px;color:#d5cecc;font-weight:600}"
-  ".steam-search-row input{flex:1;min-width:220px}"
-  ".steam-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px;border-radius:14px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.09);margin-bottom:10px;transition:background .15s,border-color .15s}"
-  ".steam-row:hover{background:rgba(255,255,255,.065);border-color:rgba(203,186,181,.32)}"
-  ".steam-main{display:flex;align-items:center;gap:14px;min-width:0;flex:1}"
-  ".steam-art{width:184px;height:86px;border-radius:10px;object-fit:cover;background:#10121b;border:1px solid rgba(255,255,255,.12);flex-shrink:0}"
-  ".steam-info{min-width:0;flex:1}"
-  ".steam-title{font-size:15px;font-weight:700;color:#f6f3f2;line-height:1.25;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
-  ".steam-meta{font-size:12px;color:#b8b0b3;line-height:1.35}"
-  ".steam-act{flex-shrink:0}"
-  "@media(max-width:560px){.setrow{grid-template-columns:1fr}.steam-row{flex-direction:column;align-items:stretch}.steam-art{width:128px;height:60px}.steam-act{display:flex;justify-content:flex-end}}"
-  "nav{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 16px}"
-  "nav a{color:#d5cecc;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.10);padding:9px 15px;border-radius:999px;text-decoration:none;font-size:13px;font-weight:600}"
-  "@media(max-width:560px){body{padding:12px}.card{padding:14px}input,select{font-size:16px}}"
+  "<meta name=theme-color content='#141713'><title>Tiramisu — Console companion</title><style>"
+  TRT_WEB_STYLE
+  R"CSS(
+body { max-width: 1120px; padding: 22px 32px 48px; min-height: 100vh; }
+header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; padding: 4px 0 17px; }
+header h1 { margin: 0 0 5px; }
+nav { display: flex; gap: 18px; flex-wrap: wrap; margin: 0 0 26px; padding-block: 6px; border-block: 1px solid var(--line); }
+nav a { color: var(--muted); display: inline-flex; align-items: center; min-height: 36px; text-decoration: none; }
+nav a:hover { color: var(--accent); text-decoration: underline; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: clamp(16px, 3vw, 28px); margin-bottom: 14px; }
+.card > h2 { margin-bottom: 17px; }
+.row, .game-top { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.game-top { justify-content: space-between; }
+.btn { display: inline-block; padding: 8px 14px; min-height: 40px; border: 1px solid transparent; background: var(--accent); color: var(--on-accent); font-weight: 650; text-decoration: none; }
+.btn:hover { filter: brightness(1.12); }
+.btn-sec { background: var(--raised); color: var(--ink); border-color: var(--line); }
+.btn-danger { background: transparent; border-color: #8a5048; color: var(--danger); }
+input,select { min-height: 40px; background: var(--canvas); color: var(--ink); border: 1px solid var(--line); padding: 8px 10px; max-width: 100%; min-width: 0; }
+.drop { border: 1px dashed #69755c; border-radius: 7px; padding: 21px 14px; text-align: center; color: var(--muted); background: var(--canvas); margin-bottom: 12px; }
+.drop.over { border-color: var(--accent); background: var(--raised); }
+#bar { height: 5px; background: var(--line); overflow: hidden; margin: 14px 0; border-radius: 2px; }
+#fill { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+.game, .steam-row { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.game-head, .steam-main { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.cover-thumb, .steam-art { width: 88px; aspect-ratio: 16/9; border-radius: 5px; object-fit: cover; background: var(--canvas); border: 1px solid var(--line); flex-shrink: 0; }
+.game-cfg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+pre { background: var(--canvas); border: 1px solid var(--line); border-radius: 6px; padding: 12px; max-height: 260px; overflow: auto; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.pill { display: inline-block; font-size: 12px; color: var(--muted); }
+.connect { display: flex; gap: 24px; align-items: center; flex-wrap: wrap; }
+#qrx { order: 2; }
+#qrx img { width: 100px; height: 100px; border-radius: 6px; background: white; padding: 6px; display: block; }
+.conn-info { flex: 1; min-width: min(220px, 100%); }
+.conn-url { font: 500 17px ui-monospace, Consolas, monospace; color: var(--accent); overflow-wrap: anywhere; }
+.conn-sub, .steam-meta { color: var(--muted); margin-top: 6px; font-size: 13px; overflow-wrap: anywhere; }
+.setrow { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(120px, 230px); gap: 10px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.setrow input,.setrow select { width: 100%; }
+.steam-head { padding: 12px 0; border-block: 1px solid var(--line); margin-bottom: 14px; }
+.steam-head-sub { margin-top: 6px; font-size: 14px; color: var(--muted); }
+.steam-search-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 10px 0 14px; }
+.steam-search-row input { flex: 1; }
+.steam-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.steam-art { width: 155px; height: 72px; }
+.steam-info, .steam-main { min-width: 0; flex: 1; }
+.steam-title { font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+.steam-act { flex-shrink: 0; }
+dialog { color: var(--ink); max-height: min(85vh, 760px); overflow: auto; }
+dialog::backdrop { background: #080b08d9; }
+@media(max-width: 560px) {
+  body { padding: 16px 14px 36px; }
+  nav { gap: 8px 14px; margin-bottom: 16px; }
+  .card { margin-bottom: 10px; }
+  .setrow,.game-cfg { grid-template-columns: 1fr; }
+  .steam-row { flex-direction: column; align-items: stretch; }
+  .steam-art { width: 106px; height: 50px; }
+  .steam-act { display: flex; justify-content: flex-end; }
+  input,select { font-size: 16px; }
+}
+)CSS"
   "</style></head><body>"
-  "<header><div><h1>Tiramisu</h1><span class=pill id=runpill role=status>Connecting…</span></div>"
+  "<header><div><h1>Console companion</h1><span class=pill id=runpill role=status>Connecting…</span></div>"
   "<div class=row><button class='btn btn-sec' onclick=rescan()>Rescan</button>"
   "<button class='btn btn-danger' onclick=stopGame()>Stop Game</button></div></header>"
   "<nav aria-label=Companion><a href='#transfer'>Transfer</a><a href='#games'>Games</a>"
   "<a href='#steam'>Steam</a><a href='#support'>Saves &amp; Support</a><a href='#settings'>Settings</a><a href='#console-logs'>Logs</a></nav>"
-  "<div class=card><h2>Console connection &amp; QR</h2>"
-  "<div class=connect><div id=qrx><img src='/api/qr.svg' alt='LAN QR Code' onerror=\"this.style.display='none'\"></div>"
+  "<div class=card><h2>Connect another device</h2>"
+  "<div class=connect><div id=qrx><img src='/api/qr.svg' alt='QR code for opening the console companion' onerror=\"this.style.display='none'\"></div>"
   "<div class=conn-info><div class=conn-url id=connurl>—</div>"
   "<div class=conn-sub>Scan this QR on any phone or open the URL on your PC over the same Wi-Fi / LAN.</div>"
-  "<div class=conn-sub>Remote Keyboard &amp; Mouse: <a id=ctrlLink href='/controls' style='color:#cbbab5;font-weight:700'>Open Remote KBM / Trackpad →</a></div>"
+  "<div class=conn-sub>Remote Keyboard &amp; Mouse: <a id=ctrlLink href='/controls' style='font-weight:650'>Open keyboard and mouse controls</a></div>"
   "</div></div></div>"
-  "<div class=card id=transfer><h2>Transfer Games to Xbox</h2>"
+  "<div class=card id=transfer><h2>Transfer games</h2>"
   "<div class=drop id=dz>Drag &amp; drop a <b>game folder</b>, <b>.zip archive</b>, or <b>files</b> here</div>"
   "<div class=row style='margin-bottom:10px'>"
-  "<input id=gname placeholder='Game Name (auto from folder/zip)' style='flex:1;min-width:180px'>"
+  "<input id=gname aria-label='Game name' placeholder='Game Name (auto from folder/zip)' style='flex:1;min-width:180px'>"
   "<button class=btn onclick=\"E('fzip').click()\">Upload .zip</button>"
   "<button class='btn btn-sec' onclick=openDirPicker()>Upload Folder</button>"
   "<button class='btn btn-sec' onclick=\"E('ffiles').click()\">Pick Files (Phone)</button>"

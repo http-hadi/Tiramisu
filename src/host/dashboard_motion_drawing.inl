@@ -74,9 +74,9 @@ void motion_heading(float x, float y, float w, float h, const wchar_t* title) {
     text_out(g_f_h2, x - sc(2), y + sc(1), w, h, title, g_br_dim);
   }
   if (shine || gradient) {
-    D2D1_GRADIENT_STOP stops[] = {{0, gradient ? D2D1::ColorF(.57f, .68f, 1) : g_champ_hi},
+    D2D1_GRADIENT_STOP stops[] = {{0, gradient ? D2D1::ColorF(.57f, .68f, 1) : g_br_accent->GetColor()},
                                   {.5f, D2D1::ColorF(1.f, 1.f, 1.f)},
-                                  {1, gradient ? D2D1::ColorF(.85f, .65f, .97f) : g_champ_lo}};
+                                  {1, gradient ? D2D1::ColorF(.85f, .65f, .97f) : g_br_accent2->GetColor()}};
     winrt::com_ptr<ID2D1GradientStopCollection> colors;
     winrt::com_ptr<ID2D1LinearGradientBrush> brush;
     float left = x + w * (.05f + .49f * std::sin(g_anim_time * (shine ? .85f : .33f)));

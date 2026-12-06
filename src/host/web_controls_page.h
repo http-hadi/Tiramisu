@@ -1,22 +1,32 @@
 #pragma once
+#include "web_dashboard_style.h"
 // The TV remains the display. This page acts as an input device for Tiramisu.
 static constexpr char k_controls_page[] = R"HTML(
 <!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Tiramisu Controls</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#08070a;color:#f5f3f2;font:16px system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh}
-main{max-width:780px;margin:5vh auto;padding:24px}h1{font-size:1.9rem;margin:8px 0 14px;font-weight:700}
-a{color:#cbbab5;text-decoration:none}input,button{font:inherit;padding:.65em 1em;border-radius:999px;border:1px solid rgba(255,255,255,.14)}
-input{background:rgba(0,0,0,.45);color:#fff;width:14ch;text-align:center;letter-spacing:2px}button{background:linear-gradient(135deg,#cbbab5,#b39f9a);color:#121011;font-weight:700;cursor:pointer;border:none}
-#pad{margin-top:18px;aspect-ratio:16/9;background:rgba(255,255,255,.05);border:1px solid rgba(203,186,181,.35);
-border-radius:20px;display:grid;place-items:center;text-align:center;padding:24px;touch-action:none;color:#d5cecc}
-#pad:focus{outline:2px solid #cbbab5}#pad[hidden]{display:none}
+)HTML" TRT_WEB_STYLE R"HTML(
+main { width: min(100% - 36px, 640px); margin: clamp(27px, 8vh, 80px) auto; }
+.back { display: inline-block; margin-bottom: 34px; font-size: 14px; }
+h1 { margin-bottom: 12px; }
+p { color: var(--muted); max-width: 52ch; }
+form { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; }
+label { display: block; margin-bottom: 8px; font-weight: 640; }
+.pair-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+input,button { min-height: 44px; padding: 8px 14px; border: 1px solid var(--line); }
+input { background: var(--canvas); color: var(--ink); width: 16ch; letter-spacing: 2px; }
+button { background: var(--accent); color: var(--on-accent); font-weight: 680; }
+button:hover { filter: brightness(1.12); }
+#status { margin-top: 14px; }
+#pad { margin: 18px 0 14px; min-height: 210px; aspect-ratio: 16/9; background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--radius); display: grid; place-items: center;
+  text-align: center; padding: 24px; touch-action: none; color: var(--muted); }
 </style>
-<main><a href="/">Tiramisu dashboard</a><h1>Keyboard and mouse</h1>
+<main><a class="back" href="/">← Console companion</a><h1>Keyboard and mouse</h1>
 <p>Watch the Xbox screen while you play. Enter the code shown on Tiramisu’s Home or Setup screen.</p>
-<form id="pair"><label for="pin">Pairing code</label> <input id="pin" inputmode="numeric"
-maxlength="8" required pattern="[0-9]{8}" autocomplete="off"> <button>Pair</button></form>
+<form id="pair"><label for="pin">Pairing code</label><div class="pair-actions"><input id="pin" inputmode="numeric"
+maxlength="8" required pattern="[0-9]{8}" autocomplete="off"> <button>Pair</button></div></form>
 <p id="status" role="status"></p>
 <div id="pad" tabindex="0" hidden>Click here to capture the mouse and keyboard.<br>
 Press Esc to free your mouse. You can also use this box as a trackpad.</div>

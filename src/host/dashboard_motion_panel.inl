@@ -18,12 +18,12 @@ void draw_motion_panel() {
                     g_br_sub, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
   }
-  draw_glass_card(sx(panel_x), sy(panel_y), sx(panel_w), sy(630), 22);
+  draw_surface(sx(panel_x), sy(panel_y), sx(panel_w), sy(630), 22);
   text_out(g_f_h2, sx(panel_x + 25), sy(139), sx(450), sy(48), L"Animations", g_br_white);
   for (int i = 0; i < 5; i++) {
     float x = panel_x + 15 + i * 104;
     if (ed.tab == i)
-      draw_champagne_pill(sx(x), sy(tab_y), sx(102), sy(38));
+      draw_primary_control(sx(x), sy(tab_y), sx(102), sy(38));
     text_out_line(g_f_small, sx(x), sy(tab_y), sx(102), sy(38), ed.tabs[i],
                   ed.tab == i ? g_br_ink : g_br_sub, DWRITE_TEXT_ALIGNMENT_CENTER,
                   DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -46,7 +46,7 @@ void draw_motion_panel() {
   for (int j = 0; j < 2; j++) {
     float x = panel_x + 22 + j * 250;
     if (j == 0)
-      draw_champagne_pill(sx(x), sy(636), sx(238), sy(42));
+      draw_primary_control(sx(x), sy(636), sx(238), sy(42));
     else
       fill_rrect(sx(x), sy(636), sx(238), sy(42), sc(21), g_br_glass2);
     text_out_line(g_f_nav, sx(x), sy(636), sx(238), sy(42), j ? L"Cancel" : L"Apply",

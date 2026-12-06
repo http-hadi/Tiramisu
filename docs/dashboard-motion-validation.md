@@ -5,8 +5,9 @@ the live draft. The five tiles below the Home preview use the same D3D11 shaders
 as the dashboard. Interactions, Motion, Advanced, and Presets edit the same draft.
 Apply persists it. Cancel discards it. Saving a preset writes its own slot.
 
-An initial install uses the Champagne theme and Classic background. The
-animation modules preserve the Home feature, library and storage widgets,
+An initial install uses the Graphite theme and a solid background. Existing
+theme and background selections keep their stored values. The animation
+modules preserve the Home feature, library and storage widgets,
 Continue Playing cards, and the five dashboard tabs. The host suspends motion
 resources while a guest owns the swapchain. A system or dashboard reduced-motion
 preference freezes procedural motion, settles dashboard transitions, and skips
@@ -26,7 +27,7 @@ present loop can display and accept input between shader updates. Unfocused
 motion uses up to 5 shader refreshes per second. Static backgrounds on the One
 family reuse the rendered texture until its settings or size change.
 
-At a 1920 × 1080 launcher size, one default shader update covers one ninth as
+At a 1920 × 1080 launcher size, one shader update at the profile limit covers one ninth as
 many pixels on One and One S and one quarter as many on One X. These ratios
 count shader pixels before the upscaling pass. Steam's opaque page skips the
 procedural pass. The game shelf and USB lists rebuild when their source changes.

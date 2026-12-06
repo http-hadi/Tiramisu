@@ -11,7 +11,7 @@ KEYS = {
 }
 THEMES = {
     # background, surface, text, muted, accent, alternate, success, warning, error
-    "midnight": ("#100d17", "#181221", "#eee7f3", "#a79ab1", "#e8abef", "#a995f4", "#67e5ad", "#f0bd77", "#ff8297"),
+    "midnight": ("#141713", "#1c201a", "#f4f2e9", "#aeb8a8", "#d7eca8", "#829277", "#ace3ac", "#e5c888", "#f3a89f"),
     "aurora": ("#0c151a", "#132227", "#e4f4f2", "#91aaa9", "#66e3db", "#b09aff", "#7af3b1", "#ffd188", "#ff8797"),
     "obsidian": ("#101012", "#1c1c20", "#f4eeef", "#a6a0a6", "#e4d9df", "#e795a4", "#a1d8b6", "#e7c094", "#ff8692"),
     "y2k": ("#111720", "#1b2632", "#e9f7ff", "#96aabc", "#8aceff", "#c8f782", "#a7ed89", "#f6cf76", "#ff8d9c"),

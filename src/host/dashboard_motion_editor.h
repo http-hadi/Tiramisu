@@ -65,7 +65,7 @@ struct Editor {
       add(17);
     }
     if (tab == 4) {
-      result.push_back({Action::style, 0, L"Classic champagne"});
+      result.push_back({Action::style, 0, L"Classic background"});
       result.push_back({Action::style, 1, L"Moonstone silk"});
       result.push_back({Action::style, 2, L"Aurora glass"});
       result.push_back({Action::style, 3, L"Iridescent chrome"});
