@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "dashboard_status.h"
 #include "vendor/qrcodegen.h"
 #include "overlay_state.h"
 #include "update_check.h"
@@ -99,7 +100,7 @@ int ui_quick_menu_selected();
 // Adaptive input mode: when controller_active == true, Xbox controller button
 // badges (A/B/X/Y/LB/RB) are drawn on screen; when KBM input is detected,
 // controller badges are hidden until controller input resumes.
-void ui_set_input_mode(bool controller_active, bool pad_connected);
+void ui_set_input_mode(bool controller_active, dashboard_input active_input, controller_battery battery);
 
 // Live mouse/pointer position & visibility for crisp D2D vector cursor
 void ui_set_pointer_pos(int x, int y);

@@ -12,6 +12,7 @@
 #include "input_policy.h"
 #include "swapchain.h"
 #include "ui.h"
+#include "dashboard_controller_battery.h"
 #include "dashboard_motion_editor.h"
 #include "dashboard_presentation.h"
 #include "dashboard_shelf.h"
@@ -187,6 +188,7 @@ bool g_setup_active = false;    // currently showing the setup screen
 // keyboard/mouse input and hides controller button prompts until gamepad input
 // resumes.
 std::atomic<bool> g_controller_active{true};
+std::atomic<bool> g_host_keyboard_seen{false};
 std::atomic<ULONGLONG> g_last_mouse_move_ms{0};
 std::atomic<ULONGLONG> g_last_raw_mouse_ms{0};
 std::atomic<bool> g_physical_pointer_seen{false};
@@ -509,15 +511,25 @@ XINPUT_GAMEPAD keyboard_as_controller() {
   return pad;
 }
 
+struct dashboard_pad_selection {
+  int slot = -1;
+  unsigned count = 0;
+};
+
 void poll_host_gamepads(XINPUT_STATE* pad0_out, bool* pad0_ok_out,
-                        bool starting_guest = false, bool* activity_out = nullptr) {
+                        bool starting_guest = false, bool* activity_out = nullptr,
+                        dashboard_pad_selection* selection = nullptr) {
   XINPUT_STATE states[4]{};
   bool available[4]{};
   int first = -1;
+  unsigned count = 0;
   for (DWORD idx = 0; idx < 4; ++idx) {
     available[idx] = XInputGetState(idx, &states[idx]) == ERROR_SUCCESS;
-    if (available[idx] && first < 0) first = static_cast<int>(idx);
+    if (!available[idx]) continue;
+    ++count;
+    if (first < 0) first = static_cast<int>(idx);
   }
+  if (selection) *selection = {first, count};
   if (pad0_out) *pad0_out = first >= 0 ? states[first] : XINPUT_STATE{};
   if (pad0_ok_out) *pad0_ok_out = first >= 0;
   if (activity_out) {
@@ -2846,6 +2858,7 @@ struct tiramisu_host
         longan::log_line("input: physical keyboard event received");
       }
       const auto s = a.KeyStatus();
+      g_host_keyboard_seen.store(true);
       if (!s.WasKeyDown) g_controller_active.store(false);
       const u16 vk = disambiguate_modifier_vk((u16)a.VirtualKey(),
                                               (u16)s.ScanCode,
@@ -2977,11 +2990,14 @@ struct tiramisu_host
   }
 
   ULONGLONG m_last_web_pointer_ms = 0;
+  ULONGLONG m_last_web_input_ms = 0;
+  longan::dashboard_controller_battery m_dashboard_battery;
 
   void apply_web_controls() {
     const auto events = longan::webxfer_control_events();
     if (!events.empty()) g_controller_active.store(false);
     for (const auto& event : events) {
+      if (event.kind != 'r') m_last_web_input_ms = GetTickCount64();
       if (event.kind == 'a' || event.kind == 'm' || event.kind == 'b')
         m_last_web_pointer_ms = GetTickCount64();
       const bool down = event.second != 0;
@@ -4113,7 +4129,8 @@ struct tiramisu_host
       XINPUT_STATE xs{};
       bool pad_ok = false;
       bool pad_activity = false;
-      poll_host_gamepads(&xs, &pad_ok, false, &pad_activity);
+      dashboard_pad_selection pad;
+      poll_host_gamepads(&xs, &pad_ok, false, &pad_activity, &pad);
       {
         static bool d_up = false, d_dn = false, d_lt = false, d_rt = false,
                     a_btn = false, b_btn = false, x_btn = false, y_btn = false,
@@ -4247,7 +4264,17 @@ struct tiramisu_host
         }
         if (!pad_ok) g_controller_active.store(false);
         else if (pad_activity) g_controller_active.store(true);
-        longan::ui_set_input_mode(g_controller_active.load(), pad_ok);
+        const bool controller_active = g_controller_active.load();
+        const bool keyboard_mouse = g_native_input.keyboard_connected() ||
+            g_native_input.mouse_connected() || g_native_input.keyboard_active() ||
+            g_host_keyboard_seen.load() || g_interceptor_kbd_active.load() ||
+            g_physical_pointer_seen.load() ||
+            longan::pointer_event_recent(now_input_ms, m_last_web_input_ms, 12000);
+        const auto active_input = longan::dashboard_active_input(pad_ok, controller_active, keyboard_mouse);
+        const auto battery = !g_guest_running.load()
+            ? m_dashboard_battery.update(pad.slot, pad.count, now_input_ms)
+            : m_dashboard_battery.update(-1, 0, now_input_ms);
+        longan::ui_set_input_mode(controller_active, active_input, battery);
         {
           int pmx = -1000, pmy = -1000;
           trt_mouse_pos(&pmx, &pmy);

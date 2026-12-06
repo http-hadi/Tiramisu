@@ -2,6 +2,7 @@
 #include "../src/host/dashboard_motion_flow.h"
 #include "../src/host/dashboard_frame.h"
 #include "../src/host/dashboard_presentation.h"
+#include "../src/host/dashboard_status.h"
 #include "../src/host/host_log_tail.h"
 #include <cassert>
 #include <filesystem>
@@ -30,6 +31,17 @@ int main() {
   static_assert(dashboard_background_fps(console::xbox_one_s, 15, true) == 15);
   static_assert(dashboard_background_fps(console::xbox_one_x, 60, false) == 5);
   static_assert(dashboard_background_fps(console::xbox_series_s, 60, true) == 60);
+  static_assert(controller_battery_percent(3, 4) == 75);
+  static_assert(controller_battery_percent(2, 3) == 67);
+  static_assert(controller_battery_percent(0, 200) == 0);
+  static_assert(controller_battery_percent(102, 100) == 100);
+  static_assert(controller_battery_percent(-1, 100) == -1);
+  static_assert(controller_battery_percent(30, 0) == -1);
+  static_assert(dashboard_active_input(true, true, true) == dashboard_input::controller);
+  static_assert(dashboard_active_input(true, false, true) == dashboard_input::keyboard_mouse);
+  static_assert(dashboard_active_input(true, false, false) == dashboard_input::controller);
+  static_assert(dashboard_active_input(false, true, false) == dashboard_input::none);
+  static_assert(dashboard_active_input(false, false, true) == dashboard_input::keyboard_mouse);
 
   dashboard_background_clock cadence;
   int updates = 0;

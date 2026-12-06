@@ -255,7 +255,8 @@ release_info g_update_info;
 
 // Adaptive input mode (Controller vs KBM)
 bool g_controller_active = true;
-bool g_pad_connected = true;
+dashboard_input g_status_input = dashboard_input::none;
+controller_battery g_status_battery;
 int g_ptr_x = -1000, g_ptr_y = -1000;
 bool g_cursor_visible = false;
 
@@ -1030,19 +1031,16 @@ nav_layout get_nav_layout() {
            kMons[(st.wMonth >= 1 && st.wMonth <= 12) ? st.wMonth - 1 : 0],
            (int)st.wDay);
 
-  float tw = measure_text_width(g_f_h2, n.time_buf);
-  float dw = measure_text_width(g_f_small, n.date_buf);
-  if (tw <= 0.0f) tw = (float)wcslen(n.time_buf) * sc(13.0f);
-  if (dw <= 0.0f) dw = (float)wcslen(n.date_buf) * sc(7.5f);
-  n.clock_w = std::ceil(std::max(tw, dw)) + sc(4.0f);
+  // Keep the neighboring metrics in place as the time and date change.
+  n.clock_w = sx(89.0f);
 
   // Fixed island matching the Home right column [right_x, right_x + right_w]
   n.island_x = cols.right_x;
   n.island_y = n.nav_y;
   n.island_w = cols.right_w;
   n.island_h = n.nav_h;
-  n.end_pad = sx(18.0f);
-  n.gap = sx(14.0f);
+  n.end_pad = sx(15.0f);
+  n.gap = sx(12.0f);
 
   // Clock block left-aligned at island's left padding
   n.clock_x = n.island_x + n.end_pad;
@@ -1052,7 +1050,7 @@ nav_layout get_nav_layout() {
   n.av_x = n.island_x + n.island_w - sx(5.0f) - n.av_sz;
   n.av_y = n.island_y + (n.island_h - n.av_sz) * 0.5f;
 
-  // Wi-Fi icon immediately left of avatar with sx(14) gap
+  // Wi-Fi icon immediately left of the logo.
   n.wifi_size = sc(26.0f);
   const float wifi_w = sc(28.0f);
   n.wifi_cx = n.av_x - n.gap - wifi_w * 0.5f;
@@ -1068,11 +1066,90 @@ nav_layout get_nav_layout() {
   const float wifi_left = n.wifi_cx - wifi_w * 0.5f;
   const float div_w = sc(1.0f);
   const float div_gap = sx(8.0f);
-  const float right_gap = sx(10.0f);
+  const float right_gap = sx(8.0f);
   n.div_x = clock_right + div_gap + div_w * 0.5f;
   n.ctx_x = n.div_x + div_w * 0.5f + div_gap;
   n.ctx_w = std::max(0.0f, (wifi_left - right_gap) - n.ctx_x);
   return n;
+}
+
+void draw_status_divider(float x, const nav_layout& nl) {
+  g_ctx->DrawLine({x, nl.island_y + sy(12.0f)},
+                  {x, nl.island_y + nl.island_h - sy(12.0f)},
+                  g_br_border, sc(1.0f));
+}
+
+void draw_controller_power(float x, float y, const controller_battery& battery) {
+  const float unit = sc(1.0f);
+  const float stroke = sc(1.4f);
+  if (battery.power == controller_power::wired) {
+    g_ctx->DrawLine({x + 5 * unit, y + unit}, {x + 5 * unit, y + 5 * unit}, g_br_sub, stroke);
+    g_ctx->DrawLine({x + 11 * unit, y + unit}, {x + 11 * unit, y + 5 * unit}, g_br_sub, stroke);
+    stroke_rrect(x + 3 * unit, y + 5 * unit, 10 * unit, 6 * unit, unit, g_br_sub, stroke);
+    g_ctx->DrawLine({x + 8 * unit, y + 11 * unit}, {x + 8 * unit, y + 15 * unit}, g_br_sub, stroke);
+    return;
+  }
+
+  auto* color = battery.charging ? g_br_accent : g_br_sub;
+  stroke_rrect(x, y + 3 * unit, 17 * unit, 9 * unit, 1.5f * unit, color, stroke);
+  fill_rrect(x + 18 * unit, y + 5.5f * unit, 2 * unit, 4 * unit, unit, color);
+  if (battery.charging) {
+    g_ctx->DrawLine({x + 10 * unit, y + 4.5f * unit}, {x + 7 * unit, y + 8 * unit}, color, stroke);
+    g_ctx->DrawLine({x + 7 * unit, y + 8 * unit}, {x + 10 * unit, y + 8 * unit}, color, stroke);
+    g_ctx->DrawLine({x + 10 * unit, y + 8 * unit}, {x + 7.5f * unit, y + 11 * unit}, color, stroke);
+    return;
+  }
+  float fill = battery.percent >= 0 ? battery.percent / 100.0f : 0.0f;
+  if (battery.power == controller_power::low) fill = .25f;
+  if (battery.power == controller_power::medium) fill = .6f;
+  if (battery.power == controller_power::full) fill = 1.f;
+  if (fill > 0) fill_rrect(x + 2.5f * unit, y + 5.5f * unit, 12 * unit * fill,
+                          4 * unit, unit, color);
+}
+
+void draw_dashboard_metrics(const nav_layout& nl) {
+  const float label_y = nl.island_y + sy(5.0f);
+  const float value_y = nl.island_y + sy(24.0f);
+  float input_x = nl.ctx_x;
+  const float right = nl.ctx_x + nl.ctx_w;
+  if (trt_settings_show_fps() && nl.ctx_w >= sx(88.0f)) {
+    const float fps_w = sx(42.0f);
+    wchar_t fps[12] = L"\u2014";
+    if (g_fps > 0.0f) swprintf(fps, std::size(fps), L"%.0f", g_fps);
+    text_out_line(g_f_small, nl.ctx_x, label_y, fps_w, sy(19.0f), L"FPS", g_br_dim);
+    text_out_line(g_f_nav, nl.ctx_x, value_y, fps_w, sy(25.0f), fps, g_br_white);
+    draw_status_divider(nl.ctx_x + fps_w, nl);
+    input_x += fps_w + sx(8.0f);
+  }
+
+  const bool pad = g_status_input == dashboard_input::controller;
+  const bool charging_only = pad && g_status_battery.charging && g_status_battery.percent < 0;
+  text_out_line(g_f_small, input_x, label_y, right - input_x, sy(19.0f),
+                charging_only ? L"Charging" : pad ? L"PAD" : L"INPUT", g_br_dim);
+  const wchar_t* input_value = L"\u2014";
+  wchar_t percent[8]{};
+  if (g_status_input == dashboard_input::keyboard_mouse) input_value = L"KB+M";
+  if (pad) {
+    const auto& battery = g_status_battery;
+    switch (battery.power) {
+      case controller_power::wired: input_value = L"USB"; break;
+      case controller_power::empty: input_value = L"Empty"; break;
+      case controller_power::low: input_value = L"Low"; break;
+      case controller_power::medium: input_value = L"Med"; break;
+      case controller_power::full: input_value = L"Full"; break;
+      default: input_value = charging_only ? L"" : L"Ready"; break;
+    }
+    if (battery.percent >= 0) {
+      swprintf(percent, std::size(percent), L"%d%%", battery.percent);
+      input_value = percent;
+    }
+    if (battery.percent >= 0 || battery.charging || battery.power != controller_power::unknown) {
+      draw_controller_power(input_x, value_y + sy(5.0f), battery);
+      input_x += sc(24.0f);
+    }
+  }
+  text_out_line(pad ? g_f_small : g_f_nav, input_x, value_y, right - input_x,
+                sy(25.0f), input_value, g_br_white);
 }
 
 void draw_top_navigation() {
@@ -1155,23 +1232,22 @@ void draw_top_navigation() {
       draw_surface(nl.island_x, nl.island_y, nl.island_w, nl.island_h, 10.0f);
 
       // 1. Clock block (left-aligned stack at island left padding)
-      text_out_line(g_f_h2, nl.clock_x, nl.island_y + sy(2.0f), nl.clock_w, sy(30.0f),
+      text_out_line(g_f_nav, nl.clock_x, nl.island_y + sy(5.0f), nl.clock_w, sy(25.0f),
                     nl.time_buf, g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING);
-      text_out_line(g_f_small, nl.clock_x, nl.island_y + sy(33.0f), nl.clock_w, sy(22.0f),
+      text_out_line(g_f_small, nl.clock_x, nl.island_y + sy(29.0f), nl.clock_w, sy(22.0f),
                     nl.date_buf, g_br_dim, DWRITE_TEXT_ALIGNMENT_LEADING);
 
-      // 2. Optional middle Context Segment (clipped to space between clock and Wi-Fi)
-      if (nl.ctx.kind != island_ctx_kind::none && nl.ctx_w >= sx(28.0f)) {
-        g_ctx->DrawLine({nl.div_x, nl.island_y + sy(12.0f)},
-                        {nl.div_x, nl.island_y + nl.island_h - sy(12.0f)},
-                        g_br_border, sc(1.0f));
-
+      // The middle cells switch to the download or guest status when needed.
+      if (nl.ctx_w >= sx(28.0f)) {
+        draw_status_divider(nl.div_x, nl);
         g_ctx->PushAxisAlignedClip(
             D2D1::RectF(nl.ctx_x, nl.island_y, nl.ctx_x + nl.ctx_w,
                         nl.island_y + nl.island_h),
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-        if (nl.ctx.kind == island_ctx_kind::steam_download) {
+        if (nl.ctx.kind == island_ctx_kind::none) {
+          draw_dashboard_metrics(nl);
+        } else if (nl.ctx.kind == island_ctx_kind::steam_download) {
           // Top line: mini download arrow glyph + truncated game title
           const float top_y = nl.island_y + sy(7.0f);
           const float arrow_cx = nl.ctx_x + sc(5.5f);
@@ -3822,24 +3898,11 @@ void draw_update_modal() {
            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
-void draw_fps_overlay() {
-  if (g_fps <= 0.5f) return;
-  wchar_t buf[32];
-  swprintf(buf, 32, L"%.0f FPS", g_fps);
-  const float fx = g_w - sx(138.0f);
-  const float fy = g_h - sy(38.0f);
-  fill_rrect(fx, fy, sx(94.0f), sy(26.0f), sy(13.0f), g_br_glass);
-  stroke_rrect(fx, fy, sx(94.0f), sy(26.0f), sy(13.0f), g_br_border, sc(1.0f));
-  text_out(g_f_small, fx, fy, sx(94.0f), sy(26.0f), buf,
-           g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
-           DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-}
-
 void draw_sysinfo_overlay() {
   if (g_sysinfo.empty()) return;
   const float w = sx(360.0f);
   const float h = sy(26.0f);
-  const float x = g_w - sx(148.0f) - w;
+  const float x = g_w - sx(44.0f) - w;
   const float y = g_h - sy(38.0f);
   fill_rrect(x, y, w, h, h * 0.5f, g_br_glass);
   stroke_rrect(x, y, w, h, h * 0.5f, g_br_border, sc(1.0f));
@@ -4337,9 +4400,10 @@ void ui_quick_menu_nav_down() {
 }
 int ui_quick_menu_selected() { return g_qm_selected; }
 
-void ui_set_input_mode(bool controller_active, bool pad_connected) {
+void ui_set_input_mode(bool controller_active, dashboard_input active_input, controller_battery battery) {
   g_controller_active = controller_active;
-  g_pad_connected = pad_connected;
+  g_status_input = active_input;
+  g_status_battery = battery;
 }
 
 void ui_set_pointer_pos(int x, int y) {
@@ -5715,10 +5779,7 @@ void ui_render() {
         draw_motion_overlay();
         {
           anim_scope ov_a(g_intro_t, 0.45f, 0.35f, 0.0f, sy(14.0f));
-          if (ov_a.visible) {
-            if (longan::trt_settings_show_sysinfo()) draw_sysinfo_overlay();
-            if (longan::trt_settings_show_fps()) draw_fps_overlay();
-          }
+          if (ov_a.visible && trt_settings_show_sysinfo()) draw_sysinfo_overlay();
         }
         draw_toast_overlay();
         if (g_telemetry_modal) draw_telemetry_modal();

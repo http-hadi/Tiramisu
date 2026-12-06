@@ -99,6 +99,7 @@ class native_gameinput {
     return last != 0 && (GetTickCount64() - last) < within_ms;
   }
   bool mouse_connected() const { return mouse_connected_.load(); }
+  bool keyboard_connected() const { return keyboard_connected_.load(); }
   bool wheel_active_recent() const {
     const ULONGLONG last = last_wheel_ms_.load();
     return last != 0 && GetTickCount64() - last < 120;
@@ -212,18 +213,24 @@ class native_gameinput {
         (info->supportedInput & GameInputKindMouse) != 0 ||
         (info->usage.page == 0x0001u && info->usage.id == 0x0002u) ||
         info->mouseInfo != nullptr;
+    const bool is_keyboard =
+        (info->supportedInput & GameInputKindKeyboard) != 0 ||
+        (info->usage.page == 0x0001u && info->usage.id == 0x0006u) ||
+        info->keyboardInfo != nullptr;
     const bool connected = (currentStatus & GameInputDeviceConnected) != 0;
     std::lock_guard<std::mutex> lock(self->dev_mu_);
-    auto& mice = self->mouse_devices_;
-    const auto it = std::find_if(mice.begin(), mice.end(), [&](const auto& ref) {
-      return ref.get() == device;
-    });
-    if (connected && is_mouse && it == mice.end() && mice.size() < 8) {
-      mice.emplace_back().copy_from(device);
-    } else if ((!connected || !is_mouse) && it != mice.end()) {
-      mice.erase(it);
-    }
-    self->mouse_connected_.store(!mice.empty());
+    const auto update_devices = [&](auto& devices, bool matches) {
+      const auto it = std::find_if(devices.begin(), devices.end(), [&](const auto& ref) {
+        return ref.get() == device;
+      });
+      if (connected && matches && it == devices.end() && devices.size() < 8)
+        devices.emplace_back().copy_from(device);
+      else if ((!connected || !matches) && it != devices.end())
+        devices.erase(it);
+      return !devices.empty();
+    };
+    self->mouse_connected_.store(update_devices(self->mouse_devices_, is_mouse));
+    self->keyboard_connected_.store(update_devices(self->keyboard_devices_, is_keyboard));
   }
 
   void probe_raw_report(IGameInputReading& reading, const char* tag) {
@@ -587,6 +594,7 @@ class native_gameinput {
   winrt::com_ptr<IGameInputReading> mouse_reading_;
   std::mutex dev_mu_;
   std::vector<winrt::com_ptr<IGameInputDevice>> mouse_devices_;
+  std::vector<winrt::com_ptr<IGameInputDevice>> keyboard_devices_;
   std::vector<uint64_t> logged_dev_sigs_;
   std::array<key, 256> keys_{};
   std::array<std::atomic<ULONGLONG>, 256> interceptor_last_ms_{};
@@ -627,6 +635,7 @@ class native_gameinput {
   std::atomic<ULONGLONG> last_mouse_ms_{0};
   std::atomic<ULONGLONG> last_wheel_ms_{0};
   std::atomic<bool> mouse_connected_{false};
+  std::atomic<bool> keyboard_connected_{false};
 };
 
 }  // namespace longan
