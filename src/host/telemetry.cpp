@@ -30,6 +30,7 @@
 #include <bcrypt.h>
 #include <direct.h>
 #include <io.h>
+#include <unknwn.h>
 #include <windows.h>
 #include <winrt/base.h>
 #include <winrt/Windows.ApplicationModel.h>
@@ -641,7 +642,8 @@ bool telemetry_send_feedback_async(const feedback_input& input, std::string& id)
         request.Content(HttpStringContent(winrt::to_hstring(json), UnicodeEncoding::Utf8,
                                           L"application/json"));
         auto operation = client.SendRequestAsync(request, HttpCompletionOption::ResponseHeadersRead);
-        if (operation.wait_for(std::chrono::seconds(15)) == AsyncStatus::Completed) {
+        if (operation.wait_for(std::chrono::seconds(15)) ==
+            winrt::Windows::Foundation::AsyncStatus::Completed) {
           const auto status = static_cast<int>(operation.GetResults().StatusCode());
           if (status == 201 || status == 200) result = feedback_status::sent;
           else if (status == 400 || status == 409 || status == 413 || status == 422)
