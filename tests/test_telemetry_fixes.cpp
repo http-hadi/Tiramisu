@@ -600,6 +600,8 @@ static void test_game_api_resolutions() {
       {"DSOUND.dll", "#10"},
       {"WINMM.dll", "PlaySoundA"},
       {"WINMM.dll", "mciSendStringA"},
+      {"WINMM.dll", "mciGetErrorStringA"},
+      {"WINMM.dll", "mciGetErrorStringW"},
       {"SHLWAPI.dll", "StrFormatKBSizeA"},
       {"WINSPOOL.DRV", "GetJobA"},
       {"IMM32.dll", "ImmIsUIMessageA"},
@@ -614,6 +616,17 @@ static void test_game_api_resolutions() {
     char lbl[128];
     snprintf(lbl, sizeof(lbl), "resolve %s!%s", ms.mod, ms.sym);
     check(trt_resolve_module(nullptr, ms.mod, ms.sym, 0) != nullptr, lbl);
+  }
+
+  // Regression: Undertale probes WINMM!mciGetErrorStringA at startup.
+  auto fn_mci_err = resolve_fn<u32(TRT_GUEST_ABI*)(u32, char*, u32)>("WINMM.dll", "mciGetErrorStringA");
+  check(fn_mci_err != nullptr, "mciGetErrorStringA resolves");
+  if (fn_mci_err) {
+    char ebuf[64] = {0};
+    check(fn_mci_err(261, ebuf, sizeof(ebuf)) == 1 && ebuf[0] != 0,
+          "mciGetErrorStringA(261) returns text");
+    check(fn_mci_err(9999, ebuf, sizeof(ebuf)) == 0,
+          "mciGetErrorStringA(unknown) returns FALSE");
   }
 
   // Functional round-trips: DDE, D3DXMatrixStack, D3DX RH projection, GDI+ HICON/palette

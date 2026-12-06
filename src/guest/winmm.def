@@ -29,5 +29,7 @@ EXPORTS
     joyReleaseCapture
     joyConfigChanged
     mciSendStringW
+    mciGetErrorStringA
+    mciGetErrorStringW
     GetProfileStringW
     PlaySoundW

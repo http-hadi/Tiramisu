@@ -390,6 +390,94 @@ u32 TRT_GUEST_ABI trt_mciSendStringA(const char* cmd, char* ret, u32 ret_len,
   }
   return r;
 }
+// ---- mciGetErrorStringA/W: Undertale (x86 GameMaker) probes this at
+// startup; without it the x86 lane stops with code 19. Real WinMM
+// semantics: TRUE + the code's text for a known MCIERR code, FALSE +
+// nothing written for an unknown code.
+static const char* mci_error_text(u32 err) {
+  switch (err) {
+    case 257: return "invalid device ID";
+    case 259: return "unrecognized keyword";
+    case 261: return "unrecognized command";
+    case 262: return "hardware error";
+    case 263: return "invalid device name";
+    case 264: return "out of memory";
+    case 265: return "device already open";
+    case 266: return "cannot load driver";
+    case 267: return "missing command string";
+    case 268: return "parameter overflow";
+    case 269: return "missing string argument";
+    case 270: return "bad integer";
+    case 271: return "parser internal error";
+    case 272: return "driver internal error";
+    case 273: return "missing parameter";
+    case 274: return "unsupported function";
+    case 275: return "file not found";
+    case 276: return "device not ready";
+    case 277: return "internal error";
+    case 278: return "driver error";
+    case 279: return "cannot use all";
+    case 280: return "multiple devices";
+    case 281: return "extension not found";
+    case 282: return "out of range";
+    case 283: return "flags not compatible";
+    case 286: return "file not saved";
+    case 287: return "device type required";
+    case 288: return "device locked";
+    case 289: return "duplicate alias";
+    case 290: return "bad constant";
+    case 291: return "must use shareable";
+    case 292: return "missing device name";
+    case 293: return "bad time format";
+    case 294: return "no closing quote";
+    case 295: return "duplicate flags";
+    case 296: return "invalid file";
+    case 297: return "null parameter block";
+    case 298: return "unnamed resource";
+    case 299: return "new requires alias";
+    case 300: return "notify on auto open";
+    case 301: return "no element allowed";
+    case 302: return "nonapplicable function";
+    case 303: return "illegal for auto open";
+    case 304: return "filename required";
+    case 305: return "extra characters";
+    case 306: return "device not installed";
+    case 307: return "get CD";
+    case 308: return "set CD";
+    case 309: return "set drive";
+    case 310: return "device length";
+    case 311: return "device ord length";
+    case 312: return "no integer";
+    case 320: return "wave output error";
+    case 321: return "wave input error";
+    case 322: return "wave sequencer error";
+    case 323: return "wave table synth error";
+    case 324: return "AVI video error";
+    case 325: return "cannot create window";
+    case 326: return "file read error";
+    case 327: return "file write error";
+    case 329: return "no device ID";
+    default: return nullptr;
+  }
+}
+
+u32 TRT_GUEST_ABI trt_mciGetErrorStringW(u32 err, u16* out, u32 out_len) {
+  const char* s = mci_error_text(err);
+  if (!s || !out || !out_len) return 0;
+  u32 i = 0;
+  for (; s[i] && i + 1 < out_len; ++i) out[i] = (u8)s[i];
+  out[i] = 0;
+  return 1;
+}
+
+u32 TRT_GUEST_ABI trt_mciGetErrorStringA(u32 err, char* out, u32 out_len) {
+  const char* s = mci_error_text(err);
+  if (!s || !out || !out_len) return 0;
+  u32 i = 0;
+  for (; s[i] && i + 1 < out_len; ++i) out[i] = s[i];
+  out[i] = 0;
+  return 1;
+}
 
 u32 TRT_GUEST_ABI trt_PlaySoundA(const char* name, void* mod, u32 flags) {
   if (!name || ((uintptr_t)name >> 16) == 0 || (flags & 0x0004u /*SND_MEMORY*/)) {
@@ -1009,6 +1097,8 @@ int trt_bridge_register_winmm(void) {
       {"joySetCapture", (void*)&trt_joySetCapture},
       {"joyReleaseCapture", (void*)&trt_joyReleaseCapture},
       {"joyConfigChanged", (void*)&trt_joyConfigChanged},
+      {"mciGetErrorStringA", (void*)&trt_mciGetErrorStringA},
+      {"mciGetErrorStringW", (void*)&trt_mciGetErrorStringW},
       {"mciSendStringW", (void*)&trt_mciSendStringW},
       {"mciSendStringA", (void*)&trt_mciSendStringA},
       {"mciSendCommandA", (void*)&trt_mciSendCommandA},
