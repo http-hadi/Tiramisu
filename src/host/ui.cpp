@@ -1079,6 +1079,25 @@ void draw_status_divider(float x, const nav_layout& nl) {
                   g_br_border, sc(1.0f));
 }
 
+void draw_keyboard_mouse_status(float x, float center_y, float width) {
+  const float unit = std::min(sc(1.0f), width / 47.0f);
+  const float stroke = 1.4f * unit;
+  const float top = center_y - 8.0f * unit;
+  stroke_rrect(x + unit, top, 28.0f * unit, 16.0f * unit, 2.5f * unit,
+               g_br_white, stroke);
+  for (int key = 0; key < 4; ++key) {
+    const float key_x = x + (5.0f + 5.5f * key) * unit;
+    fill_rrect(key_x, top + 4.2f * unit, 3.0f * unit, 2.0f * unit, unit, g_br_sub);
+  }
+  fill_rrect(x + 7.0f * unit, top + 9.4f * unit, 16.0f * unit, 2.0f * unit, unit, g_br_sub);
+
+  const float mouse_x = x + 34.0f * unit;
+  stroke_rrect(mouse_x, top - .5f * unit, 12.0f * unit, 17.0f * unit, 6.0f * unit,
+               g_br_white, stroke);
+  fill_rrect(mouse_x + 5.1f * unit, top + 3.0f * unit, 1.8f * unit, 4.3f * unit,
+             unit, g_br_sub);
+}
+
 void draw_controller_power(float x, float y, const controller_battery& battery) {
   const float unit = sc(1.0f);
   const float stroke = sc(1.4f);
@@ -1126,9 +1145,12 @@ void draw_dashboard_metrics(const nav_layout& nl) {
   const bool charging_only = pad && g_status_battery.charging && g_status_battery.percent < 0;
   text_out_line(g_f_small, input_x, label_y, right - input_x, sy(19.0f),
                 charging_only ? L"Charging" : pad ? L"PAD" : L"INPUT", g_br_dim);
+  if (g_status_input == dashboard_input::keyboard_mouse) {
+    draw_keyboard_mouse_status(input_x, value_y + sy(13.0f), right - input_x);
+    return;
+  }
   const wchar_t* input_value = L"\u2014";
   wchar_t percent[8]{};
-  if (g_status_input == dashboard_input::keyboard_mouse) input_value = L"KB+M";
   if (pad) {
     const auto& battery = g_status_battery;
     switch (battery.power) {
