@@ -103,3 +103,16 @@ The final runtime passed 42 OpenGL checks per run across 2,068 runs in 60.01 sec
 | Sonic Triple Trouble 16-bit | Capture the original guest exception now that crash reporting avoids the secondary host fault. |
 
 For any title that reaches gameplay, record the console model, build, time in gameplay, presented frames, peak process memory, and any interruption. Verify controls, audio, and save or reload where the title supports them.
+
+## Detection completeness (0.2.31.0)
+
+Records now also carry: progress (ordered milestones reached: device11,
+device9, first_frame, steam), last_events (the last 10 notable things the
+guest did: milestones, first stub/import/load failures, survived
+exceptions), exc_seen (exceptions the guest raised and survived, with
+counts - the road to the fatal one), peak_mem_mb (session peak, not just
+the value at death), presents (frames actually shown), and call counts
+on missing_apis entries ("name xN"). The receiver whitelist accepts all
+of it. A guest_exit code 127 record now shows how far the game got, what
+it touched last, and what it survived on the way - the next blocker is
+readable from the record instead of guessed.

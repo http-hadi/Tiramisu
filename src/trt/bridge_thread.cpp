@@ -2264,8 +2264,15 @@ static void log_worker_fault(void* ep_v) {
 
 static std::atomic<trt_guest_worker_fault_fn> g_guest_worker_fault_reporter{nullptr};
 
+extern "C" void trt_telemetry_exception(uint32_t code) __attribute__((weak));
+
 static int win_thread_seh_filter(void* ep) {
-  if (trt_dispatch_win32_exception(ep) == -1) return EXCEPTION_CONTINUE_EXECUTION;
+  if (trt_dispatch_win32_exception(ep) == -1) {
+    const auto* rec = static_cast<const EXCEPTION_POINTERS*>(ep);
+    if (rec && rec->ExceptionRecord && trt_telemetry_exception)
+      trt_telemetry_exception(rec->ExceptionRecord->ExceptionCode);
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
   const auto* exception = static_cast<const EXCEPTION_POINTERS*>(ep);
   const auto reporter = g_guest_worker_fault_reporter.load(std::memory_order_acquire);
   if (reporter && exception && exception->ExceptionRecord)

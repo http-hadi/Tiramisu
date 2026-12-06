@@ -714,6 +714,56 @@ int main() {
     CHECK(reloaded.telemetry_prompt_done && reloaded.crash_report,
           "settings_load restores telemetry_prompt_done and crash_report");
 
+    // ---- Detection completeness: progress / last events / survived
+    // exceptions / peak memory / presents / missing-API call counts ----
+    longan::telemetry_begin_session("C:\\Games\\DeepGame", "deep.exe");
+    longan::telemetry_mark_progress("device11");
+    longan::telemetry_mark_progress("first_frame");
+    longan::telemetry_mark_progress("device11");  // duplicate: recorded once
+    trt_telemetry_progress("steam");
+    trt_telemetry_exception(0xe06d7363u);
+    longan::telemetry_record_exception(0xe06d7363u);
+    longan::telemetry_record_exception(0x406d1388u);
+    longan::telemetry_record_missing_api("test.dll!Foo");
+    longan::telemetry_record_missing_api("test.dll!Foo");
+    longan::telemetry_record_failed_load("missing.dll");
+    const auto prog = longan::telemetry_session_progress();
+    CHECK(prog.size() == 3 && prog[0] == "device11" && prog[1] == "first_frame" &&
+              prog[2] == "steam",
+          "progress milestones ordered and deduplicated");
+    const auto excs = longan::telemetry_session_exc_seen();
+    CHECK(excs.size() == 2 && excs[0] == "0xe06d7363 x2" &&
+              excs[1] == "0x406d1388",
+          "survived-exception census counts repeats");
+    const auto evs = longan::telemetry_session_last_events();
+    CHECK(evs.size() == 7 && evs[0] == "ms:device11" &&
+              evs[1] == "ms:first_frame" && evs[2] == "ms:steam" &&
+              evs[3] == "exc:0xe06d7363" && evs[4] == "exc:0x406d1388" &&
+              evs[5] == "api:test.dll!Foo" && evs[6] == "loadfail:missing.dll",
+          "last-events ring narrates the session in order");
+    longan::telemetry_crash_input dci;
+    dci.fault_code = 0xc0000005;
+    dci.app_version = "0.2.6.1";
+    dci.console_family = "series_s";
+    dci.os_build = 26100;
+    dci.ts = 1796242929;
+    CHECK(longan::telemetry_record_crash(local_state, true, dci),
+          "deep crash record queued");
+    const auto dfiles = longan::telemetry_queue_files(local_state);
+    const std::string djson2 = dfiles.empty() ? std::string() : slurp(dfiles.back());
+    CHECK(djson2.find("\"progress\":[\"device11\",\"first_frame\",\"steam\"]") !=
+                  std::string::npos &&
+              djson2.find("\"exc_seen\":[\"0xe06d7363 x2\",\"0x406d1388\"]") !=
+                  std::string::npos &&
+              djson2.find("\"last_events\":[\"ms:device11\"") != std::string::npos &&
+              djson2.find("\"loadfail:missing.dll\"]") != std::string::npos &&
+              djson2.find("\"missing_apis\":[\"test.dll!Foo x2\"]") !=
+                  std::string::npos &&
+              djson2.find("\"peak_mem_mb\":") != std::string::npos &&
+              djson2.find("\"presents\":0") != std::string::npos,
+          "crash JSON carries progress, exc census, last events, counts, peak mem, presents");
+    longan::telemetry_purge_queue(local_state);
+
     const std::string djson = longan::dashboard_settings_json(reloaded);
     CHECK(djson.find("\"crash_report\":true") != std::string::npos,
           "dashboard_settings_json exports crash_report");

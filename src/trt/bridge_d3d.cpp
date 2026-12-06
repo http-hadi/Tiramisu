@@ -36,6 +36,7 @@ extern "C" int TRT_STDCALL trt_SetWindowPos(void* hwnd, void* after, i32 x, i32 
 extern "C" void** trt_enter_native_tls(void);
 extern "C" void trt_leave_native_tls(void** saved_guest);
 extern "C" void trt_telemetry_gfx_error(const char* err) __attribute__((weak));
+extern "C" void trt_telemetry_progress(const char* name) __attribute__((weak));
 extern "C" {
 const void* volatile g_trt_inflight_shader_ptr = nullptr;
 size_t volatile g_trt_inflight_shader_len = 0;
@@ -261,8 +262,10 @@ void record_present(u32 flags, int hr) {
     if (hr == 0) g_d3d11_visible_presents.fetch_add(1, std::memory_order_relaxed);
     g_d3d11_presents.fetch_add(1, std::memory_order_relaxed);
   }
-  if (hr == 0 && !g_sc_presented.exchange(true))
+  if (hr == 0 && !g_sc_presented.exchange(true)) {
     trt_core_log("d3d: guest presented its first frame");
+    if (trt_telemetry_progress) trt_telemetry_progress("first_frame");
+  }
 }
 
 struct fake_swapchain {
@@ -1951,7 +1954,12 @@ extern "C" int TRT_GUEST_ABI trt_D3D11CreateDevice(void* adapter, u32 driver_typ
 #endif
   if (out_context) *out_context = retain_com_object(g_hooks.context);
   if (out_level) *out_level = negotiated;
+  if (trt_telemetry_progress) trt_telemetry_progress("device11");
   return 0;  // S_OK
+}
+
+extern "C" u64 trt_telemetry_presents(void) {
+  return g_d3d11_visible_presents.load(std::memory_order_relaxed);
 }
 
 // D3D11CreateDeviceAndSwapChain(... , out_swapchain, out_device, out_level,

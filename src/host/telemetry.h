@@ -24,6 +24,9 @@ inline constexpr size_t k_telemetry_max_missing_apis = 64;
 inline constexpr size_t k_telemetry_max_missing_imports = 48;
 inline constexpr size_t k_telemetry_max_failed_loads = 16;
 inline constexpr size_t k_telemetry_max_gfx_errors = 24;
+inline constexpr size_t k_telemetry_max_progress = 16;
+inline constexpr size_t k_telemetry_max_last_events = 10;
+inline constexpr size_t k_telemetry_max_exc_seen = 12;
 inline constexpr size_t k_telemetry_max_backtrace = 16;
 inline constexpr size_t k_telemetry_max_settings_bytes = 512;
 
@@ -107,6 +110,19 @@ void telemetry_record_missing_import(const std::string& name);
 void telemetry_record_failed_load(const std::string& module_name);
 void telemetry_record_gfx_error(const std::string& error);
 void telemetry_record_gfx_counted_error(const std::string& key);
+// Detection completeness: how far the guest got (ordered milestones),
+// what it was doing last (short event ring), which exceptions it raised
+// and survived, and the session's peak memory. All anonymous, no paths.
+void telemetry_mark_progress(const std::string& milestone);
+void telemetry_note_event(const std::string& tag);
+void telemetry_record_exception(uint32_t code);
+std::vector<std::string> telemetry_session_progress(
+    size_t max_items = k_telemetry_max_progress);
+std::vector<std::string> telemetry_session_last_events(
+    size_t max_items = k_telemetry_max_last_events);
+std::vector<std::string> telemetry_session_exc_seen(
+    size_t max_items = k_telemetry_max_exc_seen);
+uint64_t telemetry_session_peak_mem_mb();
 std::vector<missing_api_hit> telemetry_session_missing_apis(
     size_t max_items = k_telemetry_max_missing_apis);
 std::vector<std::string> telemetry_session_missing_imports(
@@ -154,6 +170,8 @@ void telemetry_start_upload_async(const std::string& local_state);
 extern "C" {
 void trt_telemetry_gfx_error(const char* err);
 void trt_telemetry_gfx_shader_fail(void);
+void trt_telemetry_progress(const char* name);
+void trt_telemetry_exception(uint32_t code);
 }
 
 #endif

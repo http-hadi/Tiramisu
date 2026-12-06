@@ -1243,7 +1243,10 @@ struct guest_fault_snapshot {
 
 static int guest_seh_filter(EXCEPTION_POINTERS* ep, guest_fault_snapshot* fault) {
   if (!ep || !ep->ExceptionRecord) return EXCEPTION_EXECUTE_HANDLER;
-  if (trt_dispatch_win32_exception(ep) == -1) return EXCEPTION_CONTINUE_EXECUTION;
+  if (trt_dispatch_win32_exception(ep) == -1) {
+    longan::telemetry_record_exception(ep->ExceptionRecord->ExceptionCode);
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
   fault->record = *ep->ExceptionRecord;
   fault->has_record = true;
   if (ep->ContextRecord && fault->record.ExceptionCode != EXCEPTION_STACK_OVERFLOW) {

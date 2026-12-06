@@ -124,8 +124,10 @@ extern "C" {
 // ---- lifecycle ----
 
 // SteamAPI_Init() / SteamAPI_InitEx(ctx)
+extern "C" void trt_telemetry_progress(const char* name) __attribute__((weak));
 int TRT_GUEST_ABI trt_SteamAPI_Init(void) {
   g_initialized = 1;
+  if (trt_telemetry_progress) trt_telemetry_progress("steam");
   return 1;  // true: the auth layer is live
 }
 int TRT_GUEST_ABI trt_SteamAPI_InitEx(void* ctx) {

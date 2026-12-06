@@ -41,6 +41,7 @@
 #include <vector>
 
 extern "C" void trt_telemetry_gfx_shader_fail(void) __attribute__((weak));
+extern "C" void trt_telemetry_progress(const char* name) __attribute__((weak));
 
 namespace {
 
@@ -635,6 +636,7 @@ int d9_CreateDeviceImpl(u32 dev_type, u32 flags, void* pp, void** out_dev,
   trt_core_log(line);
   if (!out_dev || !pp) return D3DERR_INVALIDCALL_;
   if (!g_hooks.present) return D3DERR_NOTIMPL_;  // no host backend bound
+  if (trt_telemetry_progress) trt_telemetry_progress("device9");
   init_default_state();
   // D3DPRESENT_PARAMETERS: +0 BackBufferWidth, +4 Height
   u32* p = (u32*)pp;

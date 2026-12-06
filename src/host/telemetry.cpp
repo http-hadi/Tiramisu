@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <mutex>
 #include <random>
 #include <string>
@@ -44,6 +45,7 @@
 #endif
 
 extern "C" uint64_t trt_video_app_mem_mb(void);
+extern "C" uint64_t trt_telemetry_presents(void);
 
 namespace longan {
 namespace {
@@ -75,6 +77,11 @@ std::vector<std::string> g_session_failed_loads;
 std::unordered_set<std::string> g_session_failed_loads_seen;
 std::vector<gfx_error_entry> g_session_gfx_errors;
 std::unordered_map<std::string, size_t> g_session_gfx_errors_idx;
+std::vector<std::string> g_session_progress;
+std::unordered_set<std::string> g_session_progress_seen;
+std::deque<std::string> g_session_events;
+std::vector<std::pair<uint32_t, uint32_t>> g_session_exc;
+uint64_t g_session_peak_mem_mb = 0;
 std::atomic<uint32_t> g_session_launches{0};
 std::atomic<uint64_t> g_queue_seq{0};
 std::mutex g_io_mu;
@@ -285,6 +292,11 @@ struct telemetry_record_fields {
   std::vector<std::string> missing_imports;
   std::vector<std::string> failed_loads;
   std::vector<std::string> gfx_errors;
+  uint64_t peak_mem_mb = 0;
+  uint64_t presents = 0;
+  std::vector<std::string> progress;
+  std::vector<std::string> last_events;
+  std::vector<std::string> exc_seen;
   bool include_backtrace = false;
   std::vector<std::string> backtrace;
   uint32_t session_launches = 0;
@@ -354,6 +366,8 @@ std::string serialize_record_raw(const telemetry_record_fields& r) {
   json += ",\"engine\":\"";       json += json_escape(r.engine);       json += '"';
   json += ",\"session_secs\":";   json += std::to_string(r.session_secs);
   json += ",\"app_mem_mb\":";     json += std::to_string(r.app_mem_mb);
+  json += ",\"peak_mem_mb\":";    json += std::to_string(r.peak_mem_mb);
+  json += ",\"presents\":";       json += std::to_string(r.presents);
   json += ",\"settings\":\"";     json += json_escape(r.settings);     json += '"';
   json += ",\"fault_code\":\"";   json += json_escape(r.fault_code);   json += '"';
   json += ",\"fault_module\":\""; json += json_escape(r.fault_module); json += '"';
@@ -365,6 +379,9 @@ std::string serialize_record_raw(const telemetry_record_fields& r) {
   append_json_string_array(json, "missing_imports", r.missing_imports);
   append_json_string_array(json, "failed_loads", r.failed_loads);
   append_json_string_array(json, "gfx_errors", r.gfx_errors);
+  append_json_string_array(json, "progress", r.progress);
+  append_json_string_array(json, "last_events", r.last_events);
+  append_json_string_array(json, "exc_seen", r.exc_seen);
   if (r.include_backtrace) {
     append_json_string_array(json, "backtrace", r.backtrace);
   }
@@ -390,8 +407,32 @@ std::string serialize_record_capped(telemetry_record_fields r) {
   if (r.backtrace.size() > k_telemetry_max_backtrace) {
     r.backtrace.resize(k_telemetry_max_backtrace);
   }
+  if (r.progress.size() > k_telemetry_max_progress) {
+    r.progress.resize(k_telemetry_max_progress);
+  }
+  if (r.last_events.size() > k_telemetry_max_last_events) {
+    r.last_events.resize(k_telemetry_max_last_events);
+  }
+  if (r.exc_seen.size() > k_telemetry_max_exc_seen) {
+    r.exc_seen.resize(k_telemetry_max_exc_seen);
+  }
   r.settings = clamp_settings_snapshot(r.settings);
   std::string json = serialize_record_raw(r);
+  // The completeness fields are the most expendable: they shrink first so
+  // the established drop order (missing_apis, failed_loads, backtrace,
+  // missing_imports, gfx_errors) is preserved for oversized records.
+  while (json.size() > k_telemetry_max_record_bytes && !r.last_events.empty()) {
+    r.last_events.erase(r.last_events.begin());
+    json = serialize_record_raw(r);
+  }
+  while (json.size() > k_telemetry_max_record_bytes && !r.exc_seen.empty()) {
+    r.exc_seen.pop_back();
+    json = serialize_record_raw(r);
+  }
+  while (json.size() > k_telemetry_max_record_bytes && !r.progress.empty()) {
+    r.progress.pop_back();
+    json = serialize_record_raw(r);
+  }
   while (json.size() > k_telemetry_max_record_bytes && !r.missing_apis.empty()) {
     r.missing_apis.pop_back();
     json = serialize_record_raw(r);
@@ -623,6 +664,11 @@ void telemetry_begin_session(const std::string& game, const std::string& exe) {
   g_session_failed_loads_seen.clear();
   g_session_gfx_errors.clear();
   g_session_gfx_errors_idx.clear();
+  g_session_progress.clear();
+  g_session_progress_seen.clear();
+  g_session_events.clear();
+  g_session_exc.clear();
+  g_session_peak_mem_mb = 0;
 }
 
 void telemetry_set_session_exe(const std::string& exe) {
@@ -719,6 +765,81 @@ std::string telemetry_settings_snapshot(const host_settings& s) {
   return out;
 }
 
+// Caller must hold g_session_mu. Keeps the last ~64 distinct-in-a-row
+// notable events; records ship only the tail (k_telemetry_max_last_events).
+void note_event_locked(const std::string& tag) {
+  const std::string clean = sanitize_api_name(tag);
+  if (clean.empty()) return;
+  if (!g_session_events.empty() && g_session_events.back() == clean) return;
+  g_session_events.push_back(clean);
+  while (g_session_events.size() > 64) g_session_events.pop_front();
+}
+
+void telemetry_note_event(const std::string& tag) {
+  std::lock_guard<std::mutex> lk(g_session_mu);
+  note_event_locked(tag);
+}
+
+void telemetry_mark_progress(const std::string& milestone) {
+  const std::string clean = sanitize_api_name(milestone);
+  if (clean.empty()) return;
+  std::lock_guard<std::mutex> lk(g_session_mu);
+  if (!g_session_progress_seen.insert(clean).second) return;
+  if (g_session_progress.size() < 64) g_session_progress.push_back(clean);
+  note_event_locked("ms:" + clean);
+}
+
+void telemetry_record_exception(uint32_t code) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "0x%08x", static_cast<unsigned>(code));
+  std::lock_guard<std::mutex> lk(g_session_mu);
+  for (auto& kv : g_session_exc) {
+    if (kv.first == code) {
+      ++kv.second;
+      return;
+    }
+  }
+  if (g_session_exc.size() < 64) {
+    g_session_exc.push_back({code, 1});
+    note_event_locked(std::string("exc:") + buf);
+  }
+}
+
+std::vector<std::string> telemetry_session_progress(size_t max_items) {
+  std::lock_guard<std::mutex> lk(g_session_mu);
+  const size_t n = std::min(max_items, g_session_progress.size());
+  return std::vector<std::string>(g_session_progress.begin(),
+                                  g_session_progress.begin() + n);
+}
+
+std::vector<std::string> telemetry_session_last_events(size_t max_items) {
+  std::lock_guard<std::mutex> lk(g_session_mu);
+  const size_t n = std::min(max_items, g_session_events.size());
+  return std::vector<std::string>(g_session_events.end() - n,
+                                  g_session_events.end());
+}
+
+std::vector<std::string> telemetry_session_exc_seen(size_t max_items) {
+  std::lock_guard<std::mutex> lk(g_session_mu);
+  std::vector<std::string> out;
+  for (const auto& kv : g_session_exc) {
+    if (out.size() >= max_items) break;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "0x%08x", static_cast<unsigned>(kv.first));
+    std::string entry(buf);
+    if (kv.second > 1) entry += " x" + std::to_string(kv.second);
+    out.push_back(entry);
+  }
+  return out;
+}
+
+uint64_t telemetry_session_peak_mem_mb() {
+  const uint64_t now = trt_video_app_mem_mb();
+  std::lock_guard<std::mutex> lk(g_session_mu);
+  if (now > g_session_peak_mem_mb) g_session_peak_mem_mb = now;
+  return g_session_peak_mem_mb;
+}
+
 void telemetry_record_missing_api(const std::string& name) {
   const std::string clean = sanitize_api_name(name);
   if (clean.empty()) return;
@@ -727,7 +848,8 @@ void telemetry_record_missing_api(const std::string& name) {
       g_session_missing_apis.find(clean) == g_session_missing_apis.end()) {
     return;
   }
-  ++g_session_missing_apis[clean];
+  const uint32_t count = ++g_session_missing_apis[clean];
+  if (count == 1) note_event_locked("api:" + clean);
 }
 
 void telemetry_record_missing_import(const std::string& name) {
@@ -739,6 +861,7 @@ void telemetry_record_missing_import(const std::string& name) {
     return;
   }
   g_session_missing_imports.push_back(clean);
+  note_event_locked("imp:" + clean);
 }
 
 void telemetry_record_failed_load(const std::string& module_name) {
@@ -750,6 +873,7 @@ void telemetry_record_failed_load(const std::string& module_name) {
     return;
   }
   g_session_failed_loads.push_back(clean);
+  note_event_locked("loadfail:" + clean);
 }
 
 void telemetry_record_gfx_error(const std::string& error) {
@@ -762,6 +886,7 @@ void telemetry_record_gfx_error(const std::string& error) {
   if (g_session_gfx_errors.size() >= 256) return;
   g_session_gfx_errors_idx.emplace(clean, g_session_gfx_errors.size());
   g_session_gfx_errors.push_back({clean, false, 1});
+  note_event_locked("gfx:" + clean);
 }
 
 void telemetry_record_gfx_counted_error(const std::string& key) {
@@ -782,6 +907,15 @@ void telemetry_record_gfx_counted_error(const std::string& key) {
 
 void telemetry_observe_log(const char* line) {
   if (!line) return;
+  // Once per session-second, fold the live memory counter into the peak.
+  {
+    static std::atomic<int64_t> last_sample{-1};
+    const int64_t el = telemetry_session_elapsed_secs();
+    if (el >= 0 && el != last_sample.load(std::memory_order_relaxed)) {
+      last_sample.store(el, std::memory_order_relaxed);
+      (void)telemetry_session_peak_mem_mb();
+    }
+  }
 
   std::string_view sv(line);
   if (!sv.empty() && sv.front() == '[') {
@@ -1107,10 +1241,19 @@ bool telemetry_record_crash(const std::string& local_state, bool opted_in,
 
     const auto hits = telemetry_session_missing_apis(k_telemetry_max_missing_apis);
     r.missing_apis.reserve(hits.size());
-    for (const auto& h : hits) r.missing_apis.push_back(h.name);
+    for (const auto& h : hits) {
+      r.missing_apis.push_back(
+          h.count > 1 ? h.name + " x" + std::to_string(h.count) : h.name);
+    }
     r.missing_imports = telemetry_session_missing_imports(k_telemetry_max_missing_imports);
     r.failed_loads = telemetry_session_failed_loads(k_telemetry_max_failed_loads);
     r.gfx_errors = telemetry_session_gfx_errors(k_telemetry_max_gfx_errors);
+    r.progress = telemetry_session_progress();
+    r.last_events = telemetry_session_last_events();
+    r.exc_seen = telemetry_session_exc_seen();
+    r.peak_mem_mb = telemetry_session_peak_mem_mb();
+    if (r.peak_mem_mb < r.app_mem_mb) r.peak_mem_mb = r.app_mem_mb;
+    r.presents = trt_telemetry_presents();
     r.include_backtrace = true;
     r.backtrace.reserve(std::min(in.backtrace.size(), k_telemetry_max_backtrace));
     for (const auto& raw_frame : in.backtrace) {
@@ -1172,10 +1315,19 @@ bool telemetry_record_launch(const std::string& local_state, bool opted_in,
 
     const auto hits = telemetry_session_missing_apis(k_telemetry_max_missing_apis);
     r.missing_apis.reserve(hits.size());
-    for (const auto& h : hits) r.missing_apis.push_back(h.name);
+    for (const auto& h : hits) {
+      r.missing_apis.push_back(
+          h.count > 1 ? h.name + " x" + std::to_string(h.count) : h.name);
+    }
     r.missing_imports = telemetry_session_missing_imports(k_telemetry_max_missing_imports);
     r.failed_loads = telemetry_session_failed_loads(k_telemetry_max_failed_loads);
     r.gfx_errors = telemetry_session_gfx_errors(k_telemetry_max_gfx_errors);
+    r.progress = telemetry_session_progress();
+    r.last_events = telemetry_session_last_events();
+    r.exc_seen = telemetry_session_exc_seen();
+    r.peak_mem_mb = telemetry_session_peak_mem_mb();
+    if (r.peak_mem_mb < r.app_mem_mb) r.peak_mem_mb = r.app_mem_mb;
+    r.presents = trt_telemetry_presents();
     r.session_launches = telemetry_session_launches();
     r.ts = in.ts ? in.ts : static_cast<int64_t>(std::time(nullptr));
 
@@ -1281,5 +1433,13 @@ void trt_telemetry_gfx_error(const char* err) {
 
 void trt_telemetry_gfx_shader_fail(void) {
   longan::telemetry_record_gfx_counted_error("shader_fail");
+}
+
+void trt_telemetry_progress(const char* name) {
+  if (name) longan::telemetry_mark_progress(name);
+}
+
+void trt_telemetry_exception(uint32_t code) {
+  longan::telemetry_record_exception(code);
 }
 }
