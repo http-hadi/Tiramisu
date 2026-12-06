@@ -57,6 +57,8 @@ GL_GLEXT = os.path.join(ROOT, "third_party", "gl4es", "include", "GL", "glext.h"
 # identical surface, so one spec answers for every variant in its family.
 SPEC_FOR_MODULE = {
     "advapi32": "advapi32",
+    "avicap32": "avicap32",
+    "avifil32": "avifil32",
     "avrt": "avrt",
     "bcrypt": "bcrypt",
     "comctl32": "comctl32",

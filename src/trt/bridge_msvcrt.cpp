@@ -3267,6 +3267,47 @@ const trt_named_fn k_msvcrt_fns[] = {
 }  // namespace
 
 extern "C" void trt_set_ucrt_open_osfhandle(void* fn);
+// ---- VC10 / VCRuntime tails (telemetry 2026-12-06) -----------------------
+// Slay the Spire's jvm.dll binds msvcr100's C++ surface: operator delete is
+// the allocator family (freed with crt_free), terminate() goes through the
+// abort path, and the RTTI-name cache cleaner + debugger hook are no-ops
+// by design. VCRuntime gains the purecall/unexpected handler slots (real
+// store-and-return-previous semantics) and __intrinsic_setjmp, which is
+// crt__setjmp under its intrinsic name (same (env, frame) signature).
+static void TRT_GUEST_ABI crt_vc10_terminate(void) {
+  trt_core_log("msvcr100: terminate() invoked");
+  crt_abort();
+}
+
+static void TRT_GUEST_ABI crt__wassert(const u16* expr, const u16* file,
+                                       u32 line) {
+  char e[128], f[128];
+  u32 i = 0;
+  if (expr)
+    for (; i < 127 && expr[i]; ++i) e[i] = (char)(expr[i] & 0x7F);
+  e[i] = 0;
+  i = 0;
+  if (file)
+    for (; i < 127 && file[i]; ++i) f[i] = (char)(file[i] & 0x7F);
+  f[i] = 0;
+  crt__assert(e, f, line);
+}
+
+static void TRT_GUEST_ABI crt_noop_ptr(const void*) {}
+static void TRT_GUEST_ABI crt_debugger_hook(i32) {}
+
+static void* g_purecall_handler = nullptr;
+static void* g_unexpected_handler = nullptr;
+static void* TRT_GUEST_ABI crt_set_purecall_handler(void* h) {
+  void* prev = g_purecall_handler;
+  g_purecall_handler = h;
+  return prev;
+}
+static void* TRT_GUEST_ABI crt_set_unexpected_handler(void* h) {
+  void* prev = g_unexpected_handler;
+  g_unexpected_handler = h;
+  return prev;
+}
 
 extern "C" int trt_bridge_register_msvcrt(void) {
   trt_set_ucrt_open_osfhandle((void*)&trt_ucrt_open_osfhandle);
@@ -3288,6 +3329,11 @@ extern "C" int trt_bridge_register_msvcrt(void) {
       {"_unlock", (void*)&crt_unlock},
       {"_getpid", (void*)&crt__getpid}, {"_initterm", (void*)&crt__initterm},
       {"_initterm_e", (void*)&crt__initterm_e}, {"_vsnprintf", (void*)&crt_vc10_vsnprintf},
+      {"??3@YAXPEAX@Z", (void*)&crt_free},
+      {"?terminate@@YAXXZ", (void*)&crt_vc10_terminate},
+      {"_wassert", (void*)&crt__wassert},
+      {"__clean_type_info_names_internal", (void*)&crt_noop_ptr},
+      {"__crt_debugger_hook", (void*)&crt_debugger_hook},
   };
   trt_module_register("msvcr100.dll", TRT_ROUTE_BUILTIN, k_vc10_fns,
                       (int)(sizeof(k_vc10_fns) / sizeof(k_vc10_fns[0])));
@@ -3338,6 +3384,9 @@ extern "C" int trt_bridge_register_vcruntime_fallback(void) {
       {"_setjmp", (void*)&crt__setjmp},
       {"longjmp", (void*)&crt_longjmp},
       {"_purecall", (void*)&crt__purecall},
+      {"__intrinsic_setjmp", (void*)&crt__setjmp},
+      {"_set_purecall_handler", (void*)&crt_set_purecall_handler},
+      {"set_unexpected", (void*)&crt_set_unexpected_handler},
       {"__std_type_info_compare", (void*)&crt___std_type_info_compare},
       {"__std_type_info_destroy_list", (void*)&crt___std_type_info_destroy_list},
       {"_CxxThrowException", (void*)&crt__CxxThrowException},

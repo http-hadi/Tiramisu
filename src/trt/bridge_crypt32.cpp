@@ -1017,11 +1017,206 @@ void* TRT_GUEST_ABI crypt_CertDuplicateCertificateContext(void* pCertContext) {
   return pCertContext;
 }
 
+// ---- CryptEncodeObject ---------------------------------------------------
+// Telemetry (Master Key): CryptEncodeObject fell through to the OS. The
+// struct types games actually encode are the two name forms below; both
+// get real DER output. Anything else fails with ERROR_INVALID_PARAMETER,
+// the API's own answer for an unknown struct type.
+struct crypt32_blob {
+  u32 cb;
+  u8* pb;
+};
+struct crypt32_rdn_attr {
+  const char* oid;
+  u32 value_type;
+  crypt32_blob value;
+};
+struct crypt32_rdn {
+  u32 count;
+  crypt32_rdn_attr* attrs;
+};
+struct crypt32_name_info {
+  u32 count;
+  crypt32_rdn* rdns;
+};
+struct crypt32_name_value {
+  u32 value_type;
+  crypt32_blob value;
+};
+
+struct der_buf {
+  u8 data[8192];
+  u32 len = 0;
+  bool ok = true;
+  void put(u8 b) {
+    if (len < sizeof(data)) data[len++] = b;
+    else ok = false;
+  }
+  void putn(const u8* p, u32 n) {
+    for (u32 i = 0; i < n; ++i) put(p[i]);
+  }
+};
+static void der_len(der_buf& b, u32 n) {
+  if (n < 0x80) {
+    b.put((u8)n);
+  } else if (n < 256) {
+    b.put(0x81);
+    b.put((u8)n);
+  } else {
+    b.put(0x82);
+    b.put((u8)(n >> 8));
+    b.put((u8)n);
+  }
+}
+static void der_oid(der_buf& out, const char* oid) {
+  // Parse "a.b.c..." — content bytes only; caller writes tag + length.
+  u32 arcs[16];
+  u32 na = 0;
+  const char* p = oid;
+  while (*p && na < 16) {
+    u32 v = 0;
+    bool any = false;
+    while (*p >= '0' && *p <= '9') {
+      v = v * 10 + (u32)(*p - '0');
+      ++p;
+      any = true;
+    }
+    if (!any) break;
+    arcs[na++] = v;
+    if (*p == '.') ++p;
+  }
+  if (na < 2) {
+    out.ok = false;
+    return;
+  }
+  out.put((u8)(arcs[0] * 40 + arcs[1]));
+  for (u32 i = 2; i < na; ++i) {
+    u32 v = arcs[i];
+    u8 tmp[5];
+    int n = 0;
+    do {
+      tmp[n++] = (u8)(v & 0x7F);
+      v >>= 7;
+    } while (v);
+    for (int k = n - 1; k >= 0; --k)
+      out.put((u8)(tmp[k] | (k != 0 ? 0x80 : 0)));
+  }
+}
+// Append one RDN attribute value (tag + length + content) to out.
+// value_type is CERT_RDN_* (flags live above bit 15 and are masked off).
+static void der_rdn_value(der_buf& out, u32 value_type, const u8* blob,
+                          u32 blob_len) {
+  const u32 t = value_type & 0xFFu;
+  if (t == 0 || t == 1) {  // ANY_TYPE / ENCODED_BLOB: already DER
+    out.putn(blob, blob_len);
+    return;
+  }
+  u8 tag = 0;
+  switch (t) {
+    case 2: tag = 0x04; break;   // OCTET_STRING
+    case 3: tag = 0x12; break;   // NUMERIC_STRING
+    case 4: tag = 0x13; break;   // PRINTABLE_STRING
+    case 5: tag = 0x14; break;   // TELETEX_STRING
+    case 6: tag = 0x15; break;   // VIDEOTEX_STRING
+    case 7: tag = 0x16; break;   // IA5_STRING
+    case 8: tag = 0x19; break;   // GRAPHIC_STRING
+    case 9: tag = 0x1A; break;   // VISIBLE_STRING
+    case 10: tag = 0x1B; break;  // GENERAL_STRING
+    case 11: tag = 0x1C; break;  // UNIVERSAL_STRING
+    case 13: tag = 0x1E; break;  // UNICODE_STRING -> BMPString
+    case 14: tag = 0x0C; break;  // UTF8_STRING
+    default: out.ok = false; return;
+  }
+  out.put(tag);
+  if (t == 13) {
+    // Blob is UTF-16LE (a trailing NUL pair is not part of the value);
+    // BMPString is the same code units big-endian.
+    u32 n = blob_len / 2;
+    if (n > 0 && blob[blob_len - 1] == 0 && blob[blob_len - 2] == 0) --n;
+    der_len(out, n * 2);
+    for (u32 i = 0; i < n; ++i) {
+      out.put(blob[i * 2 + 1]);
+      out.put(blob[i * 2]);
+    }
+    return;
+  }
+  der_len(out, blob_len);
+  out.putn(blob, blob_len);
+}
+static bool der_encode_name(const crypt32_name_info* info, der_buf& out) {
+  // Encode each RDN into its own buffer, then wrap: Name is a SEQUENCE OF
+  // SET OF SEQUENCE { OID, value }.
+  der_buf rdns;
+  for (u32 r = 0; r < info->count; ++r) {
+    der_buf set_body;
+    for (u32 a = 0; a < info->rdns[r].count; ++a) {
+      const crypt32_rdn_attr& at = info->rdns[r].attrs[a];
+      der_buf atv;
+      der_buf oid_body;
+      der_oid(oid_body, at.oid ? at.oid : "");
+      atv.put(0x06);
+      der_len(atv, oid_body.len);
+      atv.putn(oid_body.data, oid_body.len);
+      der_rdn_value(atv, at.value_type, at.value.pb, at.value.cb);
+      if (!atv.ok || !oid_body.ok) return false;
+      set_body.put(0x30);
+      der_len(set_body, atv.len);
+      set_body.putn(atv.data, atv.len);
+    }
+    if (!set_body.ok) return false;
+    rdns.put(0x31);
+    der_len(rdns, set_body.len);
+    rdns.putn(set_body.data, set_body.len);
+  }
+  if (!rdns.ok) return false;
+  out.put(0x30);
+  der_len(out, rdns.len);
+  out.putn(rdns.data, rdns.len);
+  return out.ok;
+}
+
+int TRT_GUEST_ABI crypt_CryptEncodeObject(u32 encoding, const char* struct_type,
+                                          const void* pv, u8* out,
+                                          u32* out_len) {
+  (void)encoding;
+  if (!out_len || !pv) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  const uintptr_t id = (uintptr_t)struct_type;
+  der_buf enc;
+  bool done = false;
+  if (id == 7) {  // X509_NAME
+    done = der_encode_name((const crypt32_name_info*)pv, enc);
+  } else {
+    // Everything else (X509_PUBLIC_KEY_INFO and the rest) belongs to the
+    // shipped encoder.
+    return trt_CryptEncodeObject(encoding, struct_type, pv, out, out_len);
+  }
+  if (!done) {
+    trt_SetLastError(87);  // unknown struct type / unsupported value type
+    return 0;
+  }
+  if (!out) {
+    *out_len = enc.len;
+    return 1;
+  }
+  if (*out_len < enc.len) {
+    *out_len = enc.len;
+    trt_SetLastError(234);  // ERROR_MORE_DATA
+    return 0;
+  }
+  memcpy(out, enc.data, enc.len);
+  *out_len = enc.len;
+  return 1;
+}
+
 int trt_bridge_register_crypt32(void) {
   static const trt_named_fn k_fns[] = {
       {"CertOpenSystemStoreW", (void*)&crypt_CertOpenSystemStoreW},
       {"CertOpenSystemStoreA", (void*)&crypt_CertOpenSystemStoreA},
       {"CertOpenStore", (void*)&crypt_CertOpenStore},
+      {"CryptEncodeObject", (void*)&crypt_CryptEncodeObject},
       {"CertCloseStore", (void*)&crypt_CertCloseStore},
       {"CertAddEncodedCertificateToStore",
        (void*)&crypt_CertAddEncodedCertificateToStore},
@@ -1038,7 +1233,6 @@ int trt_bridge_register_crypt32(void) {
       {"CertGetCertificateContextProperty",
        (void*)&crypt_CertGetCertificateContextProperty},
       {"CryptBinaryToStringA", (void*)&crypt_CryptBinaryToStringA},
-      {"CryptEncodeObject", (void*)&trt_CryptEncodeObject},
   };
   trt_module_register("crypt32.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));

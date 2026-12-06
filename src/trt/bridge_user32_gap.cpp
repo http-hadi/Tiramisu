@@ -2473,6 +2473,45 @@ int TRT_STDCALL trt_GetMenuItemInfoW(void* hMenu, u32 item, int fByPosition,
   return 0;
 }
 
+int TRT_STDCALL trt_GetMenuItemInfoA(void* hMenu, u32 item, int fByPosition,
+                                     void* lpmii) {
+  (void)hMenu; (void)item; (void)fByPosition; (void)lpmii;
+  trt_SetLastError(1456);  // ERROR_MENU_ITEM_NOT_FOUND (menus hold no items)
+  return 0;
+}
+
+int TRT_STDCALL trt_SetMenuItemInfoA(void* hmenu, u32 item, int fByPos,
+                                     const void* lpmii) {
+  (void)hmenu; (void)item; (void)fByPos; (void)lpmii;
+  return 1;
+}
+
+int TRT_STDCALL trt_GetMenuItemCount(void* hMenu) {
+  // Bridge menus are inert handles (CreateMenu / CreatePopupMenu) with no
+  // tracked items; anything else is not a menu we issued.
+  if (hMenu == (void*)(uintptr_t)0x00080001ULL ||
+      hMenu == (void*)(uintptr_t)0x00080002ULL)
+    return 0;
+  return -1;
+}
+
+void* TRT_STDCALL trt_LoadMenuA(void* hInst, const char* name) {
+  (void)hInst; (void)name;
+  return nullptr;  // no resource-menu loader on the console
+}
+
+void* TRT_STDCALL trt_LoadMenuW(void* hInst, const u16* name) {
+  (void)hInst; (void)name;
+  return nullptr;
+}
+
+static int g_swap_mouse_buttons = 0;
+int TRT_STDCALL trt_SwapMouseButton(int swap) {
+  const int prev = g_swap_mouse_buttons;
+  g_swap_mouse_buttons = swap ? 1 : 0;
+  return prev;
+}
+
 int TRT_STDCALL trt_DeleteMenu(void* hMenu, u32 uPosition, u32 uFlags) {
   (void)uPosition; (void)uFlags;
   return hMenu ? 1 : 0;
@@ -2913,9 +2952,14 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"DestroyMenu", (void*)&trt_DestroyMenu},
   {"AppendMenuW", (void*)&trt_AppendMenuW},
   {"AppendMenuA", (void*)&trt_AppendMenuA},
+  {"GetMenuItemCount", (void*)&trt_GetMenuItemCount},
+  {"LoadMenuA", (void*)&trt_LoadMenuA},
+  {"LoadMenuW", (void*)&trt_LoadMenuW},
+  {"SwapMouseButton", (void*)&trt_SwapMouseButton},
   {"InsertMenuItemW", (void*)&trt_InsertMenuItemW},
   {"InsertMenuItemA", (void*)&trt_InsertMenuItemA},
   {"SetMenuItemInfoW", (void*)&trt_SetMenuItemInfoW},
+  {"SetMenuItemInfoA", (void*)&trt_SetMenuItemInfoA},
   {"TrackPopupMenu", (void*)&trt_TrackPopupMenu},
   {"TrackPopupMenuEx", (void*)&trt_TrackPopupMenuEx},
   {"GetSubMenu", (void*)&trt_GetSubMenu},
@@ -3050,6 +3094,7 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"CreateDialogParamA", (void*)&trt_CreateDialogParamA},
   {"InsertMenuW", (void*)&trt_InsertMenuW},
   {"GetMenuItemInfoW", (void*)&trt_GetMenuItemInfoW},
+  {"GetMenuItemInfoA", (void*)&trt_GetMenuItemInfoA},
   {"DeleteMenu", (void*)&trt_DeleteMenu},
   {"GetClipboardFormatNameA", (void*)&trt_GetClipboardFormatNameA},
   {"ChangeWindowMessageFilter", (void*)&trt_ChangeWindowMessageFilter},

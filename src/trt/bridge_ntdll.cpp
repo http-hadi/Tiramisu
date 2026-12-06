@@ -5,6 +5,8 @@
 #include "bridge_ntdll.h"
 #include "images.h"
 #include "thunk.h"
+#include "images.h"
+#include "pe_exports.h"
 
 #include <mutex>
 #include <new>
@@ -1334,10 +1336,10 @@ int trt_bridge_register_ntdll(void) {
       {"RtlUnwindEx", (void*)&trt_RtlUnwindEx},
       {"RtlNtStatusToDosError", (void*)&nt_RtlNtStatusToDosError},
       {"RtlGetVersion", (void*)&nt_RtlGetVersion},
+      {"LdrGetProcedureAddress", (void*)&nt_LdrGetProcedureAddress},
       {"wine_get_version", (void*)&nt_wine_get_version},
       {"RtlVerifyVersionInfo", (void*)&nt_RtlVerifyVersionInfo},
       {"RtlGetDeviceFamilyInfoEnum", (void*)&nt_RtlGetDeviceFamilyInfoEnum},
-      {"LdrGetProcedureAddress", (void*)&nt_LdrGetProcedureAddress},
       {"RtlInitAnsiString", (void*)&nt_RtlInitAnsiString},
       {"RtlInitUnicodeString", (void*)&nt_RtlInitUnicodeString},
       {"RtlAnsiStringToUnicodeString", (void*)&nt_RtlAnsiStringToUnicodeString},

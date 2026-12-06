@@ -207,6 +207,7 @@ int trt_bridge_register_comctl(void) {
       {"ImageList_GetIconSize", (void*)&trt_ImageList_GetIconSize},
       {"InitCommonControls", (void*)&trt_InitCommonControls},
       {"InitCommonControlsEx", (void*)&trt_InitCommonControlsEx},
+      {"#17", (void*)&trt_InitCommonControls},  // ordinal form of InitCommonControls
       // OrTMM imports COMCTL32 ordinal 380 = InitCommonControlsEx on x64
       // (checked: llvm-objdump shows a bare hint/ord 380 in its COMCTL32
       // import table). The loader passes ordinal-only imports here with

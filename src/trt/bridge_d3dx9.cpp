@@ -985,6 +985,165 @@ static int TRT_GUEST_ABI dx9_stub_e_notimpl() { return E_NOTIMPL_DX; }
 // with. Returns S_OK so loaders that filter after upload proceed.
 static int TRT_GUEST_ABI dx_FilterTexture(void*, void*, u32, u32) { return 0; }
 
+// ---- D3DX9 gap set (telemetry: d3dx9_29 importers) -----------------------
+// The five math functions are the standard D3DX formulas; DeclaratorFromFVF
+// is the documented FVF -> vertex-element expansion; DisassembleShader has
+// no disassembler behind it and fails with E_FAIL, its own error.
+void TRT_GUEST_ABI dx_MatrixLookAtRH(mat4 out, const vec4 eye, const vec4 at,
+                                     const vec4 up) {
+  float zx = eye[0] - at[0], zy = eye[1] - at[1], zz = eye[2] - at[2];
+  const float zl = sqrtf(zx * zx + zy * zy + zz * zz);
+  if (zl > 0.0f) { zx /= zl; zy /= zl; zz /= zl; }
+  float xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz,
+        xz = up[0] * zy - up[1] * zx;
+  const float xl = sqrtf(xx * xx + xy * xy + xz * xz);
+  if (xl > 0.0f) { xx /= xl; xy /= xl; xz /= xl; }
+  const float yx = zy * xz - zz * xy, yy = zz * xx - zx * xz,
+              yz = zx * xy - zy * xx;
+  mat_identity(out);
+  out[0] = xx; out[1] = yx; out[2] = zx;
+  out[4] = xy; out[5] = yy; out[6] = zy;
+  out[8] = xz; out[9] = yz; out[10] = zz;
+  out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+}
+
+void TRT_GUEST_ABI dx_MatrixRotationAxis(mat4 out, const vec4 v, float angle) {
+  float x = v[0], y = v[1], z = v[2];
+  const float l = sqrtf(x * x + y * y + z * z);
+  if (l > 0.0f) { x /= l; y /= l; z /= l; }
+  const float c = cosf(angle), s = sinf(angle), t = 1.0f - c;
+  mat_identity(out);
+  out[0] = t * x * x + c;     out[1] = t * x * y + s * z; out[2] = t * x * z - s * y;
+  out[4] = t * x * y - s * z; out[5] = t * y * y + c;     out[6] = t * y * z + s * x;
+  out[8] = t * x * z + s * y; out[9] = t * y * z - s * x; out[10] = t * z * z + c;
+}
+
+void TRT_GUEST_ABI dx_MatrixTransformation2D(mat4 out, const vec4 sc,
+                                             float srot, const vec4 scaling,
+                                             const vec4 rc, float rot,
+                                             const vec4 trans) {
+  const float scx = sc ? sc[0] : 0.0f, scy = sc ? sc[1] : 0.0f;
+  const float sx = scaling ? scaling[0] : 1.0f,
+              sy = scaling ? scaling[1] : 1.0f;
+  const float rcx = rc ? rc[0] : 0.0f, rcy = rc ? rc[1] : 0.0f;
+  const float tx = trans ? trans[0] : 0.0f, ty = trans ? trans[1] : 0.0f;
+  mat4 acc, tmp;
+  dx_MatrixTranslate(acc, -scx, -scy, 0.0f);
+  dx_MatrixRotateZ(tmp, srot);
+  dx_MatrixMultiply(acc, acc, tmp);
+  dx_MatrixScale(tmp, sx, sy, 1.0f);
+  dx_MatrixMultiply(acc, acc, tmp);
+  dx_MatrixTranslate(tmp, scx, scy, 0.0f);
+  dx_MatrixMultiply(acc, acc, tmp);
+  dx_MatrixTranslate(tmp, -rcx, -rcy, 0.0f);
+  dx_MatrixMultiply(acc, acc, tmp);
+  dx_MatrixRotateZ(tmp, rot);
+  dx_MatrixMultiply(acc, acc, tmp);
+  dx_MatrixTranslate(tmp, rcx, rcy, 0.0f);
+  dx_MatrixMultiply(acc, acc, tmp);
+  dx_MatrixTranslate(tmp, tx, ty, 0.0f);
+  dx_MatrixMultiply(acc, acc, tmp);
+  memcpy(out, acc, sizeof(mat4));
+}
+
+void TRT_GUEST_ABI dx_PlaneFromPoints(vec4 out, const vec4 v1, const vec4 v2,
+                                      const vec4 v3) {
+  const float ux = v2[0] - v1[0], uy = v2[1] - v1[1], uz = v2[2] - v1[2];
+  const float wx = v3[0] - v1[0], wy = v3[1] - v1[1], wz = v3[2] - v1[2];
+  float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+  const float l = sqrtf(nx * nx + ny * ny + nz * nz);
+  if (l > 0.0f) { nx /= l; ny /= l; nz /= l; }
+  out[0] = nx;
+  out[1] = ny;
+  out[2] = nz;
+  out[3] = -(nx * v1[0] + ny * v1[1] + nz * v1[2]);
+}
+
+void TRT_GUEST_ABI dx_Vec3TransformNormal(vec4 out, const vec4 v,
+                                          const mat4 m) {
+  const float x = v[0], y = v[1], z = v[2];
+  out[0] = x * m[0] + y * m[4] + z * m[8];
+  out[1] = x * m[1] + y * m[5] + z * m[9];
+  out[2] = x * m[2] + y * m[6] + z * m[10];
+  out[3] = 0.0f;
+}
+
+i32 TRT_GUEST_ABI dx_DeclaratorFromFVF(u32 fvf, void* decl_out) {
+  struct elem {
+    u16 stream;
+    u16 offset;
+    u8 type;
+    u8 method;
+    u8 usage;
+    u8 index;
+  };
+  elem* d = (elem*)decl_out;
+  if (!d) return (i32)0x80070057;  // E_INVALIDARG
+  // D3DDECLTYPE: FLOAT1=0 FLOAT2=1 FLOAT3=2 FLOAT4=3 COLOR=4 UBYTE4=5
+  // D3DDECLUSAGE: POSITION=0 BLENDWEIGHT=1 BLENDINDICES=2 NORMAL=3 PSIZE=4
+  //               TEXCOORD=5 COLOR=10
+  u32 n = 0;
+  u16 off = 0;
+  auto push = [&](u8 usage, u8 index, u8 type, u16 size) {
+    d[n].stream = 0;
+    d[n].offset = off;
+    d[n].type = type;
+    d[n].method = 0;
+    d[n].usage = usage;
+    d[n].index = index;
+    ++n;
+    off = (u16)(off + size);
+  };
+  const u32 pos = fvf & 0x400Fu;  // D3DFVF_POSITION_MASK
+  if (pos == 0x004u) {            // XYZRHW
+    push(0, 0, 3, 16);
+  } else if (pos >= 0x002u && pos <= 0x00Eu && (pos & 1u) == 0) {
+    push(0, 0, 2, 12);  // XYZ / XYZBn position
+    const u32 blends = (pos >= 0x006u) ? (pos - 4) / 2 : 0;
+    if (blends >= 1 && blends <= 4)
+      push(1, 0, (u8)(blends - 1), (u16)(blends * 4));  // BLENDWEIGHT FLOATn
+    if (blends == 5) {
+      // XYZB5: four weights ride in a FLOAT4; the fifth beta becomes a
+      // BLENDINDICES element whose form the LASTBETA flags select.
+      push(1, 0, 3, 16);
+      if (fvf & 0x1000u)
+        push(2, 0, 5, 4);  // LASTBETA_UBYTE4
+      else if (fvf & 0x8000u)
+        push(2, 0, 4, 4);  // LASTBETA_D3DCOLOR
+      else
+        push(2, 0, 0, 4);  // FLOAT1
+    }
+  }
+  if ((fvf & 0x010u) && pos != 0x004u) push(3, 0, 2, 12);  // NORMAL FLOAT3
+  if (fvf & 0x020u) push(4, 0, 0, 4);                      // PSIZE FLOAT1
+  if (fvf & 0x040u) push(10, 0, 4, 4);                     // DIFFUSE COLOR
+  if (fvf & 0x080u) push(10, 1, 4, 4);                     // SPECULAR COLOR
+  const u32 texcount = (fvf & 0xF00u) >> 8;
+  for (u32 i = 0; i < texcount && i < 8; ++i) {
+    const u32 field = (fvf >> (16 + 2 * i)) & 3u;
+    // field: 0 -> 2 floats, 1 -> 3, 2 -> 4, 3 -> 1
+    const u8 type = (field == 0) ? 1 : (field == 1) ? 2 : (field == 2) ? 3 : 0;
+    const u16 size = (u16)(((field == 0) ? 2 : (field == 1) ? 3
+                             : (field == 2) ? 4 : 1) * 4);
+    push(5, (u8)i, type, size);
+  }
+  d[n].stream = 0xFF;
+  d[n].offset = 0;
+  d[n].type = 17;  // D3DDECLTYPE_UNUSED: the END element
+  d[n].method = 0;
+  d[n].usage = 0;
+  d[n].index = 0;
+  return 0;  // S_OK
+}
+
+i32 TRT_GUEST_ABI dx_DisassembleShader(const void*, i32, const char*,
+                                       void** out) {
+  if (out) *out = nullptr;
+  return (i32)0x80004005;  // E_FAIL: no shader disassembler on the console
+}
+
 int trt_bridge_register_d3dx9(void) {
   static const trt_named_fn k_fns[] = {
       {"D3DXMatrixIdentity", (void*)&dx_MatrixIdentity},
@@ -994,6 +1153,13 @@ int trt_bridge_register_d3dx9(void) {
       {"D3DXMatrixRotationY", (void*)&dx_MatrixRotateY},
       {"D3DXMatrixRotationZ", (void*)&dx_MatrixRotateZ},
       {"D3DXMatrixMultiply", (void*)&dx_MatrixMultiply},
+      {"D3DXMatrixLookAtRH", (void*)&dx_MatrixLookAtRH},
+      {"D3DXMatrixRotationAxis", (void*)&dx_MatrixRotationAxis},
+      {"D3DXMatrixTransformation2D", (void*)&dx_MatrixTransformation2D},
+      {"D3DXPlaneFromPoints", (void*)&dx_PlaneFromPoints},
+      {"D3DXVec3TransformNormal", (void*)&dx_Vec3TransformNormal},
+      {"D3DXDeclaratorFromFVF", (void*)&dx_DeclaratorFromFVF},
+      {"D3DXDisassembleShader", (void*)&dx_DisassembleShader},
       {"D3DXMatrixPerspectiveFovLH", (void*)&dx_MatrixPerspectiveFovLH},
       {"D3DXMatrixPerspectiveFovRH", (void*)&dx_MatrixPerspectiveFovRH},
       {"D3DXMatrixOrthoLH", (void*)&dx_MatrixOrthoLH},
@@ -1043,6 +1209,22 @@ int trt_bridge_register_d3dx9(void) {
       {"D3DXGetShaderConstantTable", (void*)&dx9_stub_e_notimpl},
       {"D3DXCreateFontW", (void*)&dx9_stub_e_notimpl},
   };
+  trt_module_register("d3dx9_31.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  trt_module_register("d3dx9_30.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  trt_module_register("d3dx9_29.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  trt_module_register("d3dx9_28.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  trt_module_register("d3dx9_27.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  trt_module_register("d3dx9_26.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  trt_module_register("d3dx9_25.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
+  trt_module_register("d3dx9_24.dll", TRT_ROUTE_BUILTIN, k_fns,
+                      (int)(sizeof(k_fns) / sizeof(k_fns[0])));
   trt_module_register("d3dx9_43.dll", TRT_ROUTE_BUILTIN, k_fns,
                       (int)(sizeof(k_fns) / sizeof(k_fns[0])));
   trt_module_register("d3dx9_42.dll", TRT_ROUTE_BUILTIN, k_fns,

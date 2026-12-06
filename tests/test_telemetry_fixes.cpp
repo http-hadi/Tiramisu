@@ -1315,6 +1315,247 @@ static void test_oledlg_module() {
   x86_mem_free(&ctx);
 }
 
+// advapi32 CryptoAPI key half: PLAINTEXTKEYBLOB import, AES-256 CBC against
+// the NIST SP 800-38A vector, RC4 against the classic Key/Plaintext vector,
+// blob export round-trip. Muck and ULTRAKILL Demo exited 127 in telemetry
+// right after CryptImportKey + CryptEncrypt fell through to the OS.
+extern "C" int TRT_GUEST_ABI trt_CryptImportKey(u64, const u8*, u32, u64, u32, u64*);
+extern "C" int TRT_GUEST_ABI trt_CryptEncrypt(u64, u64, int, u32, u8*, u32*, u32);
+extern "C" int TRT_GUEST_ABI trt_CryptDecrypt(u64, u64, int, u32, u8*, u32*);
+extern "C" int TRT_GUEST_ABI trt_CryptDestroyKey(u64);
+extern "C" int TRT_GUEST_ABI trt_CryptExportKey(u64, u64, u32, u32, u8*, u32*);
+extern "C" int TRT_GUEST_ABI trt_CryptSetKeyParam(u64, u32, const u8*, u32);
+
+// ntdll!LdrGetProcedureAddress: the loader path UnityPlayer actually uses.
+// Resolves through the bridge (synthetic kernel32 handle here), returns
+// STATUS_PROCEDURE_NOT_FOUND + a telemetry-visible log line for misses.
+static void test_ldr_get_procedure_address() {
+  auto get_handle =
+      resolve_fn<void*(TRT_STDCALL*)(const u16*)>("kernel32.dll",
+                                                  "GetModuleHandleW");
+  check(get_handle != nullptr, "ldr: GetModuleHandleW resolves");
+  if (!get_handle) return;
+  static const u16 k_kernel32[] = {'k', 'e', 'r', 'n', 'e', 'l', '3',
+                                   '2', '.', 'd', 'l', 'l', 0};
+  void* h = get_handle(k_kernel32);
+  check(h != nullptr, "ldr: kernel32 module handle");
+  if (!h) return;
+  struct ansi_str {
+    u16 len;
+    u16 max;
+    const char* buf;
+  };
+  auto ldr = resolve_fn<u32(TRT_GUEST_ABI*)(void*, const ansi_str*, u32,
+                                            void**)>(
+      "ntdll.dll", "LdrGetProcedureAddress");
+  check(ldr != nullptr, "ldr: ntdll!LdrGetProcedureAddress resolves");
+  if (!ldr) return;
+  ansi_str as{11, 12, "CreateFileW"};
+  void* out = nullptr;
+  check(ldr(h, &as, 0, &out) == 0 && out != nullptr,
+        "ldr: resolves CreateFileW from kernel32");
+  ansi_str bad{14, 15, "NoSuchApi12345"};
+  check(ldr(h, &bad, 0, &out) == 0xC000007Au,
+        "ldr: missing name -> STATUS_PROCEDURE_NOT_FOUND");
+  check(ldr(nullptr, &as, 0, &out) == 0xC0000135u,
+        "ldr: null handle -> STATUS_DLL_NOT_FOUND");
+}
+
+// Batch-3 small sets: shlwapi A-paths, user32 menu/mouse leftovers, winmm
+// midi/mmio, comctl32 ordinal 17, the Video-for-Windows modules, and
+// crypt32 CryptEncodeObject with byte-exact DER checks.
+static void test_batch3_small_sets() {
+  // shlwapi: real string logic
+  auto rfs = resolve_fn<int(TRT_GUEST_ABI*)(char*)>("shlwapi.dll",
+                                                    "PathRemoveFileSpecA");
+  check(rfs != nullptr, "batch3: shlwapi!PathRemoveFileSpecA resolves");
+  if (rfs) {
+    char p[] = "C:\\games\\foo\\bar.exe";
+    check(rfs(p) == 1 && strcmp(p, "C:\\games\\foo") == 0,
+          "batch3: PathRemoveFileSpecA strips the file part");
+  }
+  check(resolve_fn<int(TRT_GUEST_ABI*)(const char*)>("shlwapi.dll",
+                                                      "PathIsDirectoryA") !=
+            nullptr,
+        "batch3: shlwapi!PathIsDirectoryA resolves");
+  // user32 leftovers
+  auto count = resolve_fn<int(TRT_STDCALL*)(void*)>("user32.dll",
+                                                    "GetMenuItemCount");
+  check(count != nullptr, "batch3: user32!GetMenuItemCount resolves");
+  if (count) {
+    check(count((void*)(uintptr_t)0x00080002ULL) == 0,
+          "batch3: bridge menu has zero items");
+    check(count(nullptr) == -1, "batch3: null menu -> -1");
+  }
+  auto swap = resolve_fn<int(TRT_STDCALL*)(int)>("user32.dll",
+                                                 "SwapMouseButton");
+  check(swap != nullptr, "batch3: user32!SwapMouseButton resolves");
+  if (swap) {
+    check(swap(1) == 0 && swap(0) == 1,
+          "batch3: SwapMouseButton reports the previous state");
+  }
+  check(resolve_fn<int(TRT_STDCALL*)(void*, u32, int, void*)>(
+            "user32.dll", "GetMenuItemInfoA") != nullptr,
+        "batch3: user32!GetMenuItemInfoA resolves");
+  check(resolve_fn<int(TRT_STDCALL*)(void*, u32, int, const void*)>(
+            "user32.dll", "SetMenuItemInfoA") != nullptr,
+        "batch3: user32!SetMenuItemInfoA resolves");
+  check(resolve_fn<void*(TRT_STDCALL*)(void*, const char*)>("user32.dll",
+                                                            "LoadMenuA") !=
+            nullptr,
+        "batch3: user32!LoadMenuA resolves");
+  // winmm
+  auto fourcc = resolve_fn<u32(TRT_GUEST_ABI*)(const char*, u32)>(
+      "winmm.dll", "mmioStringToFOURCCA");
+  check(fourcc != nullptr, "batch3: winmm!mmioStringToFOURCCA resolves");
+  if (fourcc)
+    check(fourcc("WAVE", 0) == 0x45564157u,
+          "batch3: mmioStringToFOURCCA packs WAVE");
+  check(resolve_fn<u32(TRT_GUEST_ABI*)(u64, u32*)>("winmm.dll",
+                                                   "midiInGetID") != nullptr,
+        "batch3: winmm!midiInGetID resolves");
+  // comctl32 ordinal 17 = InitCommonControls
+  check(trt_resolve_export("comctl32.dll", nullptr, (u16)17) != nullptr,
+        "batch3: comctl32 ordinal 17 resolves");
+  // Video for Windows family
+  auto avi_open = resolve_fn<i32(TRT_GUEST_ABI*)(void**, const char*, u32,
+                                                 void*)>(
+      "avifil32.dll", "AVIFileOpenA");
+  check(avi_open != nullptr, "batch3: avifil32!AVIFileOpenA resolves");
+  if (avi_open) {
+    void* f = (void*)(uintptr_t)1;
+    check(avi_open(&f, "x.avi", 0, nullptr) == (i32)0x80044066 && !f,
+          "batch3: AVIFileOpenA fails BADFORMAT and nulls the handle");
+  }
+  check(resolve_fn<u32(TRT_GUEST_ABI*)(u32, u32, const void*, void*, u32)>(
+            "msvfw32.dll", "ICLocate") != nullptr,
+        "batch3: msvfw32!ICLocate resolves");
+  check(resolve_fn<i32(TRT_GUEST_ABI*)(u32, char*, i32, char*, i32)>(
+            "avicap32.dll", "capGetDriverDescriptionA") != nullptr,
+        "batch3: avicap32!capGetDriverDescriptionA resolves");
+  // crypt32 CryptEncodeObject: byte-exact DER
+  struct blob {
+    u32 cb;
+    u8* pb;
+  };
+  struct name_value {
+    u32 value_type;
+    blob value;
+  };
+  struct rdn_attr {
+    const char* oid;
+    u32 value_type;
+    blob value;
+  };
+  struct rdn {
+    u32 count;
+    rdn_attr* attrs;
+  };
+  struct name_info {
+    u32 count;
+    rdn* rdns;
+  };
+  auto encode = resolve_fn<int(TRT_GUEST_ABI*)(u32, const char*, const void*,
+                                               u8*, u32*)>(
+      "crypt32.dll", "CryptEncodeObject");
+  check(encode != nullptr, "batch3: crypt32!CryptEncodeObject resolves");
+  if (encode) {
+    u8 ben[] = {'B', 'e', 'n'};
+    u8 out[64];
+    u32 out_len = 0;
+    rdn_attr attr{"2.5.4.3", 4, {3, ben}};
+    rdn one_rdn{1, &attr};
+    name_info ni{1, &one_rdn};
+    static const u8 want_name[16] = {0x30, 0x0E, 0x31, 0x0C, 0x30, 0x0A,
+                                     0x06, 0x03, 0x55, 0x04, 0x03, 0x13,
+                                     0x03, 'B',  'e',  'n'};
+    out_len = sizeof(out);
+    check(encode(1, (const char*)(uintptr_t)7, &ni, out, &out_len) == 1 &&
+              out_len == 16 && memcmp(out, want_name, 16) == 0,
+          "batch3: X509_NAME DER is byte-exact");
+  }
+}
+
+// Batch 6/7: PE64 CRT tails resolve (vc10 C++ surface, vcruntime handler
+// slots) and the d3dx9_29 gap set lands with correct math.
+static void test_batch67_crt_d3dx() {
+  check(trt_resolve_export("msvcr100.dll", "??3@YAXPEAX@Z", 0) != nullptr,
+        "batch6: msvcr100 operator delete resolves");
+  check(trt_resolve_export("msvcr100.dll", "?terminate@@YAXXZ", 0) != nullptr,
+        "batch6: msvcr100 terminate resolves");
+  check(trt_resolve_export("msvcr100.dll", "_wassert", 0) != nullptr,
+        "batch6: msvcr100 _wassert resolves");
+  check(trt_resolve_export("vcruntime140.dll", "__intrinsic_setjmp", 0) !=
+            nullptr,
+        "batch6: vcruntime __intrinsic_setjmp resolves");
+  auto set_pc = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "vcruntime140.dll", "_set_purecall_handler");
+  check(set_pc != nullptr, "batch6: _set_purecall_handler resolves");
+  if (set_pc) {
+    void* dummy = (void*)(uintptr_t)0x1234;
+    check(set_pc(dummy) == nullptr && set_pc(nullptr) == dummy,
+          "batch6: _set_purecall_handler stores and returns the previous");
+  }
+  check(trt_resolve_export("vcruntime140.dll", "set_unexpected", 0) != nullptr,
+        "batch6: vcruntime set_unexpected resolves");
+  // d3dx9_29: the module itself plus the seven named functions
+  auto lookat = resolve_fn<void(TRT_GUEST_ABI*)(float*, const float*,
+                                                const float*, const float*)>(
+      "d3dx9_29.dll", "D3DXMatrixLookAtRH");
+  check(lookat != nullptr, "batch7: d3dx9_29!D3DXMatrixLookAtRH resolves");
+  if (lookat) {
+    const float eye[4] = {0, 0, -5, 0}, at[4] = {0, 0, 0, 0},
+                up[4] = {0, 1, 0, 0};
+    float m[16];
+    lookat(m, eye, at, up);
+    check(m[0] == -1.0f && m[5] == 1.0f && m[10] == -1.0f && m[14] == -5.0f,
+          "batch7: LookAtRH matches the D3DX formula");
+  }
+  auto rotax = resolve_fn<void(TRT_GUEST_ABI*)(float*, const float*, float)>(
+      "d3dx9_29.dll", "D3DXMatrixRotationAxis");
+  check(rotax != nullptr, "batch7: D3DXMatrixRotationAxis resolves");
+  if (rotax) {
+    const float z[4] = {0, 0, 1, 0};
+    float m[16];
+    rotax(m, z, 1.5707963f);
+    check(m[0] > -0.001f && m[0] < 0.001f && m[1] > 0.999f && m[4] < -0.999f,
+          "batch7: RotationAxis quarter-turn about Z");
+  }
+  auto decl = resolve_fn<i32(TRT_GUEST_ABI*)(u32, void*)>(
+      "d3dx9_29.dll", "D3DXDeclaratorFromFVF");
+  check(decl != nullptr, "batch7: D3DXDeclaratorFromFVF resolves");
+  if (decl) {
+    struct elem {
+      u16 stream;
+      u16 offset;
+      u8 type;
+      u8 method;
+      u8 usage;
+      u8 index;
+    };
+    elem d[8];
+    memset(d, 0, sizeof(d));
+    // XYZ | NORMAL | TEX1 = 0x002 | 0x010 | 0x100
+    check(decl(0x112, d) == 0, "batch7: DeclaratorFromFVF succeeds");
+    check(d[0].usage == 0 && d[0].type == 2 && d[0].offset == 0 &&
+              d[1].usage == 3 && d[1].type == 2 && d[1].offset == 12 &&
+              d[2].usage == 5 && d[2].type == 1 && d[2].offset == 24 &&
+              d[3].stream == 0xFF && d[3].type == 17,
+          "batch7: FVF expansion layout is correct");
+  }
+  check(trt_resolve_export("d3dx9_29.dll", "D3DXMatrixTransformation2D", 0) !=
+            nullptr,
+        "batch7: D3DXMatrixTransformation2D resolves");
+  check(trt_resolve_export("d3dx9_29.dll", "D3DXPlaneFromPoints", 0) != nullptr,
+        "batch7: D3DXPlaneFromPoints resolves");
+  check(trt_resolve_export("d3dx9_29.dll", "D3DXVec3TransformNormal", 0) !=
+            nullptr,
+        "batch7: D3DXVec3TransformNormal resolves");
+  check(trt_resolve_export("d3dx9_29.dll", "D3DXDisassembleShader", 0) !=
+            nullptr,
+        "batch7: D3DXDisassembleShader resolves");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -1345,6 +1586,9 @@ int main(int argc, char** argv) {
   test_oledlg_module();
   test_unity_loader_and_crypto();
   test_pe32_loader_and_crypto_layout();
+  test_ldr_get_procedure_address();
+  test_batch3_small_sets();
+  test_batch67_crt_d3dx();
   test_legacy_crt_and_dwm();
   test_volume_space();
   test_vc10_math_and_dde_lifetime();

@@ -2789,6 +2789,55 @@ static void TRT_GUEST_ABI cef_log_fn(const char*, int, int, const char*) {}
 
 }  // namespace
 
+// ---- avifil32.dll / msvfw32.dll / avicap32.dll: Video for Windows -------
+// Telemetry-named by older games probing for cutscene playback and camera
+// capture at startup. The console has no AVI codec stack and no capture
+// devices; the honest surface is that the modules resolve, init is a
+// no-op, and opens/queries return the API's own failure values so games
+// take their no-video path instead of dying on a missing import.
+static void TRT_GUEST_ABI avi_AVIFileInit(void) {}
+static i32 TRT_GUEST_ABI avi_AVIFileOpenA(void** out, const char* file, u32,
+                                          void*) {
+  (void)file;
+  if (out) *out = nullptr;
+  return (i32)0x80044066;  // AVIERR_BADFORMAT: no AVI parser on the console
+}
+static u32 TRT_GUEST_ABI avi_AVIFileRelease(void*) { return 0; }
+static i32 TRT_GUEST_ABI avi_AVIFileGetStream(void*, void** out, u32, i32) {
+  if (out) *out = nullptr;
+  return (i32)0x8004406C;  // AVIERR_BADHANDLE
+}
+static u32 TRT_GUEST_ABI avi_AVIStreamRelease(void*) { return 0; }
+static i32 TRT_GUEST_ABI avi_AVIStreamInfoA(void*, void*, i32) {
+  return (i32)0x8004406C;  // AVIERR_BADHANDLE
+}
+static void* TRT_GUEST_ABI avi_AVIStreamGetFrameOpen(void*, void*) {
+  return nullptr;  // no decompressor available
+}
+static void* TRT_GUEST_ABI avi_AVIStreamGetFrame(void*, i32) {
+  return nullptr;
+}
+static i32 TRT_GUEST_ABI avi_AVIStreamGetFrameClose(void*) { return 0; }
+
+static u32 TRT_GUEST_ABI vfw_ICLocate(u32, u32, const void*, void*, u32) {
+  return 0;  // no installable codecs: no compressor handle
+}
+static i32 TRT_GUEST_ABI vfw_ICDecompress(u32, u32, const void*, const void*,
+                                          void*, void*) {
+  return -1;  // ICERR_UNSUPPORTED
+}
+static i32 TRT_GUEST_ABI vfw_ICClose(u32) { return 0; }  // ICERR_OK
+
+static void* TRT_GUEST_ABI cap_capCreateCaptureWindowA(const char*, u32, i32,
+                                                       i32, i32, i32, void*,
+                                                       i32) {
+  return nullptr;  // no capture hardware
+}
+static i32 TRT_GUEST_ABI cap_capGetDriverDescriptionA(u32, char*, i32, char*,
+                                                       i32) {
+  return 0;  // FALSE: no capture drivers
+}
+
 extern "C" int trt_bridge_register_sys_extras(void) {
   static const trt_named_fn k_pwr[] = {
       {"PowerCreateRequest", (void*)&pwr_PowerCreateRequest},
@@ -2806,6 +2855,35 @@ extern "C" int trt_bridge_register_sys_extras(void) {
   };
   trt_module_register("powrprof.dll", TRT_ROUTE_BUILTIN, k_pwr,
                       (int)(sizeof(k_pwr) / sizeof(k_pwr[0])));
+
+  static const trt_named_fn k_avifil[] = {
+      {"AVIFileInit", (void*)&avi_AVIFileInit},
+      {"AVIFileOpenA", (void*)&avi_AVIFileOpenA},
+      {"AVIFileRelease", (void*)&avi_AVIFileRelease},
+      {"AVIFileGetStream", (void*)&avi_AVIFileGetStream},
+      {"AVIStreamRelease", (void*)&avi_AVIStreamRelease},
+      {"AVIStreamInfoA", (void*)&avi_AVIStreamInfoA},
+      {"AVIStreamGetFrameOpen", (void*)&avi_AVIStreamGetFrameOpen},
+      {"AVIStreamGetFrame", (void*)&avi_AVIStreamGetFrame},
+      {"AVIStreamGetFrameClose", (void*)&avi_AVIStreamGetFrameClose},
+  };
+  trt_module_register("avifil32.dll", TRT_ROUTE_BUILTIN, k_avifil,
+                      (int)(sizeof(k_avifil) / sizeof(k_avifil[0])));
+
+  static const trt_named_fn k_msvfw[] = {
+      {"ICLocate", (void*)&vfw_ICLocate},
+      {"ICDecompress", (void*)&vfw_ICDecompress},
+      {"ICClose", (void*)&vfw_ICClose},
+  };
+  trt_module_register("msvfw32.dll", TRT_ROUTE_BUILTIN, k_msvfw,
+                      (int)(sizeof(k_msvfw) / sizeof(k_msvfw[0])));
+
+  static const trt_named_fn k_avicap[] = {
+      {"capCreateCaptureWindowA", (void*)&cap_capCreateCaptureWindowA},
+      {"capGetDriverDescriptionA", (void*)&cap_capGetDriverDescriptionA},
+  };
+  trt_module_register("avicap32.dll", TRT_ROUTE_BUILTIN, k_avicap,
+                      (int)(sizeof(k_avicap) / sizeof(k_avicap[0])));
 
   static const trt_named_fn k_pdh[] = {
       {"PdhOpenQueryW", (void*)&pdh_OpenQueryW},

@@ -3888,6 +3888,20 @@ struct x86_crt_state {
     std::recursive_mutex crt_locks[64];
     std::mutex mtx_tbl_guard;
     std::unordered_map<uint32_t, std::shared_ptr<std::recursive_mutex>> guest_mtx;
+    // CONCRT140 sync objects, keyed by the guest `this` pointer. The
+    // critical_section tracks its recursion depth so _Condition_variable
+    // waits can release it fully (the OS SleepConditionVariableCS does the
+    // same); the x86 lane runs each guest thread on a host thread, so host
+    // primitives are the faithful backing.
+    struct concrt_cs {
+        std::recursive_mutex m;
+        int depth = 0;
+    };
+    std::unordered_map<uint32_t, std::shared_ptr<concrt_cs>> guest_cs;
+    std::unordered_map<uint32_t, std::shared_ptr<std::condition_variable_any>>
+        guest_cnd;
+    uint32_t se_translator = 0;
+
     std::vector<uint32_t> atexit_fns;
 };
 
@@ -4658,6 +4672,177 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
         return 1;
     }
     if (strncmp(symbol, "_Cnd_", 5) == 0) { *out = 0; return 1; }
+// CRT generation tails (msvcr80/120 telemetry): self-contained helpers
+    // each CRT expects to find in its own DLL — the RTTI-name cache cleaner
+    // and the debugger hook are no-ops by design, _except1 is the x87
+    // filter helper (0 = no special handling), the __crt* terminators stop
+    // the guest like the terminate path above, and _set_se_translator /
+    // _heapchk / memmove_s / _calloc_crt carry their real semantics.
+    if (is_crt) {
+        if (sym_eq(symbol, "__clean_type_info_names_internal") ||
+            sym_eq(symbol, "_crt_debugger_hook") ||
+            sym_eq(symbol, "_except1")) {
+            *out = 0;
+            return 1;
+        }
+        if (sym_eq(symbol, "__crtUnhandledException") ||
+            sym_eq(symbol, "__crtTerminateProcess")) {
+            if (ctx->log) ctx->log("x86: guest CRT terminate/unhandled-exception");
+            ctx->execution = X86_EXEC_GUEST_ERROR;
+            ctx->running = 0;
+            *out = 0;
+            return 1;
+        }
+        if (sym_eq(symbol, "_calloc_crt")) {
+            const uint32_t total = args[0] * args[1];
+            if (args[0] && args[1] && total / args[1] != args[0]) {
+                *out = 0;
+                return 1;
+            }
+            *out = x86_guest_alloc(ctx, total, 1);
+            return 1;
+        }
+        if (sym_eq(symbol, "?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z")) {
+            x86_crt_state& st = x86_crt_for(ctx);
+            *out = st.se_translator;
+            st.se_translator = args[0];
+            return 1;
+        }
+        if (sym_eq(symbol, "_heapchk")) {
+            *out = (uint32_t)-2;  // _HEAPOK
+            return 1;
+        }
+        if (sym_eq(symbol, "memmove_s")) {
+            if (!args[0] || !args[2] || args[3] > args[1]) {
+                *out = 22;  // EINVAL
+                return 1;
+            }
+            if (args[3] && x86_span_mapped(ctx, args[0], args[3]) &&
+                x86_span_mapped(ctx, args[2], args[3]))
+                memmove(ctx->mem.base + args[0], ctx->mem.base + args[2],
+                        args[3]);
+            *out = 0;
+            return 1;
+        }
+    }
+
+    // CONCRT140 (telemetry: SMBX2): Concurrency::critical_section and
+    // details::_Condition_variable with real blocking semantics. `this`
+    // arrives in ECX (these are __thiscall); ctors return it, per MSVC.
+    if (mod_eq(module, "concrt140")) {
+        x86_crt_state& st = x86_crt_for(ctx);
+        const uint32_t self = ctx->regs.ecx;
+        auto get_cs = [&](uint32_t key) -> std::shared_ptr<x86_crt_state::concrt_cs> {
+            std::lock_guard<std::mutex> lk(st.mtx_tbl_guard);
+            auto& sp = st.guest_cs[key];
+            if (!sp) sp = std::make_shared<x86_crt_state::concrt_cs>();
+            return sp;
+        };
+        auto get_cv = [&](uint32_t key) -> std::shared_ptr<std::condition_variable_any> {
+            std::lock_guard<std::mutex> lk(st.mtx_tbl_guard);
+            auto& sp = st.guest_cnd[key];
+            if (!sp) sp = std::make_shared<std::condition_variable_any>();
+            return sp;
+        };
+        if (sym_eq(symbol, "??0critical_section@Concurrency@@QAE@XZ")) {
+            get_cs(self);
+            *out = self;
+            return 1;
+        }
+        if (sym_eq(symbol, "??1critical_section@Concurrency@@QAE@XZ")) {
+            std::lock_guard<std::mutex> lk(st.mtx_tbl_guard);
+            st.guest_cs.erase(self);
+            *out = self;
+            return 1;
+        }
+        if (sym_eq(symbol, "?lock@critical_section@Concurrency@@QAEXXZ")) {
+            auto cs = get_cs(self);
+            cs->m.lock();
+            ++cs->depth;
+            *out = 0;
+            return 1;
+        }
+        if (sym_eq(symbol, "?unlock@critical_section@Concurrency@@QAEXXZ")) {
+            auto cs = get_cs(self);
+            if (cs->depth > 0) --cs->depth;
+            cs->m.unlock();
+            *out = 0;
+            return 1;
+        }
+        if (sym_eq(symbol, "?try_lock@critical_section@Concurrency@@QAE_NXZ")) {
+            auto cs = get_cs(self);
+            const bool ok = cs->m.try_lock();
+            if (ok) ++cs->depth;
+            *out = ok ? 1u : 0u;
+            return 1;
+        }
+        if (sym_eq(symbol, "?try_lock_for@critical_section@Concurrency@@QAE_NI@Z")) {
+            auto cs = get_cs(self);
+            // std::recursive_mutex has no timed lock in this toolchain:
+            // poll try_lock against a deadline (contention here is rare
+            // and short; 1 ms granularity matches the API's own rounding).
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(args[0]);
+            bool ok = false;
+            for (;;) {
+                if (cs->m.try_lock()) { ok = true; break; }
+                if (std::chrono::steady_clock::now() >= deadline) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (ok) ++cs->depth;
+            *out = ok ? 1u : 0u;
+            return 1;
+        }
+        if (sym_eq(symbol, "??0_Condition_variable@details@Concurrency@@QAE@XZ")) {
+            get_cv(self);
+            *out = self;
+            return 1;
+        }
+        if (sym_eq(symbol, "??1_Condition_variable@details@Concurrency@@QAE@XZ")) {
+            std::lock_guard<std::mutex> lk(st.mtx_tbl_guard);
+            st.guest_cnd.erase(self);
+            *out = self;
+            return 1;
+        }
+        if (sym_eq(symbol, "?notify_one@_Condition_variable@details@Concurrency@@QAEXXZ")) {
+            get_cv(self)->notify_one();
+            *out = 0;
+            return 1;
+        }
+        if (sym_eq(symbol, "?notify_all@_Condition_variable@details@Concurrency@@QAEXXZ")) {
+            get_cv(self)->notify_all();
+            *out = 0;
+            return 1;
+        }
+        if (sym_eq(symbol, "?wait@_Condition_variable@details@Concurrency@@QAEXAAVcritical_section@3@@Z") ||
+            sym_eq(symbol, "?wait_for@_Condition_variable@details@Concurrency@@QAE_NAAVcritical_section@3@I@Z")) {
+            const bool timed = strstr(symbol, "wait_for") != nullptr;
+            auto cv = get_cv(self);
+            auto cs = get_cs(args[0]);
+            // Release the section completely (restoring its depth after),
+            // waiting on a single held level like the OS primitive does.
+            // Take the wait level first so ownership is continuous.
+            const int depth = cs->depth;
+            std::unique_lock<std::recursive_mutex> ul(cs->m);
+            for (int i = 0; i < depth; ++i) cs->m.unlock();
+            cs->depth = 0;
+            bool signaled = true;
+            if (timed) {
+                signaled = cv->wait_for(ul, std::chrono::milliseconds(args[1])) ==
+                           std::cv_status::no_timeout;
+            } else {
+                cv->wait(ul);
+            }
+            ul.unlock();
+            for (int i = 0; i < depth; ++i) cs->m.lock();
+            cs->depth = depth;
+            *out = timed ? (signaled ? 1u : 0u) : 0u;
+            return 1;
+        }
+        *out = 0;
+        return 1;
+    }
+
     if (sym_eq(symbol, "_Thrd_yield")) { std::this_thread::yield(); *out = 0; return 1; }
     if (sym_eq(symbol, "_Thrd_sleep")) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); *out = 0; return 1; }
     if (sym_eq(symbol, "_Thrd_id")) { *out = 1; return 1; }
@@ -4672,6 +4857,88 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
     }
 
     // MSVCP140 C++ STL / any unknown ?-mangled import: never jump into 64-bit host C++ DLLs.
+// MSVCP80 (VS2005) std::string + allocator<char> (telemetry: Worms
+    // Crazy Golf). x86 layout: _Bx union at +0 (16-byte SSO buffer or heap
+    // pointer), _Mysize at +16, _Myres at +20; SSO capacity is 15. The
+    // generic catch-all below returns `this` for the ctors without ever
+    // initializing the object, so these run first for msvcp80.
+    if (mod_eq(module, "msvcp80")) {
+        const uint32_t self = ctx->regs.ecx;
+        auto str_init = [&](uint32_t src, uint32_t len) {
+            if (len < 16) {
+                if (len && src)
+                    memcpy(ctx->mem.base + self, ctx->mem.base + src, len);
+                ctx->mem.base[self + len] = 0;
+                x86_mem_write32(ctx, self + 16, len);
+                x86_mem_write32(ctx, self + 20, 15);
+            } else {
+                const uint32_t buf = x86_guest_alloc(ctx, len + 1, 0);
+                if (buf && src)
+                    memcpy(ctx->mem.base + buf, ctx->mem.base + src, len);
+                if (buf) ctx->mem.base[buf + len] = 0;
+                x86_mem_write32(ctx, self + 0, buf);
+                x86_mem_write32(ctx, self + 16, len);
+                x86_mem_write32(ctx, self + 20, len);
+            }
+        };
+        if (sym_eq(symbol, "??0?$allocator@D@std@@QAE@ABV01@@Z")) {
+            *out = self;
+            return 1;
+        }
+        if (sym_eq(symbol, "?allocate@?$allocator@D@std@@QAEPADI@Z")) {
+            *out = x86_guest_alloc(ctx, args[0] ? args[0] : 1u, 0);
+            return 1;
+        }
+        if (sym_eq(symbol, "?deallocate@?$allocator@D@std@@QAEXPADI@Z")) {
+            if (args[0]) x86_guest_free(ctx, args[0]);
+            *out = 0;
+            return 1;
+        }
+        if (sym_eq(symbol, "?max_size@?$allocator@D@std@@QBEIXZ")) {
+            *out = 0x3FFFFFFFu;
+            return 1;
+        }
+        if (sym_eq(symbol, "??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@PBD@Z")) {
+            const uint32_t src = args[0];
+            uint32_t len = 0;
+            if (src)
+                while (x86_span_mapped(ctx, src + len, 1) &&
+                       ctx->mem.base[src + len])
+                    ++len;
+            str_init(src, len);
+            *out = self;
+            return 1;
+        }
+        if (sym_eq(symbol, "??0?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@ABV01@@Z")) {
+            const uint32_t src = args[0];
+            const uint32_t slen = src ? x86_mem_read32(ctx, src + 16) : 0;
+            const uint32_t sres = src ? x86_mem_read32(ctx, src + 20) : 0;
+            const uint32_t sptr =
+                (sres < 16) ? src : (src ? x86_mem_read32(ctx, src) : 0);
+            str_init(sptr, slen);
+            *out = self;
+            return 1;
+        }
+        if (sym_eq(symbol, "??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QAE@XZ")) {
+            if (self && x86_mem_read32(ctx, self + 20) >= 16) {
+                const uint32_t p = x86_mem_read32(ctx, self);
+                if (p) x86_guest_free(ctx, p);
+            }
+            *out = self;
+            return 1;
+        }
+        if (sym_eq(symbol, "?c_str@?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QBEPBDXZ")) {
+            if (!self) {
+                *out = 0;
+                return 1;
+            }
+            *out = (x86_mem_read32(ctx, self + 20) < 16)
+                       ? self
+                       : x86_mem_read32(ctx, self);
+            return 1;
+        }
+    }
+
     if (is_msvcp || is_vcrt || symbol[0] == '?') {
         if (sym_eq(symbol, "?uncaught_exception@std@@YA_NXZ")) { *out = 0; return 1; }
         if (strncmp(symbol, "?setprecision@std@@", 19) == 0 && args[0] &&

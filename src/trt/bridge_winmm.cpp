@@ -761,6 +761,47 @@ u32 TRT_GUEST_ABI trt_midiInGetID(void*, u32*) {
   // No MIDI input device is advertised and midiInOpen cannot create a handle.
   return 5;  // MMSYSERR_INVALHANDLE
 }
+
+u32 TRT_GUEST_ABI trt_mmioStringToFOURCCA(const char* str, u32 flags) {
+  if (!str) return 0;
+  u32 r = 0;
+  bool done = false;
+  for (int i = 0; i < 4; ++i) {
+    char c = ' ';  // FOURCCs pad with spaces past the end of the string
+    if (!done) {
+      c = str[i];
+      if (c == '\0') {
+        done = true;
+        c = ' ';
+      } else if ((flags & 0x10u) && c >= 'a' && c <= 'z') {
+        c = (char)(c - 'a' + 'A');  // MMIO_TOUPPER
+      }
+    }
+    r |= (u32)(u8)c << (8 * i);
+  }
+  return r;
+}
+
+u32 TRT_GUEST_ABI trt_mmioStringToFOURCCW(const u16* str, u32 flags) {
+  if (!str) return 0;
+  u32 r = 0;
+  bool done = false;
+  for (int i = 0; i < 4; ++i) {
+    u16 c = ' ';
+    if (!done) {
+      c = str[i];
+      if (c == 0) {
+        done = true;
+        c = ' ';
+      } else if ((flags & 0x10u) && c >= 'a' && c <= 'z') {
+        c = (u16)(c - 'a' + 'A');
+      }
+    }
+    r |= (u32)(c & 0xFF) << (8 * i);
+  }
+  return r;
+}
+
 u32 TRT_GUEST_ABI trt_midiInOpen(void** ph, u32 dev, u64 cb, u64 inst, u32 fl) {
   WINMM_LOG_UNIMPL_ONCE();
   (void)dev; (void)cb; (void)inst; (void)fl;
@@ -1084,6 +1125,8 @@ int trt_bridge_register_winmm(void) {
       {"timeKillEvent", (void*)&trt_timeKillEvent},
       {"midiInGetNumDevs", (void*)&trt_midiInGetNumDevs},
       {"midiInGetID", (void*)&trt_midiInGetID},
+      {"mmioStringToFOURCCA", (void*)&trt_mmioStringToFOURCCA},
+      {"mmioStringToFOURCCW", (void*)&trt_mmioStringToFOURCCW},
       {"midiInOpen", (void*)&trt_midiInOpen},
       {"midiInClose", (void*)&trt_midiInHandleOp},
       {"midiInStart", (void*)&trt_midiInHandleOp},

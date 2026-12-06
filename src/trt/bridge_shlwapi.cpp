@@ -71,6 +71,33 @@ int TRT_GUEST_ABI shw_PathIsDirectoryW(const u16* path) {
   return dir ? 1 : 0;
 }
 
+// ---- PathIsDirectoryA / PathRemoveFileSpecA (A twins of the W above) ----
+int TRT_GUEST_ABI shw_PathIsDirectoryA(const char* path) {
+  if (!path) return 0;
+  u16 wide[k_max_path];
+  u32 i = 0;
+  for (; path[i] && i < k_max_path - 1; ++i) wide[i] = (u16)(u8)path[i];
+  wide[i] = 0;
+  bool dir = false;
+  if (!host_stat(wide, &dir)) return 0;
+  return dir ? 1 : 0;
+}
+
+int TRT_GUEST_ABI shw_PathRemoveFileSpecA(char* path) {
+  if (!path) return 0;
+  u32 n = 0;
+  while (path[n]) ++n;
+  while (n > 0 && path[n - 1] != '\\' && path[n - 1] != ':' &&
+         path[n - 1] != '/')
+    --n;
+  if (n == 0) return 0;
+  if (path[n - 1] == ':') return 0;  // drive root: keep
+  u32 end = n;
+  while (end > 0 && (path[end - 1] == '\\' || path[end - 1] == '/')) --end;
+  path[end] = 0;
+  return 1;
+}
+
 // ---- PathFindFileNameW: returns the pointer AFTER the last backslash ----
 const u16* TRT_GUEST_ABI shw_PathFindFileNameW(const u16* path) {
   if (!path) return nullptr;
@@ -296,9 +323,11 @@ int trt_bridge_register_shlwapi(void) {
       {"PathFileExistsW", (void*)&shw_PathFileExistsW},
       {"PathFileExistsA", (void*)&shw_PathFileExistsA},
       {"PathIsDirectoryW", (void*)&shw_PathIsDirectoryW},
+      {"PathIsDirectoryA", (void*)&shw_PathIsDirectoryA},
       {"PathFindFileNameW", (void*)&shw_PathFindFileNameW},
       {"PathFindFileNameA", (void*)&shw_PathFindFileNameA},
       {"PathRemoveFileSpecW", (void*)&shw_PathRemoveFileSpecW},
+      {"PathRemoveFileSpecA", (void*)&shw_PathRemoveFileSpecA},
       {"PathCombineW", (void*)&shw_PathCombineW},
       {"PathAppendW", (void*)&shw_PathAppendW},
       {"PathStripPathW", (void*)&shw_PathStripPathW},
