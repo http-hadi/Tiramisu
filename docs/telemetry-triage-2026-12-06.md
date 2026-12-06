@@ -20,6 +20,16 @@ rate limiting, and private storage. The production feedback route still
 needs to be mounted on Zynema. The existing crash feed remained readable.
 See [Feedback on Xbox](feedback.md) for the form and service integration.
 
+On Series S, the signed `0.2.39.1` preview opened the feedback form and
+rendered a typed feature request in review. A deliberately invalid PE
+returned to the dashboard with an error and opened the bug composer. Its
+review screen displayed the game and error code only after opting to include
+launch details.
+A separate PE64 probe found neither MSVCP 140 host library on that console
+and returned `ERROR_MOD_NOT_FOUND`. Its deliberate `ExitProcess(127)`
+left the preview at Xbox Dev Home and still needs investigation. The
+regular dashboard was relaunched after testing.
+
 ## Evening snapshot and follow-up
 
 The read-only feed returned 1,235 records from 79 anonymous console IDs,
