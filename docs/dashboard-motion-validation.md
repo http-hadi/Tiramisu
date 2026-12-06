@@ -237,3 +237,19 @@ remaining cold-start hitch and events between those windows need further
 measurement. The updated package rendered with the One, One S, One X and
 Series X profile overrides on the Series S. Each model still needs its own
 hardware run with real cover art, an active transfer and a return from a game.
+
+The first standard-package update stalled during the Home dissolve with
+the real 11-game library. The default direct-to-Home path now starts with
+settled entrance clocks. The optional startup video still drives its
+transition, and changing tabs still starts a page transition. With the
+library and saved motion profile intact, the standard `0.2.35.3` build
+showed Home in 2.8 seconds after installation and in 2.5 to 2.9 seconds
+across three cold restarts.
+
+Dashboard tab shortcuts now track keyboard Tab and controller shoulders
+independently and read the paired keyboard directly. The signed `0.2.35.4`
+preview advanced from Steam to Tools with Tab and completed the full five-page
+cycle using the same paired keyboard script. The regular package showed Home
+in 2.7 seconds after installation and in 2.6 to 2.8 seconds on three cold
+restarts. Its first keyboard check stayed on Steam at the sampling point,
+then the repeated check visited all five pages and returned to Home.
