@@ -577,11 +577,18 @@ int main() {
       if (symbol && strcmp(module, "unknown_physics_engine.dll") == 0 &&
           strcmp(symbol, "Init") == 0)
         return &host_symbol;
+      if (symbol && strcmp(module, "msvcrt.dll") == 0 &&
+          (strcmp(symbol, "malloc") == 0 || strcmp(symbol, "#37") == 0))
+        return &host_symbol;
       return nullptr;
     });
     trt_resolver resolver{};
     trt_resolver_default(&resolver);
     void* resolved = resolver.resolve(resolver.user, "unknown_physics_engine.dll", "Init", 0);
+    CHECK(trt_resolve_system_export("msvcrt.dll", "malloc", 0) == &host_symbol &&
+              trt_resolve_system_export("msvcrt.dll", nullptr, 37) == &host_symbol &&
+              trt_resolve_system_export("msvcrt.dll", "free", 0) == nullptr,
+          "a system-only CRT never combines guest exports with the host provider");
     trt_set_system_loader(nullptr);
     CHECK(resolved == &host_symbol, "the static binder can find an available host provider");
     CHECK(trt_module_route("unknown_physics_engine.dll") == TRT_ROUTE_MISSING,
@@ -1113,6 +1120,15 @@ int main() {
     trt_runtime_init(&be, nullptr);
     CHECK(trt_runtime_find_dll(module.c_str(), path, sizeof(path)) != 0,
           "runtime reinitialization clears the previous title's depot and architecture");
+    constexpr const char* module_one = "fixture-middleware-library-with-a-shared-long-prefix-one.dll";
+    constexpr const char* module_two = "fixture-middleware-library-with-a-shared-long-prefix-two.dll";
+    constexpr const char* shared_prefix = "fixture-middleware-library-with";
+    trt_module_register(module_one, TRT_ROUTE_BUILTIN, nullptr, 0);
+    trt_module_register(module_two, TRT_ROUTE_SYSTEM, nullptr, 0);
+    CHECK(trt_module_catalog_route(module_one) == TRT_ROUTE_BUILTIN &&
+              trt_module_catalog_route(module_two) == TRT_ROUTE_SYSTEM &&
+              trt_module_catalog_route(shared_prefix) == TRT_ROUTE_MISSING,
+          "long module names retain independent registry keys");
   }
 
   printf("== 20. Comprehensive Engine Profiles & Title Tweaks ==\n");

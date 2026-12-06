@@ -11,7 +11,7 @@ static int print_catalog() {
   trt_bridge_boot(&be);
   puts("module\texport\tprovider\timplementation\tx86_stack_slots\tx86_call\tsource");
   for (int i = 0;; ++i) {
-    char module[64], symbol[256];
+    char module[128], symbol[256];
     int implementation, route;
     if (!trt_module_export_at(i, module, sizeof(module), symbol, sizeof(symbol),
                               &implementation, &route)) break;

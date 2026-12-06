@@ -11,6 +11,7 @@
 #include "trt.h"
 #include "thunk.h"
 #include "dynamic_api.h"
+#include "images.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -678,9 +679,9 @@ extern "C" int trt_map_pe(const trt_backend* be, const trt_resolver* rs,
   return trt_map_pe_for_dll(be, rs, file, file_size, out, nullptr);
 }
 
-extern "C" int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
-                                  const u8* file, size_t file_size, trt_image** out,
-                                  const trt_image** exports) {
+static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
+                          const u8* file, size_t file_size, trt_image** out,
+                          const trt_image** exports, bool strict) {
   struct export_scope {
     const trt_image** target;
     ~export_scope() { if (target) *target = nullptr; }
@@ -711,7 +712,7 @@ extern "C" int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
   // anyway, so no valid PE32 is rejected by it.)
   const u16 machine = rd16((const u8*)&nt->file_header.machine);
   const u16 magic = rd16((const u8*)&nt->optional_header.magic);
-  if (machine == TRT_PE_MACHINE_I386 && magic == TRT_PE_OPT32_MAGIC)
+  if (!strict && machine == TRT_PE_MACHINE_I386 && magic == TRT_PE_OPT32_MAGIC)
     return trt_map_pe32(be, rs, file, file_size, out);
   if (machine != TRT_PE_MACHINE_X64 || magic != TRT_PE_OPT64_MAGIC)
     return fail(&img, be, TRT_ERR_NOT_PE64, "neither PE64 (0x8664/0x020b) nor PE32 (0x014c/0x010b)");
@@ -931,7 +932,7 @@ extern "C" int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
             return fail(&img, be, TRT_ERR_IMPORT, "symbol name not terminated");
         }
         void* fn = rs->resolve(rs->user, mod_name, sym_name, ordinal);
-        if (!fn) {
+        if (!fn && !strict && !trt_runtime_depot_has_source(mod_name)) {
           // Universal Dynamic API Blanket: synthesize fail-visible adaptive thunk
           fn = trt_dynamic_synthesize_api(mod_name, sym_name, ordinal);
         }
@@ -1141,7 +1142,7 @@ extern "C" int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
           if (strnlen(sym_name, 256) == 256) break;
         }
         void* fn = rs->resolve(rs->user, mod_name, sym_name, ordinal);
-        if (!fn) {
+        if (!fn && !strict) {
           // Dynamic API Blanket: synthesize intelligent adaptive thunk with deduced return value
           fn = trt_dynamic_synthesize_api(mod_name, sym_name, ordinal);
         }
@@ -1152,6 +1153,11 @@ extern "C" int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
           char sym[128];
           if (sym_name) snprintf(sym, sizeof(sym), "%s", sym_name);
           else snprintf(sym, sizeof(sym), "#%u", (unsigned)ordinal);
+          if (strict) {
+            char det[224];
+            snprintf(det, sizeof(det), "%s!%s", mod_name, sym);
+            return fail(&img, be, TRT_ERR_IMPORT, det);
+          }
           void* stub = trt_thunk_make(be, "DELAY", mod_name, sym);
           if (!stub) stub = (void*)&trt_stub_thunk;
           memcpy(img.base + iat_rva + t, &stub, 8);
@@ -1197,6 +1203,18 @@ extern "C" int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
 #  endif
 #endif
   return TRT_OK;
+}
+
+extern "C" int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
+                                  const u8* file, size_t file_size, trt_image** out,
+                                  const trt_image** exports) {
+  return map_pe_for_dll(be, rs, file, file_size, out, exports, false);
+}
+
+extern "C" int trt_map_pe64_for_dll_strict(const trt_backend* be, const trt_resolver* rs,
+                                        const u8* file, size_t file_size, trt_image** out,
+                                        const trt_image** exports) {
+  return map_pe_for_dll(be, rs, file, file_size, out, exports, true);
 }
 
 // ---------------------------------------------------------------------------

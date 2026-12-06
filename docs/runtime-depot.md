@@ -45,6 +45,11 @@ routes have priority. The loader verifies the selected depot binary's PE
 header, DLL flag and pinned hash before mapping it. Native dependencies loaded
 for an x86 or x64 process must match that process's machine type.
 
+Verified x64 depot DLLs bind their MSVCRT imports to a single host provider.
+Missing imports fail the mapping. An ordinary PE64 import from a cataloged
+module also fails if the loader cannot resolve its export. The treatment is
+scoped to the depot and its cataloged names.
+
 At launch, the preflight notes which known modules can come from the depot.
 `tiramisu.log` records a supplied DLL, a checksum rejection or a machine
 mismatch. An unresolved regular PE32 import can remain unused. If the guest
@@ -59,12 +64,23 @@ isolation require platform support beyond a DLL catalog.
 
 ## Validation
 
-The offline build exported 7,510 catalog rows and passed the synthesizer,
-x86 execution, PE32 loading and ABI conformance suites. The loader mapped the
-ten official DLLs and resolved a named export from each, with guest
-initialization disabled. A one-minute soak repeated that check 368 times, for
-3,680 successful DLL loads and export resolutions.
+The offline build exported 7,494 unique catalog entries across 207 module
+names. Long API Set and middleware names retain their full registry keys.
+The synthesizer, x86 execution, PE32 loading and ABI conformance suites
+passed. In the initial offline run the loader mapped the ten official DLLs
+and resolved a named export from each with guest initialization disabled.
+A one-minute soak repeated that check 368 times for 3,680 loads and export
+resolutions.
 Tests cover a wrong-architecture guest DLL, a same-architecture depot DLL
 with an unexpected checksum, guest DLL precedence, and an unresolved x86
 call leaving the guest stack untouched. The staging tool also rejected a
 same-size input with the wrong archive digest and left the output unpublished.
+
+On the Series S, the first private preview reproduced a host heap-corruption
+exit during `d3dcompiler_42.dll` initialization. Its import table had mixed
+MSVCRT implementations, and the fault came through the host MSVCRT exit-table
+path. With the provider kept coherent in the second preview, the same PE64
+guest loaded the verified depot DLL, its initializer returned success, and
+`D3DCompile` produced a DXBC blob from a small pixel shader. This exercised the
+native loader and compiler. The other SDK DLLs, the physical x86 path and
+commercial game launches still need equivalent console checks.

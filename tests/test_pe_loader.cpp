@@ -226,6 +226,18 @@ int main(int argc, char** argv) {
   // backend ignores preferred -> delta != 0 -> DIR64 pass must run
   run_case("relocated base (delta != 0, full reloc pass)", file2, size2, true);
 
+  {
+    trt_backend be = {&linux_alloc, &linux_protect, &linux_release, &capture_log, nullptr};
+    const trt_resolver missing{nullptr,
+        [](void*, const char*, const char*, u16) -> void* { return nullptr; }};
+    trt_image* img = nullptr;
+    const trt_image* exports = nullptr;
+    g_cap_log[0] = 0;
+    CHECK(trt_map_pe64_for_dll_strict(&be, &missing, file, size, &img, &exports) == TRT_ERR_IMPORT &&
+              img == nullptr && exports == nullptr && strstr(g_cap_log, "tiramisu_host.dll!"),
+          "strict PE64 mapping names a missing import and discards the image");
+  }
+
   // negative: corrupt MZ
   {
     trt_backend be = {&linux_alloc, &linux_protect, &linux_release, &linux_log, nullptr};

@@ -124,6 +124,10 @@ int trt_map_pe(const trt_backend* be, const trt_resolver* rs,
 int trt_map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
                         const u8* file, size_t file_size, trt_image** out,
                         const trt_image** exports);
+// Require actual providers for a PE64 DLL's imports.
+int trt_map_pe64_for_dll_strict(const trt_backend* be, const trt_resolver* rs,
+                              const u8* file, size_t file_size, trt_image** out,
+                              const trt_image** exports);
 
 // Map a PE32 (32-bit) image: same stages as trt_map_pe, with 4-byte thunks,
 // HIGHLOW relocations against a GUEST-VA base (independent of the host
@@ -270,6 +274,8 @@ int trt_module_query_ordinal(const char* module, u16 ordinal);
 void trt_resolver_default(trt_resolver* out);
 typedef void* (*trt_system_load)(const char* module, const char* symbol);
 void trt_set_system_loader(trt_system_load fn);
+// Look up only the host system export. No guest/native override or stub.
+void* trt_resolve_system_export(const char* module, const char* symbol, u16 ordinal);
 // resolve one module!symbol through the module table (the resolver's
 // implementation; exposed for the boot audit)
 void* trt_resolve_module(void* user, const char* module, const char* symbol,

@@ -723,8 +723,9 @@ static void* resolve_guest_symbol(const char* module, const char* symbol,
     void* fn = trt_pe_find_export(g_be, resolver, img, symbol, ordinal);
     if (fn || optional) return fn;
   }
-  return optional ? trt_resolve_export(module, symbol, ordinal)
-                  : trt_resolve_module(nullptr, module, symbol, ordinal);
+  return optional || trt_runtime_depot_has_source(module)
+      ? trt_resolve_export(module, symbol, ordinal)
+      : trt_resolve_module(nullptr, module, symbol, ordinal);
 }
 
 void* trt_resolve_full(void*, const char* module, const char* symbol, u16 ordinal) {
@@ -749,6 +750,15 @@ static void discard_staged_dlls(dll_load_graph& graph, size_t first, size_t orde
     graph.dlls.pop_back();
   }
   graph.load_order.resize(order_start);
+}
+
+static void* resolve_depot_x64(void*, const char* module, const char* symbol, u16 ordinal) {
+  // These verified Microsoft DLLs import __dllonexit and other stateful
+  // MSVCRT functions. Mixing the guest allocator with host MSVCRT corrupts
+  // the host heap when the CRT initializes its DLL exit table.
+  if (module && (ieq(module, "msvcrt.dll") || ieq(module, "msvcrt")))
+    return trt_resolve_system_export("msvcrt.dll", symbol, ordinal);
+  return trt_runtime_export_resolver()->resolve(nullptr, module, symbol, ordinal);
 }
 
 static trt_image* stage_dll(dll_load_graph& graph, const char* path,
@@ -793,9 +803,12 @@ static trt_image* stage_dll(dll_load_graph& graph, const char* path,
   auto& pending = graph.dlls.emplace_back(staged_dll{name, path, run_entry});
   // Each depot dependency must pass the catalog lookup independently.
   LoadDirGuard dir_guard(from_depot ? nullptr : path);
+  static const trt_resolver depot_x64{nullptr, &resolve_depot_x64};
   ++g_load_depth;
-  const int rc = trt_map_pe_for_dll(g_be, &g_rs, file.get(), size, &pending.image,
-                                   &pending.exports);
+  const int rc = from_depot && g_guest_machine == TRT_PE_MACHINE_X64
+      ? trt_map_pe64_for_dll_strict(g_be, &depot_x64, file.get(), size, &pending.image,
+                                    &pending.exports)
+      : trt_map_pe_for_dll(g_be, &g_rs, file.get(), size, &pending.image, &pending.exports);
   --g_load_depth;
   file.reset();
   if (rc != TRT_OK || !pending.image || graph.failed_cycle) {

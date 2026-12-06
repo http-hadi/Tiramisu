@@ -48,7 +48,7 @@ bool starts_with_ci(const char* s, const char* pfx) {
 }
 
 struct builtin_mod {
-  char name[32];
+  char name[128];  // API Set contracts can exceed a legacy DLL basename.
   trt_route route;
   // the function table is OWNED by the module: several bridges add to the
   // same module (kernel32 gets memory, thread, system and core functions),
@@ -732,6 +732,10 @@ void trt_module_register(const char* name, trt_route route,
   // implementation classification is stale; re-apply on the next query.
   g_impl_applied = false;
   if (!name) return;
+  if (strlen(name) >= sizeof(g_modules[0].name)) {
+    trt_core_log("trt: module registry rejected an overlong module name");
+    return;
+  }
   // last registration wins: a bridge registering "kernel32.dll" after the
   // defaults must REPLACE the default entry, not shadow it (find_module
   // returns the first match).
@@ -914,6 +918,16 @@ void* trt_module_system_fallback(const char* module, const char* symbol) {
 }
 
 void trt_set_system_loader(trt_system_load fn) { g_system_load = fn; }
+
+void* trt_resolve_system_export(const char* module, const char* symbol, u16 ordinal) {
+  if (!g_system_load || !module) return nullptr;
+  char ordinal_name[16];
+  if (!symbol && ordinal) {
+    snprintf(ordinal_name, sizeof(ordinal_name), "#%u", unsigned(ordinal));
+    symbol = ordinal_name;
+  }
+  return symbol ? g_system_load(module, symbol) : nullptr;
+}
 
 void trt_resolver_default(trt_resolver* out) {
   out->user = nullptr;
