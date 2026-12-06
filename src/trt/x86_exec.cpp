@@ -677,6 +677,7 @@ static int x86_trap_dispatch(x86_context* ctx) {
         ctx->execution = X86_EXEC_UNHANDLED_TRAP;
         return -1;
     }
+    if (!sym[0] && ord) snprintf(sym, sizeof(sym), "#%u", (unsigned)ord);
     snprintf(g_x86_last_import, sizeof(g_x86_last_import), "%s!%s", mod,
              sym[0] ? sym : "#ordinal");
     ctx->insn_count++;

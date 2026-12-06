@@ -4789,10 +4789,12 @@ extern "C" uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
 
     uint32_t result = 0;
     const bool handled = special_import(ctx, module, symbol, args, &result) != 0;
-    if (missing && !handled) {
+    const bool unknown_ordinal_abi = symbol && symbol[0] == '#' && nargs < 0 && !cdecl_call;
+    if ((missing || unknown_ordinal_abi) && !handled) {
         // A guessed return or stdcall cleanup can leave a corrupt guest stack.
         char buf[256];
-        snprintf(buf, sizeof(buf), "x86_bridge: reached unresolved import %s!%s; guest stopped",
+        snprintf(buf, sizeof(buf), "x86_bridge: %s for %s!%s; guest stopped",
+                 missing ? "unresolved import" : "unknown ordinal ABI",
                  module, symbol && symbol[0] ? symbol : "#ordinal");
         if (ctx->log) ctx->log(buf);
         *out_nargs = 0;

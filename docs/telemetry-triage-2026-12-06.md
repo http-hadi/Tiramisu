@@ -20,6 +20,12 @@ Eight Half-Life records on `0.2.31.0` show a host access violation at `tiramisu.
 
 The PE32 bridge returned a truncated host pointer from copy and concatenation calls that return the destination. A subsequent call could use that value as a guest address. The shared patch keeps `strcpy`, `strcat`, and `lstrcpyA` in guest memory, returns the guest pointer, and preserves cdecl or stdcall arity. It checks both spans before writing and invalidates affected translated code. Invalid CRT arguments follow guest exception handling. Win32 `lstrcpyA` returns NULL on failure. The regression chains the returned pointer into an API-set string call and exercises page crossings and the end of the guest reservation. A fresh Half-Life run will establish whether this is the reported caller.
 
+### Ordinal imports and PE32 argument counts
+
+The exact source baseline exposed 281 missing PE32 arity entries. The same gap list appeared after the snapshot and string fixes. Wine's DLL specifications, published headers, and the pinned DirectX and GDI+ declarations provide the missing stack sizes. The generated entries cover D3DX9/10/11, MSI, DirectInput, GDI+, comctl32, and the DirectX setup version query. The dispatcher now includes the actual ordinal in the lookup and the last-import diagnostic. An ordinal without a known stack convention stops in the guest before the bridge changes its stack.
+
+Twenty-three entries cover the Windows Installer ordinals recorded by the earlier Brawlhalla triage. The Xbox runtime has no Windows Installer database. Record creation returns a NULL handle, unknown products and components return `INSTALLSTATE_UNKNOWN`, and installer UI queries return their own no-change values. Other installer calls retain their explicit failure status. The regression enters actual ordinal traps and checks the return value, instruction pointer, and stack adjustment. ABI conformance covers stack metadata. Graphics output, COM interfaces, and installer behavior require separate tests.
+
 ## Remaining fault groups
 
 | Records | Signature | Evidence still needed |
@@ -30,6 +36,6 @@ The PE32 bridge returned a truncated host pointer from copy and concatenation ca
 | 1 | Buckshot Roulette native device-path fault at `d3d11on12.dll+0x4336c` on `0.2.32.0` | Collect a stack, active backend and its last resource operation. This row recorded zero presents and no failing graphics call. |
 | 1 | God of War native entry access violation on `0.2.30.0` | Repeat with the verified CRT depot and the original bundled middleware. The old row's unresolved CRT and middleware symbols do not identify a reached failing call. |
 | 1 | Hotline Miami 2 PE32 access violation on `0.2.27.0` | Retest the x87 math and x86 exception fixes already in the runtime, then identify the first new failure. |
-| 2 | One Brawlhalla launch/crash pair in `Adobe AIR.dll+0x1a0009` on `0.2.26.0` | Retest the DDE and module-resolution changes. Capture the first invalid argument or unresolved call in the AIR path if it still fails. |
+| 2 | One Brawlhalla launch/crash pair in `Adobe AIR.dll+0x1a0009` on `0.2.26.0` | Retest the DDE, module-resolution and MSI ordinal changes. Capture the first invalid argument or unresolved call in the AIR path if it still fails. |
 
 For console validation, keep the shipped version and executable hash with each run. Verify rendered menus and player input, then test a real level, audio and save/reload where the title supports them. A clean API fixture covers the runtime behavior it exercises.

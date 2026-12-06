@@ -673,6 +673,41 @@ static void model_launcher_child(const char* exe, const char* cmdline, int* pid)
          strcmp(cmdline, "launcher-fixture.exe --probe") == 0 ? 7300 : -1;
 }
 
+static void test_pe32_ordinal_dispatch() {
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  if (!ctx.mem.base) { check(false, "reserve PE32 ordinal test address space"); return; }
+  constexpr u32 stack = 0x30000u, resume = 0x10000u;
+  struct ordinal_case { u32 number, args, result; };
+  for (const auto item : {ordinal_case{8, 1, 1603}, ordinal_case{17, 1, 0},
+                          ordinal_case{113, 1, UINT32_MAX}, ordinal_case{137, 3, 0},
+                          ordinal_case{153, 6, 1603}}) {
+    auto fn = trt_resolve_export("msi.dll", nullptr, (u16)item.number);
+    check(fn != nullptr, "resolve the MSI ordinal referenced by telemetry");
+    if (!fn) continue;
+    ctx.regs.eip = trt_pe32_bind_dynamic("msi.dll", nullptr, item.number, fn);
+    ctx.regs.esp = stack;
+    ctx.execution = X86_EXEC_OK;
+    ctx.running = 1;
+    x86_mem_write32(&ctx, stack, resume);
+    for (u32 i = 1; i <= item.args; ++i) x86_mem_write32(&ctx, stack + i * 4, 0);
+    check(x86_step(&ctx) == 0 && ctx.running && ctx.regs.eip == resume &&
+              ctx.regs.esp == stack + (item.args + 1) * 4 && ctx.regs.eax == item.result,
+          "PE32 MSI ordinal uses the real stack arity and its documented failure value");
+  }
+  // A resolved address alone does not establish the calling convention.
+  auto unused = trt_resolve_export("msi.dll", nullptr, 8);
+  if (unused) {
+    ctx.regs.eip = trt_pe32_bind_dynamic("msi.dll", nullptr, 65534u, unused);
+    ctx.regs.esp = stack;
+    ctx.running = 1;
+    x86_step(&ctx);
+    check(!ctx.running && ctx.execution == X86_EXEC_UNHANDLED_TRAP && ctx.regs.esp == stack,
+          "PE32 ordinal without a known ABI stops before adjusting the guest stack");
+  }
+  x86_mem_free(&ctx);
+}
+
 static void test_toolhelp_module_walk() {
   const char* kernel = "kernel32.dll";
   auto load_module = resolve_fn<void*(TRT_STDCALL*)(const char*)>(kernel, "GetModuleHandleA");
@@ -941,6 +976,7 @@ int main(int argc, char** argv) {
   test_abi_and_pe32_crt();
   test_pe32_ansi_strings();
   test_toolhelp_module_walk();
+  test_pe32_ordinal_dispatch();
   test_game_api_resolutions();
   test_d3dx10_matrix_math();
 

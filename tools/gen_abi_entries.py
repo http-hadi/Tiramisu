@@ -117,6 +117,7 @@ SPEC_FOR_MODULE = {
     "ktmw32": "ktmw32",
     "mfplat": "mfplat",
     "mfreadwrite": "mfreadwrite",
+    "msi": "msi",
     "mpr": "mpr",
     "mscoree": "mscoree",
     "msvcrt": "msvcrt",
@@ -191,6 +192,7 @@ SYMBOL_ALIAS: dict[tuple[str, str], str] = {}
 # Extra specs to consult when the module registers a neighbour's exports too
 # (the d3dx10 runtimes ship the D3DX11 entry points as well).
 SPEC_FALLBACK: dict[str, list[str]] = {
+    "dinput8": ["dinput"],
     "d3dx10_33": ["d3dx11_43"],
     "d3dx10_34": ["d3dx11_43"],
     "d3dx10_35": ["d3dx11_43"],
@@ -289,6 +291,22 @@ def headers_for(mod: str) -> list[str]:
 # is auditable instead of guessed.  (module-independent: these names belong to
 # one API each.)
 PINNED: dict[str, tuple[str, int, int, str]] = {
+    "D3DX10CreateFontW": (
+        "stdcall", 12, 0, "Microsoft DirectX SDK d3dx10core.h (device, font fields, face name, output)"),
+    "D3DXMatrixScaling": (
+        "stdcall", 4, 0, "Microsoft DirectX SDK d3dx10math.h (output, sx, sy, sz)"),
+    "D3DXMatrixOrthoOffCenterLH": (
+        "stdcall", 7, 0, "Microsoft DirectX SDK d3dx10math.h (output and six float bounds)"),
+    "DirectXSetupGetVersion": (
+        "stdcall", 2, 0, "Microsoft DirectX SDK dsetup.h (version, revision)"),
+    "GdipCreateHBITMAPFromBitmap": (
+        "stdcall", 3, 0, "Microsoft Windows SDK gdiplusflat.h (bitmap, HBITMAP output, background)"),
+    "GdipGetGenericFontFamilySansSerif": (
+        "stdcall", 1, 0, "Microsoft Windows SDK gdiplusflat.h (font family output)"),
+    "GdipSetStringFormatLineAlign": (
+        "stdcall", 2, 0, "Microsoft Windows SDK gdiplusflat.h (format, alignment)"),
+    "GdipStringFormatGetGenericTypographic": (
+        "stdcall", 1, 0, "Microsoft Windows SDK gdiplusflat.h (format output)"),
     "D3DX11CreateShaderResourceViewFromFileA": (
         "stdcall", 6, 0,
         "learn.microsoft.com/windows/win32/direct3d11/"

@@ -2486,13 +2486,19 @@ static u32 TRT_GUEST_ABI bth_BluetoothSdpGetContainerElementData(const void*, u3
 // ---- msi.dll: Windows Installer, imported BY ORDINAL by Brawlhalla's
 // updater component (telemetry: 23 distinct ordinals). Ordinal->name map
 // from Wine's dlls/msi/msi.spec. No installer database exists on the
-// console, so every entry fails the way an installer call with no
-// applicable product does: ERROR_INSTALL_FAILURE (1603). ----
+// console. Status-returning operations fail with ERROR_INSTALL_FAILURE;
+// record, product state and UI calls use their own return types. ----
 static u32 TRT_GUEST_ABI msi_fail() { return 1603; }
+static u32 TRT_GUEST_ABI msi_no_record(u32) { return 0; }
+static i32 TRT_GUEST_ABI msi_product_unknown(const u16*) { return -1; }
+static i32 TRT_GUEST_ABI msi_component_unknown(const u16*, u16*, u32*) { return -1; }
+static i32 TRT_GUEST_ABI msi_product_component_unknown(const u16*, const u16*, u16*, u32*) { return -1; }
+static void* TRT_GUEST_ABI msi_no_external_ui(void*, u32, void*) { return nullptr; }
+static u32 TRT_GUEST_ABI msi_no_internal_ui_change(u32, void**) { return 0; }
 static const trt_named_fn k_msi_fns[] = {
     {"#8", (void*)&msi_fail},     // MsiCloseHandle
     {"#16", (void*)&msi_fail},    // MsiConfigureProductW
-    {"#17", (void*)&msi_fail},    // MsiCreateRecord
+    {"#17", (void*)&msi_no_record},    // MsiCreateRecord
     {"#20", (void*)&msi_fail},    // MsiDatabaseCommit
     {"#32", (void*)&msi_fail},    // MsiDatabaseOpenViewW
     {"#37", (void*)&msi_fail},    // MsiEnumClientsW
@@ -2500,18 +2506,18 @@ static const trt_named_fn k_msi_fns[] = {
     {"#78", (void*)&msi_fail},    // MsiGetSummaryInformationW
     {"#84", (void*)&msi_fail},    // MsiInstallMissingComponentW
     {"#88", (void*)&msi_fail},    // MsiInstallProductW
-    {"#90", (void*)&msi_fail},    // MsiLocateComponentW
+    {"#90", (void*)&msi_component_unknown},    // MsiLocateComponentW
     {"#92", (void*)&msi_fail},    // MsiOpenDatabaseW
     {"#96", (void*)&msi_fail},    // MsiOpenProductW
-    {"#113", (void*)&msi_fail},   // MsiQueryProductStateW
+    {"#113", (void*)&msi_product_unknown},   // MsiQueryProductStateW
     {"#121", (void*)&msi_fail},   // MsiRecordSetInteger
     {"#125", (void*)&msi_fail},   // MsiRecordSetStringW
-    {"#137", (void*)&msi_fail},   // MsiSetExternalUIW
-    {"#141", (void*)&msi_fail},   // MsiSetInternalUI
+    {"#137", (void*)&msi_no_external_ui},   // MsiSetExternalUIW
+    {"#141", (void*)&msi_no_internal_ui_change},   // MsiSetInternalUI
     {"#151", (void*)&msi_fail},   // MsiSummaryInfoPersist
     {"#153", (void*)&msi_fail},   // MsiSummaryInfoSetPropertyW
     {"#159", (void*)&msi_fail},   // MsiViewExecute
-    {"#173", (void*)&msi_fail},   // MsiGetComponentPathW
+    {"#173", (void*)&msi_product_component_unknown},   // MsiGetComponentPathW
     {"#205", (void*)&msi_fail},   // MsiEnumRelatedProductsW
 };
 
