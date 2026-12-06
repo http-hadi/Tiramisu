@@ -242,6 +242,16 @@ struct trt_needs_row {
   const char* shims;
   const char* notes;
 };
+struct trt_runtime_row {
+  const char* runtime;
+  const char* modules;  // comma-separated module names
+};
+struct trt_engine_needs_row {
+  int engine_type;
+  const char* runtimes;  // comma-separated runtime ids
+  const char* shims;     // comma-separated module:bridge pairs
+  const char* notes;
+};
 #include "gen_game_needs.inc"
 
 static std::string needs_normalize(const char* s) {
@@ -388,6 +398,12 @@ bool write_profile_json(const std::string& base_dir,
             json_escape(p->needs_runtimes[i]).c_str());
   }
   fprintf(pf, "]},\n");
+  fprintf(pf, "  \"synthesized_modules\": [");
+  for (size_t i = 0; i < p->synthesized_modules.size(); ++i) {
+    fprintf(pf, "%s\"%s\"", i ? ", " : "",
+            json_escape(p->synthesized_modules[i]).c_str());
+  }
+  fprintf(pf, "],\n");
   fprintf(pf, "  \"cmdline\": [");
   for (size_t i = 0; i < p->cmdline_args.size(); ++i) {
     fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->cmdline_args[i]).c_str());
@@ -1678,6 +1694,53 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   //     (required runtimes and their servicing shims, engine detail,
   //     known anti-cheat) into the profile.
   {
+    // General engine profile first: what this engine's runtime always
+    // needs, whatever the title (data/engine-needs.json). The per-game
+    // record below is only an exception layer on top of this.
+    for (int i = 0; i < k_engine_needs_count; ++i) {
+      if (k_engine_needs[i].engine_type != (int)out_profile->engine_type)
+        continue;
+      auto split_csv = [](const char* csv, std::vector<std::string>* dst,
+                          bool dedup) {
+        if (!csv) return;
+        std::string s = csv;
+        size_t pos = 0;
+        while (pos <= s.size()) {
+          size_t comma = s.find(',', pos);
+          std::string one =
+              s.substr(pos, comma == std::string::npos
+                                ? std::string::npos
+                                : comma - pos);
+          if (!one.empty() &&
+              (!dedup || std::find(dst->begin(), dst->end(), one) ==
+                             dst->end()))
+            dst->push_back(one);
+          if (comma == std::string::npos) break;
+          pos = comma + 1;
+        }
+      };
+      split_csv(k_engine_needs[i].runtimes, &out_profile->needs_runtimes,
+                true);
+      std::vector<std::string> pairs;
+      split_csv(k_engine_needs[i].shims, &pairs, false);
+      for (const auto& pair : pairs) {
+        size_t colon = pair.find(':');
+        if (colon != std::string::npos) {
+          add_shim(pair.substr(0, colon).c_str(),
+                   pair.substr(colon + 1).c_str());
+        }
+      }
+      char line[512];
+      snprintf(line, sizeof(line),
+               "synthesizer: engine needs for %s: runtimes %s",
+               trt_engine_type_name(out_profile->engine_type),
+               k_engine_needs[i].runtimes ? k_engine_needs[i].runtimes
+                                          : "");
+      trt_core_log(line);
+      break;
+    }
+  }
+  {
     trt_game_needs needs;
     if (trt_game_needs_lookup(game_name.c_str(),
                               out_profile->main_exe_rel.c_str(), &needs)) {
@@ -1699,7 +1762,16 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
           pos = comma + 1;
         }
       };
-      split_csv(needs.runtimes, &out_profile->needs_runtimes);
+      {
+        std::vector<std::string> rec_rts;
+        split_csv(needs.runtimes, &rec_rts);
+        for (const auto& r : rec_rts) {
+          if (std::find(out_profile->needs_runtimes.begin(),
+                        out_profile->needs_runtimes.end(),
+                        r) == out_profile->needs_runtimes.end())
+            out_profile->needs_runtimes.push_back(r);
+        }
+      }
       std::vector<std::string> shim_pairs;
       split_csv(needs.shims, &shim_pairs);
       for (const auto& pair : shim_pairs) {
@@ -1714,6 +1786,39 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
                "synthesizer: needs-db match for %s: %s (runtimes: %s)",
                game_name.c_str(), out_profile->needs_engine_detail.c_str(),
                needs.runtimes ? needs.runtimes : "");
+      trt_core_log(line);
+    }
+  }
+
+  // 9c. Mount composition: every imported module ends up serviced.
+  //     Bridges and OS modules bind natively; a module bundled with the
+  //     game loads as guest code; anything else is mounted on a
+  //     synthesized shim (shims.txt -> loader STUB route ->
+  //     trt_dynamic_synthesize_api) so its imports bind instead of
+  //     failing the load.
+  {
+    std::vector<std::string> bundled;
+    for (const auto& f : all_files) {
+      size_t slash = f.find_last_of("/\\");
+      std::string base =
+          lower_str(slash == std::string::npos ? f : f.substr(slash + 1));
+      if (std::find(bundled.begin(), bundled.end(), base) == bundled.end())
+        bundled.push_back(base);
+    }
+    for (const auto& m : out_profile->imported_modules) {
+      if (m.empty()) continue;
+      if (trt_module_serviceable(m.c_str())) continue;
+      if (std::find(bundled.begin(), bundled.end(), m) != bundled.end())
+        continue;
+      add_shim(m.c_str(), "synth_stub");
+      out_profile->synthesized_modules.push_back(m);
+    }
+    if (!out_profile->synthesized_modules.empty()) {
+      char line[512];
+      snprintf(line, sizeof(line),
+               "synthesizer: %zu imported module(s) mounted on "
+               "synthesized shims",
+               out_profile->synthesized_modules.size());
       trt_core_log(line);
     }
   }
@@ -1975,6 +2080,7 @@ extern "C" const char* trt_preflight_blocker_name(unsigned flag) {
     case TRT_PRE_GFX_NOT_EXECUTED: return "gfx_not_executed";
     case TRT_PRE_NO_COMPOSITOR: return "no_compositor";
     case TRT_PRE_ANTI_CHEAT: return "anti_cheat";
+    case TRT_PRE_UNMET_NEEDS: return "unmet_needs";
     case TRT_PRE_STUB_MODULES: return "stub_modules";
     default: return "unknown";
   }
@@ -2165,6 +2271,51 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
               ? ""
               : " (" + prof->needs_engine_detail + ")"));
   }
+  if (!prof->needs_runtimes.empty()) {
+    // A need is unmet when nothing here can service it: module runtimes
+    // need at least one module the catalog routes to a bridge or the OS;
+    // xna/dotnet are served by the Mono host instead of a module.
+    std::vector<std::string> unmet;
+    for (const auto& rt : prof->needs_runtimes) {
+      if (rt == "xna" || rt.rfind("dotnet", 0) == 0) {
+        if (!c->mono_host) unmet.push_back(rt + " (no Mono host)");
+        continue;
+      }
+      const char* mods = nullptr;
+      for (int i = 0; i < k_runtime_modules_count; ++i) {
+        if (rt == k_runtime_modules[i].runtime) {
+          mods = k_runtime_modules[i].modules;
+          break;
+        }
+      }
+      if (!mods) continue;  // fonts / OS-version verbs: no module surface
+      bool any = false;
+      std::string missing;
+      std::string ms = mods;
+      size_t pos = 0;
+      while (pos <= ms.size()) {
+        size_t comma = ms.find(',', pos);
+        std::string one =
+            ms.substr(pos, comma == std::string::npos ? std::string::npos
+                                                      : comma - pos);
+        if (!one.empty()) {
+          if (trt_module_serviceable(one.c_str()))
+            any = true;
+          else
+            missing += (missing.empty() ? "" : ", ") + one;
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+      }
+      if (!any) unmet.push_back(rt + " (" + missing + ")");
+    }
+    if (!unmet.empty()) {
+      block(TRT_PRE_UNMET_NEEDS,
+            "game-needs database: required runtimes have no servicing "
+            "bridge here (" +
+                join(unmet, 3) + ")");
+    }
+  }
   if (!stub_core.empty()) {
     block(TRT_PRE_STUB_MODULES,
           "graphics/audio imports bind to stubs (" + join(stub_core, 4) +
@@ -2176,6 +2327,13 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
   // Non-graphics modules registered as stubs are deliberately not listed: the
   // OS surface (advapi32/user32/ws2_32) is registered by the host's own bridge
   // pass, and naming it here would blame a stub for a module that is served.
+
+  if (!prof->synthesized_modules.empty()) {
+    note("mounted on synthesized shims (" +
+         join(prof->synthesized_modules, 4) +
+         "): unknown imports are generated fail-visible stubs, not real "
+         "implementations");
+  }
 
   // 6. Advisory facts that change online behaviour, not launches.
   if (prof->has_steam && !prof->steam_appid) {

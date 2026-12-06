@@ -132,6 +132,10 @@ struct trt_engine_profile {
   std::vector<std::string> needs_runtimes;
   std::string needs_engine_detail;
   bool needs_anticheat = false;
+  // Mount composition: imported modules with no bridge, no OS copy and
+  // no bundled file — the loader mounts these on synthesized shims
+  // (shims.txt -> STUB route -> trt_dynamic_synthesize_api).
+  std::vector<std::string> synthesized_modules;
   // Lower-case imports from the executable and its reachable bundled DLLs.
   std::vector<std::string> imported_modules;
   // Ordinary imports reachable without following a delay-loaded dependency.
@@ -177,6 +181,7 @@ enum trt_preflight_blocker {
   TRT_PRE_NO_COMPOSITOR = 1u << 5,    // pixels cannot reach a window
   TRT_PRE_ANTI_CHEAT = 1u << 6,       // EAC / BattlEye imported
   TRT_PRE_STUB_MODULES = 1u << 7      // graphics/audio imports serviced by stubs
+  ,TRT_PRE_UNMET_NEEDS = 1u << 8      // game-needs runtimes with no servicing bridge/host
 };
 
 struct trt_preflight_report {

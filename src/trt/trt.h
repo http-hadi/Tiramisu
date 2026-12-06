@@ -243,6 +243,10 @@ void trt_module_register(const char* name, trt_route route,
 trt_route trt_module_route(const char* name);
 // Built-in registry lookup without reading per-title shims or loading DLLs.
 trt_route trt_module_catalog_route(const char* name);
+// Loader-discipline serviceability: 1 when an import of this module can
+// be satisfied here — a console alias (dll_alias_lookup), a BUILTIN
+// bridge, or a SYSTEM module the console ships. 0 otherwise.
+int trt_module_serviceable(const char* name);
 // Override the implementation class of an already-registered symbol.
 // Bridges call this at boot for functions whose behavior is recorded or
 // named-silent. Returns 1 when the symbol was found and marked.

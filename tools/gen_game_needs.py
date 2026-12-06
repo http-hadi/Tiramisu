@@ -48,9 +48,26 @@ def cstr(s) -> str:
     return '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+ENGINE_TYPES = {
+    "unknown": 0,
+    "unity_il2cpp": 1,
+    "unity_mono": 2,
+    "unreal": 3,
+    "godot": 4,
+    "gamemaker": 5,
+    "fna_xna": 6,
+    "source": 7,
+    "custom_native": 8,
+    "managed_dotnet": 9,
+    "universal": 10,
+    "adobe_air": 11,
+}
+
+
 def main() -> int:
     src_path = sys.argv[1] if len(sys.argv) > 1 else "data/game-needs.json"
     out_path = sys.argv[2] if len(sys.argv) > 2 else "src/trt/gen_game_needs.inc"
+    engine_path = sys.argv[3] if len(sys.argv) > 3 else "data/engine-needs.json"
     records = json.load(open(src_path))
     rows = []
     seen = set()
@@ -90,6 +107,43 @@ def main() -> int:
         f.write("\n};\n")
         f.write("static const int k_game_needs_count =\n")
         f.write("    (int)(sizeof(k_game_needs) / sizeof(k_game_needs[0]));\n")
+        f.write("\n// Runtime id -> the bridge-serviced modules that satisfy it\n")
+        f.write("// (module names only; routes are checked live against the\n")
+        f.write("// module catalog by the launch preflight).\n")
+        f.write("static const trt_runtime_row k_runtime_modules[] = {\n")
+        for rt in sorted(RUNTIME_SHIMS):
+            mods = sorted({p.split(":")[0] for p in RUNTIME_SHIMS[rt].split(",") if p})
+            f.write("  {%s, %s},\n" % (cstr(rt), cstr(",".join(mods))))
+        f.write("};\n")
+        f.write("static const int k_runtime_modules_count =\n")
+        f.write("    (int)(sizeof(k_runtime_modules) / sizeof(k_runtime_modules[0]));\n")
+        # General engine profiles: what an engine's runtime always needs,
+        # independent of the title. This is the composition layer — the
+        # per-game table above is only an exception list on top of it.
+        engine_records = json.load(open(engine_path))
+        f.write("\n// General engine requirement profiles, keyed by\n")
+        f.write("// trt_engine_type. Fields: engine_type, runtimes (csv),\n")
+        f.write("// shims (csv of module:bridge), notes.\n")
+        f.write("static const trt_engine_needs_row k_engine_needs[] = {\n")
+        for r in engine_records:
+            et = ENGINE_TYPES[r["engine"]]
+            shims = list(r.get("shims", []))
+            for rt in r.get("runtimes", []):
+                for pair in RUNTIME_SHIMS.get(rt, "").split(","):
+                    if pair and pair not in shims:
+                        shims.append(pair)
+            f.write(
+                "  {%d, %s, %s, %s},\n"
+                % (
+                    et,
+                    cstr(",".join(r.get("runtimes", []))),
+                    cstr(",".join(shims)),
+                    cstr(r.get("notes") or ""),
+                )
+            )
+        f.write("};\n")
+        f.write("static const int k_engine_needs_count =\n")
+        f.write("    (int)(sizeof(k_engine_needs) / sizeof(k_engine_needs[0]));\n")
     print(f"wrote {out_path}: {len(rows)} game-needs records")
     return 0
 
