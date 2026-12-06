@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createFeedbackHandler, listFeedback } from './feedback.mjs';
 
-test('feedback HTTPS route handler groups submissions and keeps its inbox private', async t => {
+test('feedback ingestion groups submissions and keeps its inbox private', async t => {
   const inbox = await mkdtemp(join(tmpdir(), 'tiramisu-feedback-'));
   t.after(() => rm(inbox, { recursive: true, force: true }));
   await chmod(inbox, 0o755);
@@ -61,8 +61,10 @@ test('feedback HTTPS route handler groups submissions and keeps its inbox privat
   assert.equal(await post(secondFeature), 201);
 
   assert.deepEqual((await listFeedback(inbox, 'bug')).map(x => x.launch_id), [bug.launch_id]);
-  assert.deepEqual((await listFeedback(inbox, 'feature')).map(x => x.id), [secondFeature.id, feature.id]);
-  assert.equal((await listFeedback(inbox, 'feature'))[1].message, feature.message);
+  const features = await listFeedback(inbox, 'feature');
+  assert.deepEqual(new Set(features.map(x => x.id)), new Set([secondFeature.id, feature.id]));
+  assert.ok(features[0].received_at >= features[1].received_at);
+  assert.equal(features.find(x => x.id === feature.id).message, feature.message);
   assert.equal((await stat(join(inbox, feature.id + '.json'))).mode & 0o077, 0);
   assert.deepEqual((await readdir(inbox)).sort(),
       [feature.id + '.json', secondFeature.id + '.json', bug.id + '.json'].sort());

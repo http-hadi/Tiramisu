@@ -150,6 +150,7 @@ int main() {
   // 4. Missing-API census + 64-entry cap + frequency ordering
   {
     longan::telemetry_begin_session("C:\\games\\MyGame", "Binaries\\Win64\\MyGame.exe");
+    CHECK(longan::telemetry_session_report_id().empty(), "opted-out session has no report reference");
     CHECK(longan::telemetry_session_game() == "MyGame", "session game leaf extracted");
     CHECK(longan::telemetry_session_exe() == "MyGame.exe", "session exe leaf extracted");
     CHECK(longan::telemetry_session_launches() == 1, "session_launches increments");
@@ -741,6 +742,7 @@ int main() {
     // ---- Detection completeness: progress / last events / survived
     // exceptions / peak memory / presents / missing-API call counts ----
     longan::telemetry_begin_session("C:\\Games\\DeepGame", "deep.exe");
+    CHECK(longan::telemetry_session_report_id().empty(), "a new session has no queued report to link");
     longan::telemetry_mark_progress("device11");
     longan::telemetry_mark_progress("first_frame");
     longan::telemetry_mark_progress("device11");  // duplicate: recorded once
@@ -779,6 +781,10 @@ int main() {
           "deep crash record queued");
     const auto dfiles = longan::telemetry_queue_files(local_state);
     const std::string djson2 = dfiles.empty() ? std::string() : slurp(dfiles.back());
+    const auto report_id = longan::telemetry_session_report_id();
+    CHECK(looks_like_uuid_v4(report_id) && report_id != uuid1 &&
+          djson2.find("\"launch_id\":\"" + report_id + '"') != std::string::npos,
+          "queued crash records expose a per-launch reference distinct from the install ID");
     CHECK(djson2.find("\"progress\":[\"device11\",\"first_frame\",\"steam\"]") !=
                   std::string::npos &&
               djson2.find("\"exc_seen\":[\"0xe06d7363 x2\",\"0x406d1388\"]") !=
@@ -809,6 +815,8 @@ int main() {
             "exit record queued");
       const auto xfiles = longan::telemetry_queue_files(local_state);
       const std::string xjson = xfiles.empty() ? std::string() : slurp(xfiles.back());
+      CHECK(xjson.find("\"launch_id\":\"" + report_id + '"') != std::string::npos,
+            "crash and launch records from the same run share the same reference");
       CHECK(xjson.find("\"exit_caller\":\"[GUEST] GameAssembly.dll+0x1234\"") !=
                     std::string::npos &&
                 xjson.find("\"fault_module\":\"GameAssembly.dll\"") !=
