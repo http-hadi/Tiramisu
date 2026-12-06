@@ -103,6 +103,22 @@ isolation require platform support beyond a DLL catalog.
 
 ## Validation
 
+The mounted launch changes passed 302 synthesizer checks and 444 runtime
+regression checks. They cover an overridden PE32 executable, a materialized
+disc executable, explicit AppID matching and the separate writable reports.
+The Microsoft archive staged ten approved DLLs. An independent verifier
+accepted all ten for their intended architectures and rejected each one
+when checked against the opposite architecture. The Xbox UWP host also built.
+
+In the signed Series S preview `0.2.40.3`, pressing Play on a PE64 fixture
+matched its explicit AppID, provisioned `d3dcompiler_42.dll` from the staged
+source, and bound the import against the verified DLL. The guest compiled a
+pixel shader to DXBC, presented OpenGL output through the D3D11-backed WGL
+bridge, and returned its full success mask of 511. The second run reused the
+verified cache and produced the same result. The regular dashboard was
+restored. This exercise uses a synthetic executable. The HTTPS transport and
+individual commercial games need their own on-console runs.
+
 The offline build exported 7,494 unique catalog entries across 207 module
 names. Long API Set and middleware names retain their full registry keys.
 The synthesizer, x86 execution, PE32 loading and ABI conformance suites
