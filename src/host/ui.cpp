@@ -3,6 +3,8 @@
 // Tiramisu dashboard, controllers, settings, and in-game overlays.
 #include "ui.h"
 #include "dashboard_motion_editor.h"
+#include "dashboard_text.h"
+#include "console_detect.h"
 #include "host_log.h"
 #include <d2d1effects.h>
 #include <winrt/base.h>
@@ -48,6 +50,11 @@ ID2D1DeviceContext* g_ctx = nullptr;
 ID2D1Device* g_d2d_device = nullptr;
 IDXGISwapChain1* g_swap = nullptr;
 IDWriteFactory* g_dw = nullptr;
+dashboard_text_cache g_dashboard_text;
+thread_local bool t_host_draw = false;
+bool g_last_gen_ui = false;
+winrt::com_ptr<ID2D1PathGeometry> g_wifi_arcs;
+winrt::com_ptr<ID2D1LinearGradientBrush> g_specular_rim, g_cover_scrim, g_ambient_scrim;
 
 // Brushes
 ID2D1SolidColorBrush* g_br_white = nullptr;     // #FFFFFF crisp pure white
@@ -506,6 +513,7 @@ inline float ease_out_quart(float p) {
 // Hardware-accelerated Direct2D entrance choreography scope (slide + scale + fade).
 // Zero-cost fast path once settled (clock >= delay + dur).
 struct anim_scope {
+  bool transformed = false;
   bool pushed = false;
   bool visible = true;
   D2D1::Matrix3x2F prev_xf = D2D1::Matrix3x2F::Identity();
@@ -532,19 +540,20 @@ struct anim_scope {
       xf = D2D1::Matrix3x2F::Scale(s, s, D2D1::Point2F(cx, cy)) * xf;
     }
     g_ctx->SetTransform(xf * prev_xf);
+    transformed = true;
 
-    D2D1_LAYER_PARAMETERS1 lp = D2D1::LayerParameters1(
-        D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        D2D1::IdentityMatrix(), alpha, nullptr, D2D1_LAYER_OPTIONS1_NONE);
-    g_ctx->PushLayer(lp, nullptr);
-    pushed = true;
+    if (alpha < 1.0f) {
+      D2D1_LAYER_PARAMETERS1 lp = D2D1::LayerParameters1(
+          D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+          D2D1::IdentityMatrix(), alpha, nullptr, D2D1_LAYER_OPTIONS1_NONE);
+      g_ctx->PushLayer(lp, nullptr);
+      pushed = true;
+    }
   }
 
   ~anim_scope() {
-    if (pushed) {
-      g_ctx->PopLayer();
-      g_ctx->SetTransform(prev_xf);
-    }
+    if (pushed) g_ctx->PopLayer();
+    if (transformed) g_ctx->SetTransform(prev_xf);
   }
 };
 
@@ -569,26 +578,31 @@ void text_out_line(IDWriteTextFormat* fmt, float x, float y, float w, float h,
   if (!fmt || !s || !br || !g_dw || w <= 2.0f || h <= 2.0f) return;
   const UINT32 len = (UINT32)wcslen(s);
   if (len == 0) return;
-  IDWriteTextLayout* layout = nullptr;
-  if (FAILED(g_dw->CreateTextLayout(s, len, fmt, w, h, &layout)) || !layout) {
-    text_out(fmt, x, y, w, h, s, br, align, valign);
-    return;
-  }
-  layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-  layout->SetTextAlignment(align);
-  layout->SetParagraphAlignment(valign);
-  IDWriteInlineObject* ell = nullptr;
-  if (SUCCEEDED(g_dw->CreateEllipsisTrimmingSign(fmt, &ell)) && ell) {
-    DWRITE_TRIMMING tr{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-    layout->SetTrimming(&tr, ell);
-    ell->Release();
+  const std::wstring_view text(s, len);
+  const bool cache = t_host_draw && len <= 512;
+  IDWriteTextLayout* layout = cache ? g_dashboard_text.find(fmt, w, h, align, valign, text) : nullptr;
+  winrt::com_ptr<IDWriteTextLayout> created;
+  if (!layout) {
+    if (FAILED(g_dw->CreateTextLayout(s, len, fmt, w, h, created.put())) || !created) {
+      text_out(fmt, x, y, w, h, s, br, align, valign);
+      return;
+    }
+    layout = created.get();
+    layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    layout->SetTextAlignment(align);
+    layout->SetParagraphAlignment(valign);
+    winrt::com_ptr<IDWriteInlineObject> ell;
+    if (SUCCEEDED(g_dw->CreateEllipsisTrimmingSign(fmt, ell.put())) && ell) {
+      DWRITE_TRIMMING tr{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+      if (SUCCEEDED(layout->SetTrimming(&tr, ell.get())) && cache)
+        g_dashboard_text.remember(fmt, w, h, align, valign, text, created);
+    }
   }
   if (shadow && g_br_shadow) {
     g_ctx->DrawTextLayout({x, y + sc(2.0f)}, layout, g_br_shadow,
                           D2D1_DRAW_TEXT_OPTIONS_CLIP);
   }
   g_ctx->DrawTextLayout({x, y}, layout, br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-  layout->Release();
 }
 
 float measure_text_width(IDWriteTextFormat* fmt, const wchar_t* s) {
@@ -641,25 +655,35 @@ void stroke_rrect(float x, float y, float w, float h, float rad, ID2D1Brush* br,
   g_ctx->DrawRoundedRectangle(&rr, br, stroke_w);
 }
 
+// Brushes belong to the D2D context. Reposition the same brush for each draw.
+template <size_t N>
+ID2D1LinearGradientBrush* position_gradient(winrt::com_ptr<ID2D1LinearGradientBrush>& brush,
+    const D2D1_GRADIENT_STOP (&stops)[N], D2D1_POINT_2F start, D2D1_POINT_2F end) {
+  if (!brush) {
+    winrt::com_ptr<ID2D1GradientStopCollection> colors;
+    if (FAILED(g_ctx->CreateGradientStopCollection(stops, N, colors.put())) ||
+        FAILED(g_ctx->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(start, end), colors.get(), brush.put())))
+      return nullptr;
+  } else {
+    brush->SetStartPoint(start);
+    brush->SetEndPoint(end);
+  }
+  return brush.get();
+}
+
 void draw_top_specular_rim(float x, float y, float w, float rad, float alpha = 0.24f) {
   if (!motion::enabled(motion::glass)) return;
   const float inset = std::min(rad * 0.85f, w * 0.22f);
-  D2D1_GRADIENT_STOP st[3] = {
+  const D2D1_GRADIENT_STOP st[3] = {
       {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
-      {0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, alpha)},
+      {0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)},
       {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)}};
-  ID2D1GradientStopCollection* gsc = nullptr;
-  if (SUCCEEDED(g_ctx->CreateGradientStopCollection(st, 3, &gsc))) {
-    ID2D1LinearGradientBrush* lgb = nullptr;
-    if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties({x + inset, y + 1.0f},
-                                                {x + w - inset, y + 1.0f}),
-            gsc, &lgb))) {
-      g_ctx->DrawLine({x + inset, y + sc(1.2f)}, {x + w - inset, y + sc(1.2f)},
-                      lgb, sc(1.4f));
-      lgb->Release();
-    }
-    gsc->Release();
+  if (auto* brush = position_gradient(g_specular_rim, st,
+          {x + inset, y + 1.0f}, {x + w - inset, y + 1.0f})) {
+    brush->SetOpacity(alpha);
+    g_ctx->DrawLine({x + inset, y + sc(1.2f)}, {x + w - inset, y + sc(1.2f)},
+                    brush, sc(1.4f));
   }
 }
 
@@ -764,8 +788,7 @@ ID2D1Bitmap* get_portrait_bitmap(const std::string& key_utf8) {
                                cover_art_get_portrait_bgra);
 }
 
-// Draw bitmap aspect-filled inside a clipped rounded rectangle using
-// High-Quality Cubic interpolation for razor-sharp art at any TV resolution.
+// Draw bitmap aspect-filled inside a clipped rounded rectangle.
 void draw_clipped_cover(ID2D1Bitmap* bmp, float x, float y, float w, float h, float rad,
                         float opacity = 1.0f, bool bottom_scrim = false, bool tilted = false) {
   if (!bmp || !g_factory) return;
@@ -801,27 +824,20 @@ void draw_clipped_cover(ID2D1Bitmap* bmp, float x, float y, float w, float h, fl
                        D2D1::Matrix4x4F::Translation(x + w * .5f, y + h * .5f, 0);
     // Match the perspective bitmap path's linear sampling on Xbox.
     g_ctx->DrawBitmap(bmp, &dst, 1, D2D1_INTERPOLATION_MODE_LINEAR, &src, &perspective);
-  } else
-    g_ctx->DrawBitmap(bmp, &dst, 1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &src);
+  } else {
+    const auto filter = g_last_gen_ui ? D2D1_INTERPOLATION_MODE_LINEAR
+                                      : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+    g_ctx->DrawBitmap(bmp, &dst, 1, filter, &src);
+  }
 
   if (bottom_scrim) {
     // Seamless bottom title scrim clipped strictly inside the card's rounded corners
-    D2D1_GRADIENT_STOP bfade[3] = {
+    const D2D1_GRADIENT_STOP bfade[3] = {
         {0.00f, D2D1::ColorF(0.03f, 0.04f, 0.06f, 0.00f)},
         {0.55f, D2D1::ColorF(0.03f, 0.04f, 0.06f, 0.34f)},
         {1.00f, D2D1::ColorF(0.02f, 0.03f, 0.05f, 0.86f)}};
-    ID2D1GradientStopCollection* gsc = nullptr;
-    if (SUCCEEDED(g_ctx->CreateGradientStopCollection(bfade, 3, &gsc))) {
-      ID2D1LinearGradientBrush* lgb = nullptr;
-      if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-              D2D1::LinearGradientBrushProperties({x, y + h * 0.42f},
-                                                  {x, y + h}),
-              gsc, &lgb))) {
-        g_ctx->FillRectangle(D2D1::RectF(x, y + h * 0.42f, x + w, y + h), lgb);
-        lgb->Release();
-      }
-      gsc->Release();
-    }
+    if (auto* brush = position_gradient(g_cover_scrim, bfade, {x, y + h * 0.42f}, {x, y + h}))
+      g_ctx->FillRectangle(D2D1::RectF(x, y + h * 0.42f, x + w, y + h), brush);
   }
 
   g_ctx->PopLayer();
@@ -836,49 +852,37 @@ void draw_steam_background() {
 // Subtle scrim over the optional procedural background.
 void draw_ambient_background() {
   if (motion::session.current().effect == motion::classic && trt_settings_bg_style() == 2) return;
-  D2D1_GRADIENT_STOP st[2] = {
+  const D2D1_GRADIENT_STOP st[2] = {
       {0.0f, D2D1::ColorF(0.03f, 0.035f, 0.05f, 0.16f)},
       {1.0f, D2D1::ColorF(0.03f, 0.035f, 0.05f, 0.0f)}};
-  ID2D1GradientStopCollection* gsc = nullptr;
-  if (SUCCEEDED(g_ctx->CreateGradientStopCollection(st, 2, &gsc))) {
-    ID2D1LinearGradientBrush* lgb = nullptr;
-    if (SUCCEEDED(g_ctx->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties({0, 0}, {0, sy(90.0f)}), gsc,
-            &lgb))) {
-      g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, sy(90.0f)), lgb);
-      lgb->Release();
-    }
-    gsc->Release();
-  }
+  if (auto* brush = position_gradient(g_ambient_scrim, st, {0, 0}, {0, sy(90.0f)}))
+    g_ctx->FillRectangle(D2D1::RectF(0, 0, g_w, sy(90.0f)), brush);
 }
 
-// Draw crisp vector Wi-Fi arcs
+// Cache a unit-size outline so resizing and theme changes only affect the draw.
 void draw_wifi_icon(float cx, float cy, float size, bool online) {
   ID2D1SolidColorBrush* br = online ? g_br_white : g_br_dim;
   D2D1_ELLIPSE dot{{cx, cy + size * 0.34f}, size * 0.10f, size * 0.10f};
   g_ctx->FillEllipse(&dot, br);
-  if (!g_factory) return;
-  const float radii[3] = {size * 0.28f, size * 0.50f, size * 0.72f};
-  for (int i = 0; i < 3; ++i) {
-    float r = radii[i];
-    ID2D1PathGeometry* arc = nullptr;
-    if (SUCCEEDED(g_factory->CreatePathGeometry(&arc))) {
-      ID2D1GeometrySink* sink = nullptr;
-      if (SUCCEEDED(arc->Open(&sink))) {
-        float dx = r * 0.707f, dy = r * 0.707f;
-        sink->BeginFigure({cx - dx, cy + size * 0.34f - dy},
-                          D2D1_FIGURE_BEGIN_HOLLOW);
-        sink->AddArc(D2D1::ArcSegment(
-            {cx + dx, cy + size * 0.34f - dy}, {r, r}, 0.0f,
-            D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
-        sink->EndFigure(D2D1_FIGURE_END_OPEN);
-        sink->Close();
-        sink->Release();
-      }
-      g_ctx->DrawGeometry(arc, br, sc(2.4f));
-      arc->Release();
+  if (!g_factory || size <= 0) return;
+  if (!g_wifi_arcs) {
+    winrt::com_ptr<ID2D1PathGeometry> arcs;
+    winrt::com_ptr<ID2D1GeometrySink> sink;
+    if (FAILED(g_factory->CreatePathGeometry(arcs.put())) || FAILED(arcs->Open(sink.put())))
+      return;
+    for (float r : {0.28f, 0.50f, 0.72f}) {
+      const float d = r * 0.707f;
+      sink->BeginFigure({-d, 0.34f - d}, D2D1_FIGURE_BEGIN_HOLLOW);
+      sink->AddArc(D2D1::ArcSegment({d, 0.34f - d}, {r, r}, 0.0f,
+          D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+      sink->EndFigure(D2D1_FIGURE_END_OPEN);
     }
+    if (FAILED(sink->Close())) return;
+    g_wifi_arcs = std::move(arcs);
   }
+  motion_transform icon(D2D1::Matrix3x2F::Scale(size, size) *
+                        D2D1::Matrix3x2F::Translation(cx, cy));
+  g_ctx->DrawGeometry(g_wifi_arcs.get(), br, sc(2.4f) / size);
 }
 
 // Draw crisp QR code centered inside (box_x, box_y, box_size, box_size)
@@ -4565,6 +4569,7 @@ int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
              void* dwrite_factory_v, void* d2d_device_v, void* swapchain_v) {
   if (!width || !height || !d2d_factory_v || !dwrite_factory_v ||
       !d2d_device_v || !swapchain_v) return E_INVALIDARG;
+  g_last_gen_ui = get_detected_console_info().is_last_gen;
   g_w = (float)width;
   g_h = (float)height;
   g_factory = (ID2D1Factory1*)d2d_factory_v;
@@ -4673,6 +4678,9 @@ void ui_shutdown() {
   g_boot_frame_ver = 0;
   std::vector<uint8_t>().swap(g_boot_upload);
   rel(g_logo_bmp);
+  g_dashboard_text.clear();
+  g_specular_rim = g_cover_scrim = g_ambient_scrim = nullptr;
+  g_wifi_arcs = nullptr;
   rel(g_br_white); rel(g_br_accent); rel(g_br_accent2); rel(g_br_ink);
   rel(g_br_sub); rel(g_br_dim); rel(g_br_glass); rel(g_br_glass2);
   rel(g_br_border); rel(g_br_border_hi); rel(g_br_pill_bg); rel(g_br_shadow);
@@ -5723,6 +5731,7 @@ void ui_render() {
     }
     g_ctx->SetTarget(bmp);
     g_ctx->BeginDraw();
+    t_host_draw = true;
 
     // Hold the dashboard entrance choreography at t=0 while the boot animation
     // is opaque, then trigger the smooth staggered drop-in the exact moment the
@@ -5818,6 +5827,7 @@ void ui_render() {
                         D2D1_INTERPOLATION_MODE_LINEAR, &src);
     }
 
+    t_host_draw = false;
     const auto drawn = g_ctx->EndDraw();
     static HRESULT last_draw = S_OK;
     if (FAILED(drawn) && drawn != last_draw) {

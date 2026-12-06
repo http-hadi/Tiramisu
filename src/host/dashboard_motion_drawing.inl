@@ -119,6 +119,10 @@ struct page_blur {
   page_blur() {
     if (!motion::enabled(motion::blur) || g_tab_t >= .23f)
       return;
+    // The existing page transition still fades and moves the content.
+    // Avoid the extra full-page effect on Jaguar when adaptive quality is on.
+    if (g_last_gen_ui && motion::session.current().adaptive)
+      return;
     constexpr GUID gaussianBlur = {
         0x1feb6d69, 0x2fe6, 0x4ac9, {0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5}};
     if (FAILED(g_ctx->CreateEffect(gaussianBlur, effect.put())) ||
