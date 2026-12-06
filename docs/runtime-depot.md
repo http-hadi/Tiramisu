@@ -70,7 +70,9 @@ The synthesizer, x86 execution, PE32 loading and ABI conformance suites
 passed. In the initial offline run the loader mapped the ten official DLLs
 and resolved a named export from each with guest initialization disabled.
 A one-minute soak repeated that check 368 times for 3,680 loads and export
-resolutions.
+resolutions. After the CRT fix, a second one-minute soak repeated the
+load-only check 465 times with a simulated host CRT. It resolved 4,650
+exports and rejected all 465 incomplete host CRT cases before initialization.
 Tests cover a wrong-architecture guest DLL, a same-architecture depot DLL
 with an unexpected checksum, guest DLL precedence, and an unresolved x86
 call leaving the guest stack untouched. The staging tool also rejected a
@@ -79,8 +81,10 @@ same-size input with the wrong archive digest and left the output unpublished.
 On the Series S, the first private preview reproduced a host heap-corruption
 exit during `d3dcompiler_42.dll` initialization. Its import table had mixed
 MSVCRT implementations, and the fault came through the host MSVCRT exit-table
-path. With the provider kept coherent in the second preview, the same PE64
-guest loaded the verified depot DLL, its initializer returned success, and
-`D3DCompile` produced a DXBC blob from a small pixel shader. This exercised the
-native loader and compiler. The other SDK DLLs, the physical x86 path and
-commercial game launches still need equivalent console checks.
+path. With the provider kept coherent, the same PE64 guest loaded the verified
+depot DLL, its initializer returned `0x1`, and `D3DCompile` produced a DXBC blob
+from a small pixel shader. The signed `0.2.30.2` private preview repeated the
+successful probe with strict import binding enabled. Its package identity and
+storage were separate from the standard app, which the test relaunched after
+the probe. The other SDK DLLs, the physical x86 path and commercial game
+launches still need equivalent console checks.
