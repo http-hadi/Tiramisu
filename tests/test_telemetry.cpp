@@ -322,9 +322,13 @@ int main() {
         "[tid=4] trt: unresolved cyclic DLL import: cyc.dll!Init");
     longan::telemetry_observe_log(
         "[tid=5] kernel32: GetProcAddress(kernel32.dll!OptApi) -> NULL");
+    // 2b: x86 unknown-module handle (Bendy): recorded as
+    // handle-0xXXXXXXXX!symbol, not swallowed.
+    longan::telemetry_observe_log(
+        "[tid=6] x86: GetProcAddress(handle 0x00001000, \"?SomeFunc@Foo@@QAEXXZ\") -> 0 (unknown module)");
 
     const auto imps = longan::telemetry_session_missing_imports();
-    CHECK(imps.size() == 8 &&
+    CHECK(imps.size() == 9 &&
               imps[0] == "ddraw.dll!DirectDrawCreate" &&
               imps[1] == "ole32.dll!CoCreateInstanceEx" &&
               imps[2] == "winmm.dll!timeBeginPeriod" &&
@@ -332,8 +336,9 @@ int main() {
               imps[4] == "baz.dll!MissingFn" &&
               imps[5] == "d3dcompiler_47.dll!D3DCompile" &&
               imps[6] == "cyc.dll!Init" &&
-              imps[7] == "kernel32.dll!OptApi",
-          "missing_imports parses and dedups NAMED GAP, SYNTH, FAIL IMPORT, DELAY, cyclic, and GetProcAddress");
+              imps[7] == "kernel32.dll!OptApi" &&
+              imps[8] == "handle-0x00001000!?SomeFunc@Foo@@QAEXXZ",
+          "missing_imports parses and dedups NAMED GAP, SYNTH, FAIL IMPORT, DELAY, cyclic, GetProcAddress, and unknown-module handle");
 
     longan::telemetry_observe_log("[tid=1] trt: cannot read C:\\Games\\Demo\\physx.dll");
     longan::telemetry_observe_log("[tid=1] trt: cannot read /tmp/Demo/physx.dll");

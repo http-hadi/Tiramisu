@@ -233,6 +233,21 @@ bool is_overridable_module(const char* name) {
   return true;
 }
 
+// Remember modules already reported as not-found / load-failed, so a
+// missing DLL is logged once per process instead of once per imported
+// symbol (try_native_override runs per symbol resolve).
+static bool tno_note_reported(const char* module) {
+  static char seen[32][128];
+  static int seen_n = 0;
+  for (int i = 0; i < seen_n; ++i)
+    if (strcmp(seen[i], module) == 0) return false;
+  if (seen_n < 32) {
+    snprintf(seen[seen_n], sizeof(seen[seen_n]), "%s", module);
+    ++seen_n;
+  }
+  return true;
+}
+
 // Try to load <search_dir>/<module> and resolve `symbol` from it. Returns
 // nullptr when no native DLL exists or the symbol isn't exported.
 void* try_native_override(const char* module, const char* symbol,
@@ -318,7 +333,18 @@ void* try_native_override(const char* module, const char* symbol,
           }
         }
       }
-      if (!f) return nullptr;
+      if (!f) {
+        // No native DLL on disk anywhere searched: log the module and
+        // the exact path tried, instead of a silent nullptr.
+        if (tno_note_reported(module)) {
+          char line[1408];
+          snprintf(line, sizeof(line),
+                   "trt: try_native_override: \"%s\" not found on disk (tried \"%s\")",
+                   module, host);
+          trt_core_log(line);
+        }
+        return nullptr;
+      }
       fclose(f);
     }
   }
@@ -327,7 +353,16 @@ void* try_native_override(const char* module, const char* symbol,
   trt_image* img = trt_images_find(module);
   if (!img) {
     img = trt_load_pe(host, module, 1 /*run DllMain*/);
-    if (!img) return nullptr;
+    if (!img) {
+      if (tno_note_reported(module)) {
+        char line[1408];
+        snprintf(line, sizeof(line),
+                 "trt: try_native_override: \"%s\" found at \"%s\" but load failed",
+                 module, host);
+        trt_core_log(line);
+      }
+      return nullptr;
+    }
   }
   if (!img) return nullptr;
   return trt_pe_find_export(trt_runtime_backend(), trt_runtime_resolver(),

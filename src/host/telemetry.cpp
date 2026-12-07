@@ -1184,12 +1184,35 @@ void telemetry_observe_log(const char* line) {
   }
 
   // 2) "x86: GetProcAddress(mod!sym) -> 0 (NAMED GAP: ...)"
+  // 2b) "x86: GetProcAddress(handle 0x%08X, "sym") -> 0 (unknown module)"
   if (sv.starts_with("x86: GetProcAddress(")) {
     const size_t end = sv.find(") -> 0 (NAMED GAP", 20);
     if (end != std::string_view::npos && end > 20) {
       const std::string_view imp = sv.substr(20, end - 20);
       if (imp.find('!') != std::string_view::npos) {
         telemetry_record_missing_import(std::string(imp));
+      }
+    } else {
+      // 2b: the guest asked for a symbol through a handle the trap does
+      // not know (Bendy/UnityPlayer x86: the bogus 0x1000 delay-import
+      // handle). Record handle-0xXXXXXXXX!symbol so the gap is visible
+      // in telemetry instead of swallowed (missing_imports was EMPTY
+      // on 0.2.45.0 for exactly this reason).
+      static constexpr std::string_view kUnknownPfx = "x86: GetProcAddress(handle 0x";
+      if (sv.starts_with(kUnknownPfx)) {
+        const size_t hstart = kUnknownPfx.size();
+        const size_t hend = sv.find(", \"", hstart);
+        const size_t sstart = (hend == std::string_view::npos) ? std::string_view::npos : hend + 3;
+        const size_t send = (sstart == std::string_view::npos) ? std::string_view::npos : sv.find('"', sstart);
+        if (hend != std::string_view::npos && hend > hstart &&
+            send != std::string_view::npos && send > sstart) {
+          const std::string_view handle = sv.substr(hstart, hend - hstart);
+          const std::string_view sym = sv.substr(sstart, send - sstart);
+          if (!sym.empty()) {
+            telemetry_record_missing_import("handle-0x" + std::string(handle) +
+                                            "!" + std::string(sym));
+          }
+        }
       }
     }
     return;

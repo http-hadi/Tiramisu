@@ -3169,6 +3169,24 @@ static uint32_t x86_find_or_load_pe32(x86_context* ctx, const char* req_name,
                 if (out_mapped_pe32) *out_mapped_pe32 = true;
                 return img->guest_base;
             }
+            // Found on disk but did not load as a PE32 image: say so
+            // instead of silently handing out a synthetic handle.
+            char ll[256];
+            snprintf(ll, sizeof(ll),
+                     "x86: find_or_load_pe32: \"%s\" found on disk but load failed; synthetic handle",
+                     base_with_ext);
+            if (ctx->log) ctx->log(ll);
+        } else {
+            // No disk image found for this module: the synthetic handle
+            // below is a placeholder, not a loaded DLL. (This is the
+            // FNAF diagnostic gap: was mmfs2.dll even found?)
+            // Only the LoadLibrary path reaches here with
+            // allow_disk_load=true, so this cannot spam per import.
+            char ll[256];
+            snprintf(ll, sizeof(ll),
+                     "x86: find_or_load_pe32: \"%s\" not found on disk; synthetic handle",
+                     base_with_ext);
+            if (ctx->log) ctx->log(ll);
         }
     }
 
