@@ -8,6 +8,8 @@
 //     comctl32, advapi32, user32 DDE/UI, dsound ordinals, winmm, imm32, mfplay, xaudio2_9
 
 #include "../src/trt/trt.h"
+#include "../src/trt/apiset.h"
+#include "../src/trt/bridge_opengl32.h"
 #include "../src/trt/pe.h"
 #include "../src/trt/pe_exports.h"
 #include "../src/trt/thunk.h"
@@ -37,6 +39,9 @@ uint32_t x86_dispatch_import(x86_context* ctx, int trap_index,
                              const char* module, const char* symbol,
                              int* out_nargs, int* out_cdecl);
 i32 TRT_GUEST_ABI trt_ucrt_open_osfhandle(i64 osf, i32 flags);
+u32 trt_pe32_bind_dynamic(const char* module, const char* symbol, u32 ordinal,
+                          void* host_fn);
+extern char trt_pe32_missing_import_marker;
 void trt_sync_reset_launch_stats(void);
 u32 TRT_STDCALL trt_GetLastError(void);
 void TRT_STDCALL trt_SetLastError(u32 error);
@@ -3601,6 +3606,307 @@ static void test_unknown_handle_proc_and_ldr_logs(const trt_backend* be) {
   g_capture_logs = nullptr;
 }
 
+// Wine-port module 4 regression: CRT residuals — api-ms-win-crt-math-l1-1-0
+// non-precise __libm_sse2_* (11), opengl32!wglSwapBuffers (1), and msvcrt
+// x86 SEH pair _except_handler3 + _EH_prolog (2).
+static void test_wineport_crt_residuals() {
+  // ---- Part A: 11 non-precise __libm_sse2_* via api-ms-win-crt-math-l1-1-0 ----
+  const char* apiset_tgt = trt_apiset_target("api-ms-win-crt-math-l1-1-0.dll");
+  check(apiset_tgt && strcmp(apiset_tgt, "ucrtbase.dll") == 0,
+        "crt-residuals: apiset maps api-ms-win-crt-math-l1-1-0.dll -> ucrtbase.dll");
+  check(trt_module_query("api-ms-win-crt-math-l1-1-0.dll", "__libm_sse2_acos") == 1,
+        "crt-residuals: module_query accepts api-ms-win-crt-math-l1-1-0.dll");
+
+  static const char* const k_libm_11[] = {
+      "__libm_sse2_acos",  "__libm_sse2_asin", "__libm_sse2_atan",
+      "__libm_sse2_atan2", "__libm_sse2_cos",  "__libm_sse2_exp",
+      "__libm_sse2_log",   "__libm_sse2_log10","__libm_sse2_pow",
+      "__libm_sse2_sin",   "__libm_sse2_tan",
+  };
+  for (const char* sym : k_libm_11) {
+    check(trt_abi_arg_count("api-ms-win-crt-math-l1-1-0.dll", sym) == 0 &&
+              x86_is_cdecl("api-ms-win-crt-math-l1-1-0.dll", sym) == 1,
+          sym);
+  }
+  check(trt_abi_arg_count("api-ms-win-crt-math-l1-1-0.dll", "__libm_sse2_sinf") == 0 &&
+            trt_abi_arg_count("api-ms-win-crt-math-l1-1-0.dll", "__libm_sse2_powf") == 0 &&
+            x86_is_cdecl("api-ms-win-crt-math-l1-1-0.dll", "__libm_sse2_sinf") == 1,
+        "crt-residuals: float __libm_sse2_*f ABI");
+
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  check(x86_mem_commit(&ctx, 0x00010000u, 0x50000u) == 0,
+        "crt-residuals: commit guest arena");
+  ctx.seh_sentinel = 0x00010FF0u;
+  x86_mem_write8(&ctx, ctx.seh_sentinel, 0xF4u);
+  ctx.regs.esp = 0x0003F000u;
+  ctx.regs.eip = 0xF0000010u;
+  ctx.regs.fs_base = 0x00030000u;
+  x86_mem_write32(&ctx, ctx.regs.fs_base, 0xFFFFFFFFu);
+  ctx.running = 1;
+
+  auto call_libm1 = [&](const char* sym, double x) -> double {
+    int on = -1, oc = -1;
+    memcpy(ctx.regs.xmm[0], &x, 8);
+    memset(ctx.regs.xmm[1], 0, 16);
+    x86_mem_write32(&ctx, ctx.regs.esp, 0x00010500u);
+    x86_dispatch_import(&ctx, -1, "api-ms-win-crt-math-l1-1-0.dll", sym, &on, &oc);
+    check(on == 0 && oc == 1 && ctx.running == 1 && ctx.execution == 0, sym);
+    double r = 0.0;
+    memcpy(&r, ctx.regs.xmm[0], 8);
+    return r;
+  };
+  auto call_libm2 = [&](const char* sym, double a, double b) -> double {
+    int on = -1, oc = -1;
+    memcpy(ctx.regs.xmm[0], &a, 8);
+    memcpy(ctx.regs.xmm[1], &b, 8);
+    x86_mem_write32(&ctx, ctx.regs.esp, 0x00010500u);
+    x86_dispatch_import(&ctx, -1, "api-ms-win-crt-math-l1-1-0.dll", sym, &on, &oc);
+    check(on == 0 && oc == 1 && ctx.running == 1 && ctx.execution == 0, sym);
+    double r = 0.0;
+    memcpy(&r, ctx.regs.xmm[0], 8);
+    return r;
+  };
+
+  check(std::fabs(call_libm1("__libm_sse2_acos", 0.5) - std::acos(0.5)) < 1e-12 &&
+            std::fabs(call_libm1("__libm_sse2_acos", 1.0) - 0.0) < 1e-12,
+        "__libm_sse2_acos value + edge");
+  check(std::fabs(call_libm1("__libm_sse2_asin", 0.5) - std::asin(0.5)) < 1e-12 &&
+            std::fabs(call_libm1("__libm_sse2_asin", 0.0) - 0.0) < 1e-12,
+        "__libm_sse2_asin value + edge");
+  check(std::fabs(call_libm1("__libm_sse2_atan", 1.0) - std::atan(1.0)) < 1e-12 &&
+            std::fabs(call_libm1("__libm_sse2_atan", 0.0) - 0.0) < 1e-12,
+        "__libm_sse2_atan value + edge");
+  check(std::fabs(call_libm2("__libm_sse2_atan2", 1.0, 1.0) - std::atan2(1.0, 1.0)) < 1e-12 &&
+            std::fabs(call_libm2("__libm_sse2_atan2", 0.0, -1.0) - std::atan2(0.0, -1.0)) < 1e-12,
+        "__libm_sse2_atan2 value + edge");
+  check(std::fabs(call_libm1("__libm_sse2_cos", 1.0) - std::cos(1.0)) < 1e-12 &&
+            std::fabs(call_libm1("__libm_sse2_cos", 0.0) - 1.0) < 1e-12,
+        "__libm_sse2_cos value + edge");
+  check(std::fabs(call_libm1("__libm_sse2_exp", 1.5) - std::exp(1.5)) < 1e-12 &&
+            std::fabs(call_libm1("__libm_sse2_exp", 0.0) - 1.0) < 1e-12,
+        "__libm_sse2_exp value + edge");
+  check(std::fabs(call_libm1("__libm_sse2_log", 2.5) - std::log(2.5)) < 1e-12 &&
+            std::fabs(call_libm1("__libm_sse2_log", 1.0) - 0.0) < 1e-12,
+        "__libm_sse2_log value + edge");
+  check(std::fabs(call_libm1("__libm_sse2_log10", 100.0) - 2.0) < 1e-12 &&
+            std::fabs(call_libm1("__libm_sse2_log10", 1.0) - 0.0) < 1e-12,
+        "__libm_sse2_log10 value + edge");
+  check(std::fabs(call_libm2("__libm_sse2_pow", 2.0, 10.0) - 1024.0) < 1e-9 &&
+            std::fabs(call_libm2("__libm_sse2_pow", 5.0, 0.0) - 1.0) < 1e-12,
+        "__libm_sse2_pow value + edge");
+  check(std::fabs(call_libm1("__libm_sse2_sin", 1.0) - std::sin(1.0)) < 1e-12 &&
+            std::fabs(call_libm1("__libm_sse2_sin", 0.0) - 0.0) < 1e-12,
+        "__libm_sse2_sin value + edge");
+  check(std::fabs(call_libm1("__libm_sse2_tan", 0.5) - std::tan(0.5)) < 1e-12 &&
+            std::fabs(call_libm1("__libm_sse2_tan", 0.0) - 0.0) < 1e-12,
+        "__libm_sse2_tan value + edge");
+
+  // Float forms (__libm_sse2_sinf / __libm_sse2_powf)
+  {
+    int on = -1, oc = -1;
+    float fx = 0.5f, fr = 0.0f;
+    memcpy(ctx.regs.xmm[0], &fx, 4);
+    x86_dispatch_import(&ctx, -1, "api-ms-win-crt-math-l1-1-0.dll",
+                        "__libm_sse2_sinf", &on, &oc);
+    memcpy(&fr, ctx.regs.xmm[0], 4);
+    check(std::fabs(fr - ::sinf(0.5f)) < 1e-6f, "__libm_sse2_sinf float case");
+
+    float fa = 2.0f, fb = 3.0f;
+    memcpy(ctx.regs.xmm[0], &fa, 4);
+    memcpy(ctx.regs.xmm[1], &fb, 4);
+    x86_dispatch_import(&ctx, -1, "api-ms-win-crt-math-l1-1-0.dll",
+                        "__libm_sse2_powf", &on, &oc);
+    memcpy(&fr, ctx.regs.xmm[0], 4);
+    check(std::fabs(fr - 8.0f) < 1e-6f, "__libm_sse2_powf float case");
+  }
+
+  // ---- Part B: opengl32!wglSwapBuffers ----
+  {
+    struct swap_obs { int count = 0; u64 last_hwnd = 0; } obs{};
+    trt_gl_hooks hk{};
+    hk.user = &obs;
+    hk.swap_buffers = [](u64 hwnd, void* user) {
+      auto* o = static_cast<swap_obs*>(user);
+      ++o->count;
+      o->last_hwnd = hwnd;
+    };
+    trt_gl_set_hooks(&hk);
+
+    auto wgl_swap = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+        "opengl32.dll", "wglSwapBuffers");
+    auto wgl_gpa = resolve_fn<void*(TRT_GUEST_ABI*)(const char*)>(
+        "opengl32.dll", "wglGetProcAddress");
+    check(wgl_swap != nullptr && wgl_gpa != nullptr &&
+              wgl_gpa("wglSwapBuffers") == reinterpret_cast<void*>(wgl_swap),
+          "wglSwapBuffers resolves in opengl32 table and wglGetProcAddress");
+    if (wgl_swap) {
+      const int rc64 = wgl_swap(reinterpret_cast<void*>(uintptr_t(0x1234)));
+      check(rc64 == 1 && obs.count == 1 && obs.last_hwnd == 0x1234u,
+            "wglSwapBuffers PE64 reaches present path and returns 1");
+    }
+
+    check(trt_abi_arg_count("opengl32.dll", "wglSwapBuffers") == 1 &&
+              x86_is_cdecl("opengl32.dll", "wglSwapBuffers") == 0,
+          "wglSwapBuffers PE32 1-arg stdcall ABI");
+    int on = -1, oc = -1;
+    // Pass a committed guest VA as HDC to prove P(0x0) keeps the handle unshifted.
+    x86_mem_write32(&ctx, ctx.regs.esp, 0x00010500u);
+    x86_mem_write32(&ctx, ctx.regs.esp + 4u, 0x00020000u);
+    const uint32_t rc32 = x86_dispatch_import(
+        &ctx, -1, "opengl32.dll", "wglSwapBuffers", &on, &oc);
+    check(rc32 == 1u && on == 1 && oc == 0 && obs.count == 2 &&
+              obs.last_hwnd == 0x00020000u,
+          "wglSwapBuffers PE32 trap lane preserves HDC and fires present hook");
+
+    trt_gl_set_hooks(nullptr);
+  }
+
+  // ---- Part C: msvcrt x86 SEH pair (_except_handler3, _EH_prolog) ----
+  check(trt_abi_arg_count("msvcrt.dll", "_except_handler3") == 4 &&
+            x86_is_cdecl("msvcrt.dll", "_except_handler3") == 1,
+        "_except_handler3 ABI");
+  check(trt_abi_arg_count("msvcrt.dll", "_EH_prolog") == 0 &&
+            x86_is_cdecl("msvcrt.dll", "_EH_prolog") == 1,
+        "_EH_prolog ABI");
+
+  {
+    int on = -1, oc = -1;
+    x86_mem_write32(&ctx, ctx.regs.esp, 0x00010500u);
+    for (uint32_t i = 0; i < 4; ++i)
+      x86_mem_write32(&ctx, ctx.regs.esp + 4u + i * 4u, 0u);
+    const uint32_t eh3 = x86_dispatch_import(
+        &ctx, -1, "msvcrt.dll", "_except_handler3", &on, &oc);
+    check(eh3 == 1u && on == 4 && oc == 1 && ctx.running == 1 && ctx.execution == 0,
+          "_except_handler3 returns ExceptionContinueSearch (1) without crashing");
+
+    // Live FS:[0] chain walk through bound _except_handler3 trap -> next handler returns 0
+    const u32 eh3_trap = trt_pe32_bind_dynamic(
+        "msvcrt.dll", "_except_handler3", 0, &trt_pe32_missing_import_marker);
+    check(eh3_trap != 0u, "_except_handler3 trap binds");
+    const uint32_t h_cont = 0x00011200u;
+    // xor eax, eax; ret (returns ExceptionContinueExecution = 0)
+    const uint8_t cont_code[3] = {0x31, 0xC0, 0xC3};
+    memcpy(ctx.mem.base + h_cont, cont_code, sizeof(cont_code));
+    const uint32_t rec_tail = 0x00028000u;
+    const uint32_t rec_head = 0x00028020u;
+    x86_mem_write32(&ctx, rec_tail + 0u, 0xFFFFFFFFu);
+    x86_mem_write32(&ctx, rec_tail + 4u, h_cont);
+    x86_mem_write32(&ctx, rec_head + 0u, rec_tail);
+    x86_mem_write32(&ctx, rec_head + 4u, eh3_trap);
+    x86_mem_write32(&ctx, ctx.regs.fs_base, rec_head);
+    ctx.regs.eip = 0x00010500u;
+    x86_mem_write8(&ctx, 0x00010500u, 0x90u);
+    check(x86_raise_seh(&ctx, 0xC0000005u, 0u, 0x00010500u, 0u, nullptr) == 0 &&
+              ctx.running == 1 && ctx.execution == 0,
+          "_except_handler3 declines cleanly in live FS:[0] walk");
+  }
+
+  // _EH_prolog: direct dispatch verification + live guest execution
+  {
+    const uint32_t ret_va = 0x00010500u;
+    const uint32_t handler_va = 0x00010900u;
+    const uint32_t prev_fs0 = 0x12345678u;
+    const uint32_t old_ebp = 0x11112222u;
+    const uint32_t esp_entry = 0x0003F000u;
+    x86_mem_write8(&ctx, ret_va, 0x90u);
+    x86_mem_write32(&ctx, ctx.regs.fs_base, prev_fs0);
+    x86_mem_write32(&ctx, esp_entry, ret_va);
+    ctx.regs.eax = handler_va;
+    ctx.regs.ebp = old_ebp;
+    ctx.regs.esp = esp_entry;
+    ctx.regs.eip = 0xF0000010u;
+
+    int on = -1, oc = -1;
+    const uint32_t r = x86_dispatch_import(
+        &ctx, -1, "msvcrt.dll", "_EH_prolog", &on, &oc);
+    const uint32_t expected_frame = esp_entry - 12u;
+    check(r == ret_va && on == 0 && oc == 1 &&
+              ctx.running == 1 && ctx.execution == 0 &&
+              ctx.regs.eip == ret_va && ctx.regs.eax == ret_va &&
+              ctx.regs.ebp == esp_entry && ctx.regs.esp == expected_frame &&
+              x86_mem_read32(&ctx, ctx.regs.fs_base) == expected_frame &&
+              x86_mem_read32(&ctx, esp_entry - 12u) == prev_fs0 &&
+              x86_mem_read32(&ctx, esp_entry - 8u) == handler_va &&
+              x86_mem_read32(&ctx, esp_entry - 4u) == 0xFFFFFFFFu &&
+              x86_mem_read32(&ctx, esp_entry) == old_ebp,
+          "_EH_prolog builds SEH registration frame, sets EBP/ESP, links FS:[0]");
+
+    // Live guest execution of a function calling _EH_prolog via IAT trap and
+    // unlinking in its epilog.
+    const u32 eh_prolog_trap = trt_pe32_bind_dynamic(
+        "msvcrt.dll", "_EH_prolog", 0, &trt_pe32_missing_import_marker);
+    check(eh_prolog_trap != 0u, "_EH_prolog trap binds");
+    const uint32_t iat_va = 0x00029000u;
+    const uint32_t obs_fs0_va = 0x00029004u;
+    const uint32_t obs_prev_va = 0x00029008u;
+    const uint32_t obs_hdl_va = 0x0002900Cu;
+    const uint32_t obs_lvl_va = 0x00029010u;
+    const uint32_t fn_va = 0x00011400u;
+    x86_mem_write32(&ctx, iat_va, eh_prolog_trap);
+    x86_mem_write32(&ctx, obs_fs0_va, 0u);
+    x86_mem_write32(&ctx, ctx.regs.fs_base, prev_fs0);
+    ctx.regs.ebp = old_ebp;
+    ctx.regs.esp = 0x0003F000u;
+    ctx.regs.eip = fn_va;
+    ctx.running = 1;
+    ctx.execution = X86_EXEC_OK;
+
+    // Guest function machine code:
+    //   mov eax, handler_va
+    //   call dword ptr [iat_va]
+    //   mov ecx, fs:[0]
+    //   mov [obs_fs0_va], ecx
+    //   mov edx, [ecx]     ; prev
+    //   mov [obs_prev_va], edx
+    //   mov edx, [ecx+4]   ; handler
+    //   mov [obs_hdl_va], edx
+    //   mov edx, [ecx+8]   ; trylevel
+    //   mov [obs_lvl_va], edx
+    //   mov ecx, [ebp-12]
+    //   mov fs:[0], ecx
+    //   mov eax, 0x42
+    //   mov esp, ebp
+    //   pop ebp
+    //   ret
+    std::vector<uint8_t> code;
+    auto emit8 = [&](uint8_t b) { code.push_back(b); };
+    auto emit32 = [&](uint32_t v) {
+      for (int i = 0; i < 4; ++i) code.push_back((uint8_t)((v >> (i * 8)) & 0xFFu));
+    };
+    emit8(0xB8); emit32(handler_va);                 // mov eax, handler_va
+    emit8(0xFF); emit8(0x15); emit32(iat_va);        // call [iat_va]
+    emit8(0x64); emit8(0x8B); emit8(0x0D); emit32(0u); // mov ecx, fs:[0]
+    emit8(0x89); emit8(0x0D); emit32(obs_fs0_va);    // mov [obs_fs0_va], ecx
+    emit8(0x8B); emit8(0x11);                        // mov edx, [ecx]
+    emit8(0x89); emit8(0x15); emit32(obs_prev_va);   // mov [obs_prev_va], edx
+    emit8(0x8B); emit8(0x51); emit8(0x04);           // mov edx, [ecx+4]
+    emit8(0x89); emit8(0x15); emit32(obs_hdl_va);    // mov [obs_hdl_va], edx
+    emit8(0x8B); emit8(0x51); emit8(0x08);           // mov edx, [ecx+8]
+    emit8(0x89); emit8(0x15); emit32(obs_lvl_va);    // mov [obs_lvl_va], edx
+    emit8(0x8B); emit8(0x4D); emit8(0xF4);           // mov ecx, [ebp-12]
+    emit8(0x64); emit8(0x89); emit8(0x0D); emit32(0u); // mov fs:[0], ecx
+    emit8(0xB8); emit32(0x42u);                      // mov eax, 0x42
+    emit8(0x89); emit8(0xEC);                        // mov esp, ebp
+    emit8(0x5D);                                     // pop ebp
+    emit8(0xC3);                                     // ret
+    memcpy(ctx.mem.base + fn_va, code.data(), code.size());
+
+    const uint32_t rc = x86_call_guest(&ctx, fn_va, nullptr, 0);
+    // call_guest pushed sentinel (esp = 0x0003EFFC); call [iat] pushed ret_va (esp_entry = 0x0003EFF8);
+    // frame_va = 0x0003EFF8 - 12 = 0x0003EFEC.
+    const uint32_t live_frame = 0x0003EFF8u - 12u;
+    check(rc == 0x42u && ctx.running == 1 && ctx.execution == 0 &&
+              x86_mem_read32(&ctx, obs_fs0_va) == live_frame &&
+              x86_mem_read32(&ctx, obs_prev_va) == prev_fs0 &&
+              x86_mem_read32(&ctx, obs_hdl_va) == handler_va &&
+              x86_mem_read32(&ctx, obs_lvl_va) == 0xFFFFFFFFu &&
+              x86_mem_read32(&ctx, ctx.regs.fs_base) == prev_fs0 &&
+              ctx.regs.ebp == old_ebp && ctx.regs.esp == 0x0003F000u,
+          "_EH_prolog live guest execution links FS:[0] and epilog restores frame");
+  }
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -3649,6 +3955,7 @@ int main(int argc, char** argv) {
   test_wineport_crt();
   test_wineport_msvcp140();
   test_wineport_msvcp120();
+  test_wineport_crt_residuals();
   test_d3dx10_matrix_math();
   test_delay_import_handle_binding(&be);
   test_forwarded_ordinal_export(&be);

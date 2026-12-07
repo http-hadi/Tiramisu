@@ -1084,6 +1084,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"msvcrt","fwrite",4},{"msvcrt","fseek",3},{"msvcrt","ftell",1},
         {"msvcrt","exit",1},{"msvcrt","_exit",1},{"msvcrt","abort",0},
         {"msvcrt","_telli64",1},{"msvcrt","_ultoa",3},{"msvcrt","strspn",2},
+        {"msvcrt","_EH_prolog",0},{"msvcrt","_except_handler3",4},
         {"msvcrt","__CxxFrameHandler3",4},
         // d3d / dxgi
         {"d3d9","Direct3DCreate9",1},{"d3d9","Direct3DCreate9Ex",2},
@@ -1103,6 +1104,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"dsound","DirectSoundCreate8",3},{"xaudio2_9","XAudio2Create",3},
         {"opengl32","wglGetProcAddress",1},{"opengl32","wglCreateContext",1},
         {"opengl32","wglDeleteContext",1},{"opengl32","wglMakeCurrent",2},
+        {"opengl32","wglSwapBuffers",1},
         {"opengl32","glGenQueriesARB",2},{"opengl32","glDeleteQueriesARB",2},
         {"opengl32","glBeginQueryARB",2},{"opengl32","glEndQueryARB",1},
         {"opengl32","glGetQueryObjectivARB",3},{"opengl32","glGetQueryObjectuivARB",3},
@@ -2271,6 +2273,19 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"msvcrt","_libm_sse2_atan2_precise",0},{"msvcrt","_libm_sse2_exp_precise",0},
         {"msvcrt","_libm_sse2_log_precise",0},{"msvcrt","_libm_sse2_log10_precise",0},
         {"msvcrt","_libm_sse2_fmod_precise",0},
+        {"msvcrt","__libm_sse2_acos",0},{"msvcrt","__libm_sse2_acosf",0},
+        {"msvcrt","__libm_sse2_asin",0},{"msvcrt","__libm_sse2_asinf",0},
+        {"msvcrt","__libm_sse2_atan",0},{"msvcrt","__libm_sse2_atan2",0},
+        {"msvcrt","__libm_sse2_atan2f",0},{"msvcrt","__libm_sse2_atanf",0},
+        {"msvcrt","__libm_sse2_cos",0},{"msvcrt","__libm_sse2_cosf",0},
+        {"msvcrt","__libm_sse2_exp",0},{"msvcrt","__libm_sse2_expf",0},
+        {"msvcrt","__libm_sse2_fmod",0},{"msvcrt","__libm_sse2_fmodf",0},
+        {"msvcrt","__libm_sse2_log",0},{"msvcrt","__libm_sse2_logf",0},
+        {"msvcrt","__libm_sse2_log10",0},{"msvcrt","__libm_sse2_log10f",0},
+        {"msvcrt","__libm_sse2_pow",0},{"msvcrt","__libm_sse2_powf",0},
+        {"msvcrt","__libm_sse2_sin",0},{"msvcrt","__libm_sse2_sinf",0},
+        {"msvcrt","__libm_sse2_sqrt",0},{"msvcrt","__libm_sse2_sqrtf",0},
+        {"msvcrt","__libm_sse2_tan",0},{"msvcrt","__libm_sse2_tanf",0},
         {"msvcrt","_setjmp",1},{"msvcrt","_setjmp3",2},{"msvcrt","longjmp",2},
         {"msvcrt","_malloc_crt",1},{"msvcrt","_initterm",2},{"msvcrt","_initterm_e",2},
         {"msvcrt","_initialize_onexit_table",1},{"msvcrt","_register_onexit_function",2},
@@ -2679,6 +2694,7 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (sym_eq(symbol, "TextOutA") || sym_eq(symbol, "TextOutW")) P(0x8);
         if (sym_eq(symbol, "SelectObject")) P(0x0);
     }
+    if (mod_eq(module, "opengl32") && sym_eq(symbol, "wglSwapBuffers")) P(0x0);
     if (mod_eq(module, "advapi32")) {
         if (sym_eq(symbol, "RegOpenKeyExA") || sym_eq(symbol, "RegOpenKeyExW")) P(0x2);
         if (sym_eq(symbol, "RegQueryValueExA") || sym_eq(symbol, "RegQueryValueExW")) P(0x32);
@@ -4126,9 +4142,17 @@ static bool x86_handle_ci_math(x86_context* ctx, const char* symbol, uint32_t* o
     return false;
 }
 
+// Wine dlls/msvcrt/math.c (__libm_sse2_*, @ 42c95e676ec8);
+// api-ms-win-crt-math-l1-1-0.dll forwards to ucrtbase/msvcrt in Wine/Windows.
+// Non-precise __libm_sse2_* and *_precise variants both route to the same host
+// libm via XMM0/XMM1 (strict precise semantics are a superset of non-precise
+// correctness). POSIX dependency: host libm (<cmath>) -> engine host <cmath>.
 static bool x86_handle_libm_sse2(x86_context* ctx, const char* symbol, uint32_t* out) {
-    if (!symbol || strncmp(symbol, "_libm_sse2_", 11) != 0) return false;
-    const char* op = symbol + 11;
+    if (!symbol) return false;
+    const char* op = nullptr;
+    if (strncmp(symbol, "__libm_sse2_", 12) == 0) op = symbol + 12;
+    else if (strncmp(symbol, "_libm_sse2_", 11) == 0) op = symbol + 11;
+    else return false;
     char base[32];
     size_t blen = strlen(op);
     if (blen >= sizeof(base)) return false;
@@ -4706,8 +4730,46 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
         *out = sym_eq(symbol, "__current_exception") ? st.cur_exc_va : (st.cur_exc_va + 4u);
         return 1;
     }
-    if (sym_eq(symbol, "_except_handler4_common") || sym_eq(symbol, "__CxxFrameHandler3")) {
+    // Wine dlls/msvcrt/except_i386.c (_except_handler3 / _except_handler4_common,
+    // @ 42c95e676ec8) & __CxxFrameHandler3: matches the engine's current EH
+    // posture (decline-and-continue, ExceptionContinueSearch = 1). Full scope-table
+    // walk is separate EH design work (wine-port-design.md section 7.3).
+    if (sym_eq(symbol, "_except_handler4_common") || sym_eq(symbol, "__CxxFrameHandler3") ||
+        sym_eq(symbol, "_except_handler3")) {
         *out = 1u; // ExceptionContinueSearch
+        return 1;
+    }
+    // Ported from Wine dlls/msvcrt/except_i386.c (_EH_prolog, @ 42c95e676ec8),
+    // matching the MSVC x86 ABI contract. No POSIX dependencies; links the
+    // EXCEPTION_REGISTRATION_RECORD onto guest TEB FS:[0] (ctx->regs.fs_base).
+    if (sym_eq(symbol, "_EH_prolog")) {
+        const uint32_t esp_entry = ctx->regs.esp;
+        if (ctx->mem.base && ctx->regs.fs_base &&
+            x86_span_mapped(ctx, ctx->regs.fs_base, 4u) &&
+            esp_entry >= 12u && esp_entry <= 0xFFFFFFFBu &&
+            x86_span_mapped(ctx, esp_entry - 12u, 16u)) {
+            const uint32_t ret_eip = x86_mem_read32(ctx, esp_entry);
+            if (ret_eip && x86_span_mapped(ctx, ret_eip, 1u) && !trt_pe32_is_trap(ret_eip)) {
+                const uint32_t handler = ctx->regs.eax;
+                const uint32_t old_ebp = ctx->regs.ebp;
+                const uint32_t prev_fs0 = x86_mem_read32(ctx, ctx->regs.fs_base);
+                const uint32_t frame_va = esp_entry - 12u;
+                x86_mem_write32(ctx, esp_entry - 4u, 0xFFFFFFFFu); // trylevel = -1
+                x86_mem_write32(ctx, esp_entry - 8u, handler);     // registration.Handler
+                x86_mem_write32(ctx, frame_va, prev_fs0);          // registration.Next
+                x86_mem_write32(ctx, esp_entry, old_ebp);          // saved EBP
+                x86_mem_write32(ctx, ctx->regs.fs_base, frame_va); // FS:[0] = frame_va
+                ctx->regs.ebp = esp_entry;
+                ctx->regs.esp = frame_va;
+                ctx->regs.eip = ret_eip;
+                ctx->regs.eax = ret_eip;
+                *out = ret_eip;
+                return 1;
+            }
+        }
+        ctx->execution = X86_EXEC_GUEST_ERROR;
+        ctx->running = 0;
+        *out = 0;
         return 1;
     }
     if (sym_eq(symbol, "_CxxThrowException")) {

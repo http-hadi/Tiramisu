@@ -1658,6 +1658,11 @@ int TRT_GUEST_ABI trt_wglUseFontBitmapsW(void*, u32, u32, u32) { return 1; }
 int TRT_GUEST_ABI trt_wglSwapLayerBuffers(void* hdc, u32) {
   return trt_wgl_swap_buffers(hdc);
 }
+// No Wine source: routes directly to Tiramisu's existing trt_wgl_swap_buffers
+// present path (matching GDI SwapBuffers -> trt_wgl_swap_buffers).
+int TRT_GUEST_ABI trt_wglSwapBuffers(void* hdc) {
+  return trt_wgl_swap_buffers(hdc);
+}
 
 int TRT_GUEST_ABI trt_wglChoosePixelFormat(void*, const void*) { return 1; }
 int TRT_GUEST_ABI trt_wglSetPixelFormat(void* hdc, int fmt, const void*) {
@@ -4047,6 +4052,7 @@ const gl_proc_entry k_all_gl_procs[] = {
     {"wglUseFontBitmapsA", (void*)&trt_wglUseFontBitmapsA},
     {"wglUseFontBitmapsW", (void*)&trt_wglUseFontBitmapsW},
     {"wglSwapLayerBuffers", (void*)&trt_wglSwapLayerBuffers},
+    {"wglSwapBuffers", (void*)&trt_wglSwapBuffers},
     {"wglChoosePixelFormat", (void*)&trt_wglChoosePixelFormat},
     {"wglSetPixelFormat", (void*)&trt_wglSetPixelFormat},
     {"wglGetPixelFormat", (void*)&trt_wglGetPixelFormat},
