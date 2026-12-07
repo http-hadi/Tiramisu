@@ -12,16 +12,19 @@
 //   - host_settings telemetry_prompt_done & dashboard_settings_json round-trip
 #include "../src/host/telemetry.h"
 #include "../src/host/settings.h"
+#include "../src/trt/trt.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
 
 extern "C" void trt_video_set_app_mem_mb(uint64_t mb);
+extern "C" void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name);
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -883,6 +886,54 @@ int main() {
     const auto events = longan::telemetry_session_last_events();
     CHECK(!events.empty() && events.back() == "ldr:wsock32.dll!#12",
           "observer includes successful native loader resolution in the event tail");
+  }
+
+  // 9b. Live runtime bridge -> telemetry observer harvest:
+  //     unknown-handle GetProcAddress(!img) and LdrGetProcedureAddress
+  //     STATUS_DLL_NOT_FOUND (0xc0000135) must both harvest as missing_imports.
+  {
+    longan::telemetry_begin_session("ObsMuck", "muck.exe");
+    trt_backend be{};
+    be.alloc = [](size_t bytes, u64) -> void* {
+      void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      return p == MAP_FAILED ? nullptr : p;
+    };
+    be.protect = [](void*, size_t, unsigned) -> int { return 0; };
+    be.release = [](void* base, size_t bytes) {
+      if (base && bytes) munmap(base, bytes);
+    };
+    be.log = [](const char* line) { longan::telemetry_observe_log(line); };
+    trt_bridge_boot(&be);
+    trt_bridge_register_kernel32();
+
+    void* unknown_h = reinterpret_cast<void*>(uintptr_t(0x1000));
+    CHECK(trt_GetProcAddress(unknown_h, "MuckDelayMissing") == nullptr,
+          "live unknown-handle GetProcAddress still returns NULL");
+
+    struct ansi_str { u16 len, max; u32 pad; const char* buf; };
+    auto ldr = reinterpret_cast<u32(TRT_GUEST_ABI*)(void*, const ansi_str*, u32, void**)>(
+        trt_resolve_export("ntdll.dll", "LdrGetProcedureAddress", 0));
+    void* out = nullptr;
+    const ansi_str ldr_sym{14, 15, 0, "MuckLdrMissing"};
+    CHECK(ldr && ldr(unknown_h, &ldr_sym, 0, &out) == 0xC0000135u,
+          "live unknown-handle LdrGetProcedureAddress returns 0xC0000135");
+
+    longan::telemetry_observe_log(
+        "ntdll: LdrGetProcedureAddress(custom.dll@0x2000!DirectLdr0135) -> 0xc0000135");
+
+    const auto imports = longan::telemetry_session_missing_imports();
+    auto has_imp = [&](const std::string& target) {
+      for (const auto& imp : imports) {
+        if (imp == target) return true;
+      }
+      return false;
+    };
+    CHECK(has_imp("handle=0x1000!MuckDelayMissing"),
+          "observer harvests unknown-handle GetProcAddress failure into missing_imports");
+    CHECK(has_imp("handle=0x1000!MuckLdrMissing") &&
+              has_imp("custom.dll@0x2000!DirectLdr0135"),
+          "observer harvests LdrGetProcedureAddress 0xc0000135 into missing_imports");
   }
 
   system((std::string("rm -rf ") + root_tmpl).c_str());

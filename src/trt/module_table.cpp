@@ -961,6 +961,22 @@ void* trt_resolve_export(const char* module, const char* symbol, u16 ordinal) {
   return resolve_module_export(module, symbol, ordinal, false);
 }
 
+const char* trt_module_find_by_fn(const void* fn) {
+  if (!fn) return nullptr;
+  if (fn == g_ucrt_open_osfhandle_fn) return "ucrtbase.dll";
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int i = 0; i < g_module_count; ++i) {
+      const builtin_mod& m = g_modules[i];
+      if (pass == 0 && m.route != TRT_ROUTE_BUILTIN) continue;
+      if (pass == 1 && m.route == TRT_ROUTE_BUILTIN) continue;
+      for (int j = 0; j < m.fn_count; ++j) {
+        if ((const void*)m.fns[j].fn == fn) return m.name;
+      }
+    }
+  }
+  return nullptr;
+}
+
 // stub entry point: one shared address; host-side logging wraps real call
 // observation later (v0: presence in the IAT is itself logged per module)
 void trt_stub_thunk(void) {}

@@ -647,11 +647,70 @@ int trt_images_is_synthetic(void* handle) {
   return ((p - b) % sizeof(synth_module)) == 0 ? 1 : 0;
 }
 
+void* trt_images_synthetic_from_pc(const void* addr) {
+  if (!addr || g_synth_count <= 0) return nullptr;
+  const uintptr_t p = (uintptr_t)addr;
+  for (int i = 0; i < g_synth_count; ++i) {
+    const uintptr_t b = (uintptr_t)&g_synth[i].pe_hdr[0];
+    const uintptr_t e = b + sizeof(g_synth[i].pe_hdr);
+    if (p >= b && p < e) return (void*)&g_synth[i].pe_hdr[0];
+  }
+  return nullptr;
+}
+
 const char* trt_images_synth_name(void* handle) {
   if (!trt_images_is_synthetic(handle)) return nullptr;
   const int idx = (int)(((uintptr_t)handle - (uintptr_t)&g_synth[0]) /
                         sizeof(synth_module));
   return g_synth[idx].name;
+}
+
+void trt_images_format_unknown_handle(void* handle, char* out, size_t cap) {
+  if (!out || cap == 0) return;
+  const unsigned long long hv =
+      (unsigned long long)reinterpret_cast<uintptr_t>(handle);
+  char mod_buf[64] = {};
+  const char* mod = nullptr;
+
+  if (handle) {
+    if (void* synth = trt_images_synthetic_from_pc(handle)) {
+      mod = trt_images_synth_name(synth);
+    }
+    if (!mod) {
+      const uintptr_t pc = reinterpret_cast<uintptr_t>(handle);
+      std::lock_guard<std::mutex> lk(g_img_mu);
+      for (int i = 0; i < g_image_count; ++i) {
+        const trt_image* im = g_images[i].img;
+        if (!im || im->size_of_image == 0) continue;
+        bool matched = false;
+        if (im->is_pe32 && im->guest_base) {
+          const uintptr_t gb = (uintptr_t)im->guest_base;
+          matched = (pc >= gb && pc < gb + (uintptr_t)im->size_of_image);
+        }
+        if (!matched && im->base) {
+          const uintptr_t b = (uintptr_t)im->base;
+          matched = (pc >= b && pc < b + (uintptr_t)im->size_of_image);
+        }
+        if (matched) {
+          snprintf(mod_buf, sizeof(mod_buf), "%s", g_images[i].name);
+          mod = mod_buf;
+          break;
+        }
+      }
+    }
+    if (!mod) {
+      mod = trt_module_find_by_fn(handle);
+    }
+    if (!mod && trt_thunk_copy_module_for_pc(handle, mod_buf, sizeof(mod_buf))) {
+      mod = mod_buf;
+    }
+  }
+
+  if (mod && mod[0]) {
+    snprintf(out, cap, "%.36s@0x%llx", mod, hv);
+  } else {
+    snprintf(out, cap, "handle=0x%llx", hv);
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -21,6 +21,7 @@
 #include "pe_exports.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 namespace {
@@ -127,7 +128,15 @@ void* trt_pe_find_export(const trt_backend* be, const trt_resolver* rs,
     if (mod_len >= sizeof(mod)) return nullptr;
     memcpy(mod, fwd, mod_len);
     mod[mod_len] = 0;
-    return rs->resolve(rs->user, mod, dot + 1, 0);
+    const char* sym = dot + 1;
+    if (sym[0] == '#' && sym[1] >= '0' && sym[1] <= '9') {
+      char* endp = nullptr;
+      const unsigned long fwd_ord = strtoul(sym + 1, &endp, 10);
+      if (endp && *endp == 0 && fwd_ord > 0 && fwd_ord <= 0xFFFFul) {
+        return rs->resolve(rs->user, mod, nullptr, (u16)fwd_ord);
+      }
+    }
+    return rs->resolve(rs->user, mod, sym, 0);
   }
 
   return (void*)(base + func_rva);

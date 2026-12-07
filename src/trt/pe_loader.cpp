@@ -9,6 +9,7 @@
 // import binding. LOAD-ONLY: nothing 32-bit executes (no x86 engine until
 // Phase 2); the entry point and TLS callbacks are collected, never called.
 #include "trt.h"
+#include "apiset.h"
 #include "thunk.h"
 #include "dynamic_api.h"
 #include "images.h"
@@ -1193,10 +1194,24 @@ static int map_pe_for_dll(const trt_backend* be, const trt_resolver* rs,
           ++n_delay_stub;
         }
       }
-      // the guest may ask for the module handle: give it a non-null sentinel
+      // the guest may ask for the module handle: bind the loaded or synthetic
+      // handle when known, falling back to a non-null sentinel only when absent
       if (mod_rva && mod_rva + 8 <= size_of_image) {
-        u64 sentinel = 0x1000;
-        memcpy(img.base + mod_rva, &sentinel, 8);
+        u64 handle_val = 0x1000;
+        if (trt_image* dimg = trt_images_find(mod_name)) {
+          if (void* dh = trt_images_handle(dimg)) {
+            handle_val = (u64)(uintptr_t)dh;
+          }
+        } else {
+          const char* target = trt_apiset_target(mod_name);
+          const char* resolved_mod = target ? target : mod_name;
+          if (trt_module_route(resolved_mod) != TRT_ROUTE_MISSING) {
+            if (void* sh = trt_images_synthetic_handle(resolved_mod)) {
+              handle_val = (u64)(uintptr_t)sh;
+            }
+          }
+        }
+        memcpy(img.base + mod_rva, &handle_val, 8);
       }
       char line[160];
       snprintf(line, sizeof(line), "trt: DELAY import %s bound=%u stub=%u",
@@ -1729,10 +1744,16 @@ extern "C" int trt_map_pe32(const trt_backend* be, const trt_resolver* rs,
           ++n_delay_stub;
         }
       }
-      // the guest may ask for the module handle: give it a non-null sentinel
+      // the guest may ask for the module handle: bind a mapped PE32 image's
+      // guest base when already loaded, else keep a non-null 32-bit sentinel
       if (mod_rva && mod_rva + 4 <= size_of_image) {
-        u32 sentinel = 0x1000;
-        memcpy(img.base + mod_rva, &sentinel, 4);
+        u32 handle_val = 0x1000;
+        if (trt_image* dimg = trt_images_find(mod_name)) {
+          if (dimg->is_pe32 && dimg->guest_base) {
+            handle_val = (u32)dimg->guest_base;
+          }
+        }
+        memcpy(img.base + mod_rva, &handle_val, 4);
       }
       char line[160];
       snprintf(line, sizeof(line), "trt: PE32 DELAY import %s bound=%u stub=%u",

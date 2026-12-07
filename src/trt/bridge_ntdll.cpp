@@ -476,6 +476,11 @@ u32 TRT_GUEST_ABI nt_LdrGetProcedureAddress(void* module, const nt_ansi_str* nam
 
   const char* mod = trt_images_name(module);
   if (!mod && trt_images_is_synthetic(module)) mod = trt_images_synth_name(module);
+  char unknown_mod[64];
+  if (!mod) {
+    trt_images_format_unknown_handle(module, unknown_mod, sizeof(unknown_mod));
+    mod = unknown_mod;
+  }
   trt_ntdll_trace_ldr(mod, name ? symbol.c_str() : nullptr, ordinal, status);
   return status;
 }

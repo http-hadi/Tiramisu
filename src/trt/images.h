@@ -73,7 +73,12 @@ const char* trt_images_name(void* handle);
 // these out so the CRT startup's module probes succeed like real Windows.
 void* trt_images_synthetic_handle(const char* module_name);
 int trt_images_is_synthetic(void* handle);
+void* trt_images_synthetic_from_pc(const void* addr);
 const char* trt_images_synth_name(void* handle);
+// Reverse-resolve a non-handle or unknown module pointer (synthetic PE header
+// interior, guest image VA, registered bridge fn, or thunk) into "<mod>@0x..."
+// or "handle=0x..." for GetProcAddress/Ldr diagnostics.
+void trt_images_format_unknown_handle(void* handle, char* out, size_t cap);
 // Register the main guest image (the exe mapped directly via trt_map_pe, not
 // through trt_load_pe) so the psapi/dbghelp module list includes it, and so
 // trt_images_first() (GetModuleHandle(NULL), FindResource(NULL)) answers

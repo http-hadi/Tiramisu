@@ -3562,7 +3562,18 @@ void* TRT_STDCALL trt_GetProcAddress(void* handle, const char* name) {
   }
   trt_image* img = handle ? trt_images_by_handle(handle) : nullptr;
   if (!img) {
-    // NULL/unknown handle: invalid handle
+    // NULL/unknown handle: invalid handle (still log it so exit-127 telemetry
+    // captures lookups against bogus delay-load sentinels or fn pointers).
+    char mod_desc[64];
+    trt_images_format_unknown_handle(handle, mod_desc, sizeof(mod_desc));
+    char ordinal_name[16];
+    if (by_ordinal) {
+      snprintf(ordinal_name, sizeof(ordinal_name), "#%u", unsigned(ordinal));
+    }
+    char line[256];
+    snprintf(line, sizeof(line), "kernel32: GetProcAddress(%s!%s) -> NULL",
+             mod_desc, by_ordinal ? ordinal_name : name);
+    trt_core_log(line);
     err_ref_for_current_thread() = 6;  // ERROR_INVALID_HANDLE
     return nullptr;
   }

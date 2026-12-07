@@ -228,4 +228,19 @@ void* trt_thunk_make(const trt_backend* be, const char* kind, const char* mod,
   return trt_thunk_make_ext(be, kind, mod, sym, 0);
 }
 
+int trt_thunk_copy_module_for_pc(const void* code, char* out, size_t cap) {
+  if (!code || !out || cap == 0) return 0;
+  const uintptr_t pc = reinterpret_cast<uintptr_t>(code);
+  std::lock_guard<std::mutex> lk(g_thunk_mu);
+  for (const thunk_entry& e : g_thunks) {
+    if (!e.code) continue;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(e.code);
+    if (pc >= base && pc < base + k_thunk_stride) {
+      snprintf(out, cap, "%s", e.mod.c_str());
+      return 1;
+    }
+  }
+  return 0;
+}
+
 } // extern "C"

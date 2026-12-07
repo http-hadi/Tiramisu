@@ -1245,7 +1245,8 @@ void telemetry_observe_log(const char* line) {
       const auto query = sv.substr(ldr_prefix.size(), end - ldr_prefix.size());
       const auto status = sv.substr(end + 5);
       if (query.find('!') != std::string_view::npos) {
-        if (status == "0xc000007a" || status == "0xc0000138" || status == "0xc0000139")
+        if (status == "0xc000007a" || status == "0xc0000135" ||
+            status == "0xc0000138" || status == "0xc0000139")
           telemetry_record_missing_import(std::string(query));
         else if (status == "0x00000000")
           telemetry_note_event("ldr:" + std::string(query));

@@ -8,6 +8,9 @@
 //     comctl32, advapi32, user32 DDE/UI, dsound ordinals, winmm, imm32, mfplay, xaudio2_9
 
 #include "../src/trt/trt.h"
+#include "../src/trt/pe.h"
+#include "../src/trt/pe_exports.h"
+#include "../src/trt/thunk.h"
 #include "../src/trt/x86_cpu.h"
 #include "../src/trt/bridge_reg.h"
 #include "../src/trt/bridge_crypt32.h"
@@ -20,9 +23,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#include <vector>
 
 extern "C" {
 int trt_abi_arg_count(const char* module, const char* symbol);
@@ -60,7 +65,10 @@ static int test_protect(void* base, size_t bytes, unsigned prot) {
 static void test_release(void* base, size_t bytes) {
   if (base && bytes) munmap(base, bytes);
 }
-static void test_log(const char*) {}
+static std::vector<std::string>* g_capture_logs = nullptr;
+static void test_log(const char* line) {
+  if (g_capture_logs && line) g_capture_logs->emplace_back(line);
+}
 
 template <typename Fn>
 static Fn resolve_fn(const char* mod, const char* sym) {
@@ -2144,6 +2152,350 @@ static void test_wineport_crt() {
   remove("wineport-test-dir");
 }
 
+static u64 rd64_raw(const u8* p) {
+  u64 v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static u32 rd32_raw(const u8* p) {
+  u32 v = 0;
+  memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+static void init_minimal_pe64(std::vector<u8>& buf, u32 size_of_image) {
+  buf.assign(size_of_image, 0);
+  auto* dos = reinterpret_cast<trt_dos_header*>(buf.data());
+  dos->e_magic = 0x5A4D;
+  dos->e_lfanew = 0x80;
+  auto* nt = reinterpret_cast<trt_nt_headers64*>(buf.data() + 0x80);
+  nt->signature = 0x00004550u;
+  nt->file_header.machine = TRT_PE_MACHINE_X64;
+  nt->file_header.number_of_sections = 1;
+  nt->file_header.size_of_optional_header = sizeof(trt_optional_header64);
+  nt->file_header.characteristics = 0x0022u;  // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+  nt->optional_header.magic = TRT_PE_OPT64_MAGIC;
+  nt->optional_header.image_base = 0x140000000ull;
+  nt->optional_header.section_alignment = 0x1000;
+  nt->optional_header.file_alignment = 0x200;
+  nt->optional_header.size_of_image = size_of_image;
+  nt->optional_header.size_of_headers = 0x400;
+  nt->optional_header.dll_characteristics = 0x0040u;  // DYNAMIC_BASE (relocates cleanly)
+  nt->optional_header.number_of_rva_and_sizes = TRT_PE_NUM_DIRECTORIES;
+  auto* sec = reinterpret_cast<trt_section_header*>(
+      buf.data() + 0x80 + sizeof(trt_nt_headers64));
+  memcpy(sec->name, ".rdata\0\0", 8);
+  sec->virtual_address = 0x1000;
+  sec->virtual_size = size_of_image - 0x1000;
+  sec->pointer_to_raw_data = 0x1000;
+  sec->size_of_raw_data = size_of_image - 0x1000;
+  sec->characteristics = TRT_SCN_CNT_DATA | TRT_SCN_MEM_READ | TRT_SCN_MEM_WRITE;
+}
+
+static void init_minimal_pe32(std::vector<u8>& buf, u32 size_of_image) {
+  buf.assign(size_of_image, 0);
+  auto* dos = reinterpret_cast<trt_dos_header*>(buf.data());
+  dos->e_magic = 0x5A4D;
+  dos->e_lfanew = 0x80;
+  auto* nt = reinterpret_cast<trt_nt_headers32*>(buf.data() + 0x80);
+  nt->signature = 0x00004550u;
+  nt->file_header.machine = TRT_PE_MACHINE_I386;
+  nt->file_header.number_of_sections = 1;
+  nt->file_header.size_of_optional_header = sizeof(trt_optional_header32);
+  nt->file_header.characteristics = 0x0102u;  // EXECUTABLE_IMAGE | 32BIT_MACHINE
+  nt->optional_header.magic = TRT_PE_OPT32_MAGIC;
+  nt->optional_header.image_base = 0x10000000u;
+  nt->optional_header.section_alignment = 0x1000;
+  nt->optional_header.file_alignment = 0x200;
+  nt->optional_header.size_of_image = size_of_image;
+  nt->optional_header.size_of_headers = 0x400;
+  nt->optional_header.dll_characteristics = 0x0040u;  // DYNAMIC_BASE
+  nt->optional_header.number_of_rva_and_sizes = TRT_PE_NUM_DIRECTORIES;
+  auto* sec = reinterpret_cast<trt_section_header*>(
+      buf.data() + 0x80 + sizeof(trt_nt_headers32));
+  memcpy(sec->name, ".rdata\0\0", 8);
+  sec->virtual_address = 0x1000;
+  sec->virtual_size = size_of_image - 0x1000;
+  sec->pointer_to_raw_data = 0x1000;
+  sec->size_of_raw_data = size_of_image - 0x1000;
+  sec->characteristics = TRT_SCN_CNT_DATA | TRT_SCN_MEM_READ | TRT_SCN_MEM_WRITE;
+}
+
+static void test_delay_import_handle_binding(const trt_backend* be) {
+  trt_resolver rs{};
+  trt_resolver_default(&rs);
+
+  // 1) Map a real PE64 guest DLL and register it in g_images.
+  std::vector<u8> dll_buf;
+  init_minimal_pe64(dll_buf, 0x2000);
+  trt_image* guest_dll = nullptr;
+  check(trt_map_pe(be, &rs, dll_buf.data(), dll_buf.size(), &guest_dll) == TRT_OK &&
+            guest_dll != nullptr,
+        "delay-bind: minimal PE64 guest DLL maps cleanly");
+  if (!guest_dll) return;
+  trt_images_register_alias(guest_dll, "delay_loaded_guest.dll");
+  void* expected_guest_handle = trt_images_handle(guest_dll);
+  check(expected_guest_handle != nullptr, "delay-bind: guest DLL has image handle");
+
+  // 2) Build a PE64 image with 4 delay descriptors in .rdata (RVA >= 0x1000):
+  //    [0] delay_loaded_guest.dll -> real guest handle
+  //    [1] kernel32.dll -> synthetic handle (GetCurrentProcessId callable/resolvable)
+  //    [2] api-ms-win-core-synch-l1-2-0.dll -> apiset-redirected synthetic handle
+  //    [3] no_such_delay_xyz.dll -> genuinely absent -> 0x1000 sentinel fallback
+  std::vector<u8> pe64;
+  init_minimal_pe64(pe64, 0x2000);
+  auto* nt64 = reinterpret_cast<trt_nt_headers64*>(pe64.data() + 0x80);
+  const u32 desc_rva = 0x1000;
+  nt64->optional_header.directories[TRT_PE_DIR_DELAY_IMPORT] = {
+      desc_rva, u32(5 * sizeof(trt_delayload_descriptor))};
+  auto* descs = reinterpret_cast<trt_delayload_descriptor*>(pe64.data() + desc_rva);
+
+  u32 str_cursor = 0x1200;
+  auto write_str = [&](const char* s) -> u32 {
+    const u32 rva = str_cursor;
+    const size_t len = strlen(s) + 1;
+    memcpy(pe64.data() + rva, s, len);
+    str_cursor += u32((len + 7) & ~size_t(7));
+    return rva;
+  };
+  u32 mod_rvas[4] = {0x1100, 0x1110, 0x1120, 0x1130};
+  u32 iat_rvas[4] = {0x1140, 0x1150, 0x1160, 0x1170};
+  u32 int_rvas[4] = {0x1180, 0x1190, 0x11A0, 0x11B0};
+  const char* names[4] = {"delay_loaded_guest.dll", "kernel32.dll",
+                          "api-ms-win-core-synch-l1-2-0.dll",
+                          "no_such_delay_xyz.dll"};
+  for (int i = 0; i < 4; ++i) {
+    descs[i].attributes = 1;  // RVA-based
+    descs[i].name_rva = write_str(names[i]);
+    descs[i].module_handle_rva = mod_rvas[i];
+    descs[i].iat_rva = iat_rvas[i];
+    descs[i].int_rva = int_rvas[i];
+  }
+  // Terminate IAT/INT with 0 except give kernel32.dll a real INT entry so we
+  // confirm GetProcAddress works through the bound synthetic handle too.
+  u32 hint_k32_rva = str_cursor;
+  memset(pe64.data() + hint_k32_rva, 0, 2);
+  memcpy(pe64.data() + hint_k32_rva + 2, "GetCurrentProcessId", 20);
+  str_cursor += 32;
+  u64 k32_thunk = hint_k32_rva;
+  memcpy(pe64.data() + int_rvas[1], &k32_thunk, 8);
+
+  trt_image* exe64 = nullptr;
+  check(trt_map_pe(be, &rs, pe64.data(), pe64.size(), &exe64) == TRT_OK &&
+            exe64 != nullptr,
+        "delay-bind: PE64 delay-import test image maps cleanly");
+  if (exe64) {
+    const u64 h_guest = rd64_raw(exe64->base + mod_rvas[0]);
+    const u64 h_k32 = rd64_raw(exe64->base + mod_rvas[1]);
+    const u64 h_apiset = rd64_raw(exe64->base + mod_rvas[2]);
+    const u64 h_missing = rd64_raw(exe64->base + mod_rvas[3]);
+    check(h_guest == (u64)(uintptr_t)expected_guest_handle && h_guest != 0x1000,
+          "delay-bind PE64: loaded guest DLL binds real handle (not 0x1000)");
+    check(h_k32 != 0x1000 &&
+              trt_images_is_synthetic(reinterpret_cast<void*>(uintptr_t(h_k32))),
+          "delay-bind PE64: known system module binds synthetic handle");
+    auto proc = resolve_fn<void*(TRT_STDCALL*)(void*, const char*)>(
+        "kernel32.dll", "GetProcAddress");
+    check(proc &&
+              proc(reinterpret_cast<void*>(uintptr_t(h_k32)), "GetCurrentProcessId") ==
+                  trt_resolve_export("kernel32.dll", "GetCurrentProcessId", 0),
+          "delay-bind PE64: bound synthetic slot resolves exports via GetProcAddress");
+    check(h_apiset != 0x1000 &&
+              trt_images_is_synthetic(reinterpret_cast<void*>(uintptr_t(h_apiset))) &&
+              proc &&
+              proc(reinterpret_cast<void*>(uintptr_t(h_apiset)), "WaitOnAddress") ==
+                  trt_resolve_export("kernel32.dll", "WaitOnAddress", 0),
+          "delay-bind PE64: apiset delay import binds synthetic target handle");
+    check(h_missing == 0x1000,
+          "delay-bind PE64: genuinely absent delay DLL keeps 0x1000 fallback");
+    trt_unmap(be, exe64);
+  }
+
+  // 3) PE32 delay-import handle binding: registered PE32 image guest_base vs
+  //    genuinely absent 0x1000 fallback.
+  static trt_image pe32_dep{};
+  pe32_dep.is_pe32 = 1;
+  pe32_dep.guest_base = 0x12340000u;
+  pe32_dep.size_of_image = 0x1000;
+  trt_images_register_alias(&pe32_dep, "delay_pe32_guest.dll");
+
+  std::vector<u8> pe32;
+  init_minimal_pe32(pe32, 0x2000);
+  auto* nt32 = reinterpret_cast<trt_nt_headers32*>(pe32.data() + 0x80);
+  nt32->optional_header.directories[TRT_PE_DIR_DELAY_IMPORT] = {
+      0x1000, u32(3 * sizeof(trt_delayload_descriptor))};
+  auto* d32 = reinterpret_cast<trt_delayload_descriptor*>(pe32.data() + 0x1000);
+  memcpy(pe32.data() + 0x1200, "delay_pe32_guest.dll", 21);
+  memcpy(pe32.data() + 0x1240, "no_such_delay32_xyz.dll", 24);
+  d32[0].attributes = 1;
+  d32[0].name_rva = 0x1200;
+  d32[0].module_handle_rva = 0x1100;
+  d32[0].iat_rva = 0x1120;
+  d32[0].int_rva = 0x1140;
+  d32[1].attributes = 1;
+  d32[1].name_rva = 0x1240;
+  d32[1].module_handle_rva = 0x1104;
+  d32[1].iat_rva = 0x1124;
+  d32[1].int_rva = 0x1144;
+
+  trt_image* exe32 = nullptr;
+  check(trt_map_pe(be, &rs, pe32.data(), pe32.size(), &exe32) == TRT_OK &&
+            exe32 != nullptr,
+        "delay-bind: PE32 delay-import test image maps cleanly");
+  if (exe32) {
+    check(rd32_raw(exe32->base + 0x1100) == 0x12340000u,
+          "delay-bind PE32: known mapped PE32 image binds guest_base (not 0x1000)");
+    check(rd32_raw(exe32->base + 0x1104) == 0x1000u,
+          "delay-bind PE32: genuinely absent delay DLL keeps 0x1000 fallback");
+    trt_unmap(be, exe32);
+  }
+}
+
+static void test_forwarded_ordinal_export(const trt_backend* be) {
+  std::vector<u8> buf;
+  init_minimal_pe64(buf, 0x2000);
+  auto* nt = reinterpret_cast<trt_nt_headers64*>(buf.data() + 0x80);
+  const u32 ed_rva = 0x1000;
+  const u32 ed_sz = 0x200;
+  nt->optional_header.directories[TRT_PE_DIR_EXPORT] = {ed_rva, ed_sz};
+
+  // Export directory at 0x1000 (sorted names: "BadOrdFwd" < "FwdInetNtoa")
+  auto wr32 = [&](u32 rva, u32 v) { memcpy(buf.data() + rva, &v, 4); };
+  auto wr16 = [&](u32 rva, u16 v) { memcpy(buf.data() + rva, &v, 2); };
+  wr32(ed_rva + 16, 1);       // Base
+  wr32(ed_rva + 20, 2);       // NumberOfFunctions
+  wr32(ed_rva + 24, 2);       // NumberOfNames
+  wr32(ed_rva + 28, 0x1040);  // AddressOfFunctions
+  wr32(ed_rva + 32, 0x1050);  // AddressOfNames
+  wr32(ed_rva + 36, 0x1060);  // AddressOfNameOrdinals
+
+  // Forwarder strings inside [ed_rva, ed_rva + ed_sz)
+  memcpy(buf.data() + 0x1080, "wsock32.#0", 11);
+  memcpy(buf.data() + 0x10A0, "wsock32.#12", 12);
+  wr32(0x1040, 0x1080);
+  wr32(0x1044, 0x10A0);
+
+  // Names and ordinals
+  memcpy(buf.data() + 0x1200, "BadOrdFwd", 10);
+  memcpy(buf.data() + 0x1220, "FwdInetNtoa", 12);
+  wr32(0x1050, 0x1200);
+  wr32(0x1054, 0x1220);
+  wr16(0x1060, 0);
+  wr16(0x1062, 1);
+
+  trt_resolver rs{};
+  trt_resolver_default(&rs);
+  trt_image* img = nullptr;
+  check(trt_map_pe(be, &rs, buf.data(), buf.size(), &img) == TRT_OK && img != nullptr,
+        "fwd-ord: PE64 export-forwarder test image maps cleanly");
+  if (!img) return;
+  trt_images_register_alias(img, "fwd_ord_test.dll");
+
+  void* expected = trt_resolve_export("wsock32.dll", "inet_ntoa", 0);
+  void* via_find = trt_pe_find_export(be, trt_runtime_export_resolver(),
+                                      img, "FwdInetNtoa", 0);
+  auto proc = resolve_fn<void*(TRT_STDCALL*)(void*, const char*)>(
+      "kernel32.dll", "GetProcAddress");
+  void* via_gpa = proc ? proc(trt_images_handle(img), "FwdInetNtoa") : nullptr;
+  check(expected && via_find == expected && via_gpa == expected,
+        "fwd-ord: exported forwarder 'wsock32.#12' resolves by ordinal");
+  check(trt_pe_find_export(be, trt_runtime_export_resolver(),
+                           img, "BadOrdFwd", 0) == nullptr,
+        "fwd-ord: zero-ordinal forwarder 'wsock32.#0' is rejected");
+}
+
+static void test_unknown_handle_proc_and_ldr_logs(const trt_backend* be) {
+  auto proc = resolve_fn<void*(TRT_STDCALL*)(void*, const char*)>(
+      "kernel32.dll", "GetProcAddress");
+  struct ansi_str { u16 len, max; u32 pad; const char* buf; };
+  auto ldr = resolve_fn<u32(TRT_GUEST_ABI*)(void*, const ansi_str*, u32, void**)>(
+      "ntdll.dll", "LdrGetProcedureAddress");
+  check(proc && ldr, "unknown-handle logs: GetProcAddress and LdrGetProcedureAddress resolve");
+  if (!proc || !ldr) return;
+
+  std::vector<std::string> logs;
+  auto has_log = [&](const char* needle) -> bool {
+    for (const auto& s : logs) {
+      if (s.find(needle) != std::string::npos) return true;
+    }
+    return false;
+  };
+  g_capture_logs = &logs;
+
+  // 1) Sentinel 0x1000 -> NULL, LastError=6, logged with handle value + symbol name.
+  trt_SetLastError(0);
+  void* r1 = proc(reinterpret_cast<void*>(uintptr_t(0x1000)), "MissingDelayProc");
+  check(r1 == nullptr && trt_GetLastError() == 6 &&
+            has_log("kernel32: GetProcAddress(handle=0x1000!MissingDelayProc) -> NULL"),
+        "unknown-handle: 0x1000 logs GetProcAddress(handle=0x1000!...) -> NULL and keeps LastError=6");
+
+  // 2) NULL handle -> NULL, LastError=6, logged.
+  logs.clear();
+  trt_SetLastError(0);
+  void* r2 = proc(nullptr, "NullHandleProc");
+  check(r2 == nullptr && trt_GetLastError() == 6 &&
+            has_log("kernel32: GetProcAddress(handle=0x0!NullHandleProc) -> NULL"),
+        "unknown-handle: NULL logs GetProcAddress(handle=0x0!...) -> NULL and keeps LastError=6");
+
+  // 3) Reverse-lookup helpers wired into unknown-handle logging:
+  //    (a) synthetic PE header interior pointer
+  logs.clear();
+  u8* k32_synth = static_cast<u8*>(trt_images_synthetic_handle("kernel32.dll"));
+  check(k32_synth &&
+            proc(k32_synth + 16, "SynthInteriorSym") == nullptr &&
+            trt_GetLastError() == 6 &&
+            has_log("kernel32: GetProcAddress(kernel32.dll@0x") &&
+            has_log("!SynthInteriorSym) -> NULL"),
+        "unknown-handle: synthetic interior pointer names module in GetProcAddress log");
+
+  //    (b) exported bridge implementation function pointer
+  logs.clear();
+  void* bridge_fn = trt_resolve_export("kernel32.dll", "GetCurrentProcessId", 0);
+  check(bridge_fn &&
+            proc(bridge_fn, "BridgeFnPtrSym") == nullptr &&
+            trt_GetLastError() == 6 &&
+            has_log("kernel32: GetProcAddress(kernel32.dll@0x") &&
+            has_log("!BridgeFnPtrSym) -> NULL"),
+        "unknown-handle: bridge fn pointer names module in GetProcAddress log");
+
+  //    (c) adaptive/delay thunk code pointer
+  logs.clear();
+  void* thunk_pc = trt_thunk_make(be, "DELAY", "missing_thunk_mod.dll", "FakeApi");
+  check(thunk_pc &&
+            proc(thunk_pc, "ThunkPtrSym") == nullptr &&
+            trt_GetLastError() == 6 &&
+            has_log("kernel32: GetProcAddress(missing_thunk_mod.dll@0x") &&
+            has_log("!ThunkPtrSym) -> NULL"),
+        "unknown-handle: thunk code pointer names module in GetProcAddress log");
+
+  //    (d) guest image interior pointer
+  logs.clear();
+  trt_image* guest_dll = trt_images_find("delay_loaded_guest.dll");
+  check(guest_dll && guest_dll->base &&
+            proc(guest_dll->base + 0x40, "GuestPcSym") == nullptr &&
+            trt_GetLastError() == 6 &&
+            has_log("kernel32: GetProcAddress(delay_loaded_guest.dll@0x") &&
+            has_log("!GuestPcSym) -> NULL"),
+        "unknown-handle: guest PC names guest DLL in GetProcAddress log");
+
+  // 4) LdrGetProcedureAddress STATUS_DLL_NOT_FOUND (0xC0000135) logging.
+  logs.clear();
+  void* out = reinterpret_cast<void*>(uintptr_t(0x1234));
+  const ansi_str sym{11, 12, 0, "CreateFileW"};
+  check(ldr(reinterpret_cast<void*>(uintptr_t(0x1000)), &sym, 0, &out) == 0xC0000135u &&
+            has_log("ntdll: LdrGetProcedureAddress(handle=0x1000!CreateFileW) -> 0xc0000135"),
+        "unknown-handle: Ldr 0x1000 logs 0xc0000135 with handle and symbol");
+
+  logs.clear();
+  check(ldr(bridge_fn, &sym, 0, &out) == 0xC0000135u &&
+            has_log("ntdll: LdrGetProcedureAddress(kernel32.dll@0x") &&
+            has_log("!CreateFileW) -> 0xc0000135"),
+        "unknown-handle: Ldr bridge fn pointer names module and 0xc0000135");
+
+  g_capture_logs = nullptr;
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -2191,6 +2543,9 @@ int main(int argc, char** argv) {
   test_geometry_dash_crt();
   test_wineport_crt();
   test_d3dx10_matrix_math();
+  test_delay_import_handle_binding(&be);
+  test_forwarded_ordinal_export(&be);
+  test_unknown_handle_proc_and_ldr_logs(&be);
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
