@@ -35,6 +35,7 @@ typedef struct trt_tfx_present_desc {
   u32 rcas_const0[4];
   u32 sharpness;       // 0..100
   u32 requested_mode;  // trt_tfx_mode_kind
+  u32 frame_gen_stage; // trt_tfx_fg_stage (0=Phase 0/off, 1=interpolate, 2=commit real)
 } trt_tfx_present_desc;
 
 typedef struct trt_tfx_stats {
@@ -50,6 +51,9 @@ typedef struct trt_tfx_stats {
   u64 rcas_only_calls;
   u64 fallback_calls;
   u64 allocated_bytes;
+  u32 frame_gen_enabled;
+  u64 fg_generated_frames;
+  u64 fg_real_frames;
 } trt_tfx_stats;
 
 typedef struct trt_tfx_settings {
@@ -58,6 +62,7 @@ typedef struct trt_tfx_settings {
   u32 internal_width;   // default 1280
   u32 internal_height;  // default 720
   int sharpness;        // 0..100 (default 80)
+  int disable_frame_gen;
 } trt_tfx_settings;
 
 // What the host provides (real COM pointers).

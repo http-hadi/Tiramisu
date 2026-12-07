@@ -48,12 +48,21 @@ enum trt_tfx_pass_kind {
   TRT_TFX_PASS_RCAS_ONLY = 3,  // Single-pass RCAS at native resolution
 };
 
+enum trt_tfx_fg_stage {
+  TRT_TFX_FG_STAGE_OFF = 0,         // Phase 0 spatial-only present (single real frame)
+  TRT_TFX_FG_STAGE_INTERPOLATE = 1, // Phase 1 generate in-between frame (prev + curr -> low res) + upscale
+  TRT_TFX_FG_STAGE_COMMIT_REAL = 2, // Phase 1 commit real frame to history + prepare luma + upscale
+};
+
 struct trt_tfx_config {
   bool enabled = false;
   int mode = TRT_TFX_MODE_AUTO;
   u32 internal_width = 1280;
   u32 internal_height = 720;
   int sharpness = 80;  // 0..100 (80 -> 0.20 stops AMD default attenuation)
+  // Gate for Phase 1 FSR 3.1 optical-flow frame generation (on by default when
+  // enabled == true; set disable_frame_gen = true to run Phase 0 spatial only).
+  bool disable_frame_gen = false;
 };
 
 struct trt_tfx_render_size {
@@ -87,6 +96,13 @@ struct trt_tfx_memory_budget {
   u64 easu_intermediate_bytes = 0;  // display-res RT between EASU and RCAS
   u64 rcas_src_copy_bytes = 0;      // display-res SRV copy if source lacked SRV flag
   u64 cbuffer_bytes = 0;            // constant buffer (padded to 16 bytes)
+  // Phase 1 FSR 3.1 optical-flow frame generation buffers (all at internal res):
+  u64 fg_history_frames_bytes = 0;  // prev_real + fi_raw + gen_tex (3 x src * bpp)
+  u64 fg_luma_pyramid_bytes = 0;    // 2 x R8_UINT luma pyramids (levels 0..N-1)
+  u64 fg_optical_flow_bytes = 0;    // 2 x R32_UINT 8x8 OF pyramids + SCD histograms (18.5 KB)
+  u64 fg_vector_field_bytes = 0;    // 2 x R32_UINT OF MV fields + 6-mip RGBA16F inpaint pyr
+  u64 fg_cbuffer_bytes = 0;         // cbOF (32) + cbOF_SPD (32) + cbFI (144) + cbFI_SPD (16)
+  u64 fg_total_bytes = 0;           // sum of fg_* generator buffers
   u64 total_bytes = 0;
 };
 
@@ -230,10 +246,141 @@ static inline trt_tfx_pass_plan trt_tfx_select_pass(
   return plan;
 }
 
+// Number of optical flow pyramid levels (1..7) where coarsest luma level stays >= 8x8.
+static inline bool trt_tfx_fg_active(const trt_tfx_config& cfg) {
+  return cfg.enabled && !cfg.disable_frame_gen;
+}
+
+static inline u32 trt_tfx_fg_pyramid_levels(u32 src_w, u32 src_h) {
+  u32 levels = 1u;
+  while (levels < 7u) {
+    const u32 lw = src_w >> levels;
+    const u32 lh = src_h >> levels;
+    if (lw < 8u || lh < 8u) break;
+    ++levels;
+  }
+  return levels;
+}
+
+// Compute exact dimension for optical-flow/luma pyramid level (>= 1).
+static inline u32 trt_tfx_fg_level_dim(u32 base, u32 level) {
+  const u32 d = base >> level;
+  return d > 1u ? d : 1u;
+}
+
+// Exact constant-buffer layouts matching src/trt/fsr3_fg/tfx_fg.hlsl.
+struct trt_tfx_fg_cb_of {
+  i32 width;
+  i32 height;
+  u32 pyramid_level;
+  u32 pyramid_level_count;
+  u32 frame_index;
+  u32 transfer_function;
+  float min_luminance;
+  float max_luminance;
+};
+static_assert(sizeof(trt_tfx_fg_cb_of) == 32, "cbOF must be 32 bytes");
+
+struct trt_tfx_fg_cb_of_spd {
+  u32 mips;
+  u32 num_work_groups;
+  u32 wg_offset_x;
+  u32 wg_offset_y;
+  u32 num_wg_of_pyr;
+  u32 pad0;
+  u32 pad1;
+  u32 pad2;
+};
+static_assert(sizeof(trt_tfx_fg_cb_of_spd) == 32, "cbOF_SPD must be 32 bytes");
+
+struct trt_tfx_fg_cb_fi {
+  i32 render_size[2];
+  i32 display_size[2];
+  float display_size_rcp[2];
+  float camera_near;
+  float camera_far;
+  i32 upscaler_target_size[2];
+  i32 mode;
+  i32 reset;
+  float device_to_view_depth[4];
+  float delta_time;
+  i32 hudless_attached_factor;
+  i32 distortion_field_size[2];
+  float optical_flow_scale[2];
+  i32 optical_flow_block_size;
+  u32 dispatch_flags;
+  i32 max_render_size[2];
+  i32 optical_flow_half_res_mode;
+  i32 num_instances;
+  i32 interpolation_rect_base[2];
+  i32 interpolation_rect_size[2];
+  float debug_bar_color[3];
+  u32 back_buffer_transfer_function;
+  float min_max_luminance[2];
+  float tan_half_fov;
+  u32 frame_index_since_last_reset;
+  float jitter[2];
+  float motion_vector_scale[2];
+  u32 output_srgb_encode;
+  u32 pad[3];
+};
+static_assert(sizeof(trt_tfx_fg_cb_fi) == 192, "cbFI must be 192 bytes");
+
+struct trt_tfx_fg_cb_fi_spd {
+  u32 mips;
+  u32 num_work_groups;
+  u32 wg_offset_x;
+  u32 wg_offset_y;
+};
+static_assert(sizeof(trt_tfx_fg_cb_fi_spd) == 16, "cbInpaintingPyramid must be 16 bytes");
+
+static inline trt_tfx_fg_cb_fi trt_tfx_fg_fill_cb_fi(
+    u32 w, u32 h, u32 frame_index_since_reset, bool reset,
+    u32 transfer_function, bool output_srgb_encode) {
+  trt_tfx_fg_cb_fi cb{};
+  const i32 iw = static_cast<i32>(w);
+  const i32 ih = static_cast<i32>(h);
+  cb.render_size[0] = iw;
+  cb.render_size[1] = ih;
+  cb.display_size[0] = iw;
+  cb.display_size[1] = ih;
+  cb.display_size_rcp[0] = w ? (1.0f / static_cast<float>(w)) : 0.0f;
+  cb.display_size_rcp[1] = h ? (1.0f / static_cast<float>(h)) : 0.0f;
+  cb.camera_near = 0.1f;
+  cb.camera_far = 1000.0f;
+  cb.upscaler_target_size[0] = iw;
+  cb.upscaler_target_size[1] = ih;
+  cb.mode = 0;
+  cb.reset = reset ? 1 : 0;
+  cb.delta_time = 1.0f / 30.0f;
+  cb.optical_flow_scale[0] = cb.display_size_rcp[0];
+  cb.optical_flow_scale[1] = cb.display_size_rcp[1];
+  cb.optical_flow_block_size = 8;
+  cb.max_render_size[0] = iw;
+  cb.max_render_size[1] = ih;
+  cb.num_instances = 1;
+  cb.interpolation_rect_base[0] = 0;
+  cb.interpolation_rect_base[1] = 0;
+  cb.interpolation_rect_size[0] = iw;
+  cb.interpolation_rect_size[1] = ih;
+  cb.back_buffer_transfer_function = transfer_function;
+  cb.min_max_luminance[0] = 0.0f;
+  cb.min_max_luminance[1] = 1.0f;
+  cb.tan_half_fov = 0.5f;
+  cb.frame_index_since_last_reset = frame_index_since_reset;
+  cb.motion_vector_scale[0] = 1.0f;
+  cb.motion_vector_scale[1] = 1.0f;
+  cb.output_srgb_encode = output_srgb_encode ? 1u : 0u;
+  return cb;
+}
+
 // Compute exact byte budget for TFX buffers (4 Bpp UNORM/sRGB, 8 Bpp FP16).
+// When frame_gen_enabled is true, adds all Phase 1 internal-res FSR 3.1 optical-flow
+// and frame-interpolation allocations to fg_* and total_bytes.
 static inline trt_tfx_memory_budget trt_tfx_estimate_memory(
     int pass, u32 src_w, u32 src_h, u32 dst_w, u32 dst_h,
-    u32 bytes_per_pixel, bool guest_has_srv, u32 sample_count) {
+    u32 bytes_per_pixel, bool guest_has_srv, u32 sample_count,
+    bool frame_gen_enabled = false) {
   trt_tfx_memory_budget m{};
   if (pass == TRT_TFX_PASS_NONE || !bytes_per_pixel) return m;
   const u64 bpp = static_cast<u64>(bytes_per_pixel);
@@ -251,9 +398,49 @@ static inline trt_tfx_memory_budget trt_tfx_estimate_memory(
     m.rcas_src_copy_bytes = static_cast<u64>(src_w) * src_h * bpp;
   }
   m.cbuffer_bytes = 80u;  // 5 x uint4 (80 bytes, 16-byte aligned for D3D11)
+  if (frame_gen_enabled && src_w > 0u && src_h > 0u) {
+    m.fg_history_frames_bytes = 3ull * src_w * src_h * bpp;  // prev_real + fi_raw + gen
+    const u32 levels = trt_tfx_fg_pyramid_levels(src_w, src_h);
+    u64 luma_bytes = 0u;
+    for (u32 l = 0; l < levels; ++l) {
+      const u64 lw = (src_w >> l) > 1u ? (src_w >> l) : 1ull;
+      const u64 lh = (src_h >> l) > 1u ? (src_h >> l) : 1ull;
+      luma_bytes += lw * lh;  // R8_UINT (1 Bpp)
+    }
+    m.fg_luma_pyramid_bytes = 2ull * luma_bytes;
+
+    const u32 of_w = (src_w + 7u) / 8u;
+    const u32 of_h = (src_h + 7u) / 8u;
+    u64 of_bytes = 0u;
+    for (u32 l = 0; l < levels; ++l) {
+      const u64 ow = (of_w >> l) > 1u ? (of_w >> l) : 1ull;
+      const u64 oh = (of_h >> l) > 1u ? (of_h >> l) : 1ull;
+      of_bytes += ow * oh * 4ull;  // R32_UINT packed int16x2
+    }
+    // SCD buffers: scd_histogram (2304 x R32_UINT) + scd_prev (2304 x R32_FLOAT) +
+    // scd_temp (3 x R32_UINT) + scd_output (3 x R32_UINT).
+    const u64 scd_bytes = (2304ull * 4ull) * 2ull + (3ull * 4ull) * 2ull;
+    m.fg_optical_flow_bytes = 2ull * of_bytes + scd_bytes;
+
+    // MV vector fields X/Y (2 x R32_UINT at OF grid) + 6-mip RGBA16F inpainting pyr (half res).
+    const u64 mv_field_bytes = 2ull * of_w * of_h * 4ull;
+    u64 inpaint_pyr_bytes = 0u;
+    u32 pw = src_w / 2u ? src_w / 2u : 1u;
+    u32 ph = src_h / 2u ? src_h / 2u : 1u;
+    for (u32 mip = 0; mip < 6u; ++mip) {
+      inpaint_pyr_bytes += static_cast<u64>(pw) * ph * 8ull;
+      pw = pw > 1u ? (pw / 2u) : 1u;
+      ph = ph > 1u ? (ph / 2u) : 1u;
+    }
+    m.fg_vector_field_bytes = mv_field_bytes + inpaint_pyr_bytes;
+    m.fg_cbuffer_bytes = 272u;  // 32 + 32 + 192 + 16
+    m.fg_total_bytes = m.fg_history_frames_bytes + m.fg_luma_pyramid_bytes +
+                       m.fg_optical_flow_bytes + m.fg_vector_field_bytes +
+                       m.fg_cbuffer_bytes;
+  }
   m.total_bytes = m.guest_backbuffer_bytes + m.guest_resolve_bytes +
                   m.easu_intermediate_bytes + m.rcas_src_copy_bytes +
-                  m.cbuffer_bytes;
+                  m.cbuffer_bytes + m.fg_total_bytes;
   return m;
 }
 

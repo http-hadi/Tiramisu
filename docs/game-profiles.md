@@ -78,6 +78,25 @@ memory_budget_mb=4096
 os_build=19045
 ```
 
+### Cuphead (TFX Phase 1 prototype — PROVISIONAL, off by default)
+
+Chosen from `data/game-needs.json` as the Phase 1 frame-generation prototype candidate:
+
+- **Status:** **PROVISIONAL** (headroom, displayed FPS, pacing jitter, added latency, and GPU ms are `CONSOLE-PENDING` until `:9127` / console deploy returns).
+- **Why selected:**
+  - **D3D11 + clean runtime:** Unity Mono (`PE32+ x64`), verified rendering on Xbox Series S in [cuphead-720p-02512](proof/xbox-series-s-2026-11-28-cuphead-720p-02512.json) at `1280x720`, `anticheat=none`, all dependencies (`corefonts`, `vcrun2019`) already serviced, zero host/guest fault pattern in recent telemetry.
+  - **Simple scene:** 2D layered hand-drawn sprites with fixed-corner card HUDs — ideal for isolating flow-only motion artifacts (ghosting, disocclusion smear, HUD text smear, edge shimmer) in `docs/tfx-artifact-catalog.md`.
+  - **30fps-locked / GPU headroom note (provisional):** No title in `data/game-needs.json` or offline telemetry has both verified D3D11 console output and a proven native 30fps lock with headroom (`Ghost of Tsushima` has `frame_rate_cap=30` in `settings.cpp` but is D3D12; `Undertale` has a remaining host-fault pattern in telemetry). Cuphead runs ~60.1 presents/sec natively on Series S at 720p, so Phase 1 provisionally caps the guest at 30fps (`frame_rate_cap=30`) to provide half-rate GPU headroom for testing `30 -> 60` optical-flow generation.
+- **Default safety:** `tfx_upscale` remains `false` by default; enable per-title only when testing Phase 1:
+
+```ini
+frame_rate_cap=30
+tfx_upscale=1
+tfx_mode=fsr1
+tfx_internal_width=1280
+tfx_internal_height=720
+```
+
 ## Contributing profiles
 
 Submit the exact profile contents or sidecar values and where they belong.

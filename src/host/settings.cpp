@@ -906,6 +906,10 @@ std::string settings_title_preset_ini(uint32_t app_id, const std::string& title_
   }
 
   // 23. Cuphead (Unity 5.6 D3D11)
+  // TFX Phase 1 prototype candidate (provisional — no offline 30fps-locked D3D11
+  // title in game-needs has measured GPU headroom; selected for verified D3D11
+  // Tier S stability, simple 2D layered scene, anti-cheat=none). TFX stays off
+  // by default; opt in via tiramisu.profile.ini: frame_rate_cap=30, tfx_upscale=1.
   if (contains("cuphead")) {
     return "default_input=kbm\n"
            "resolution_scale=100\n";
@@ -1221,6 +1225,16 @@ extern "C" int trt_settings_tfx_internal_height_int() {
 extern "C" int trt_settings_tfx_sharpness_int() {
   std::lock_guard<std::mutex> lk(g_mu);
   return g_live.tfx_sharpness;
+}
+
+extern "C" int trt_settings_frame_rate_cap_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.frame_rate_cap;
+}
+
+extern "C" int trt_settings_vsync_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.vsync ? 1 : 0;
 }
 
 int trt_settings_resolution_scale() {

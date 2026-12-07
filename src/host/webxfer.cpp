@@ -2718,13 +2718,22 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       body += geometry;
     }
     const auto bindings = swapchain_guest_target_bindings();
-    char target_stats[384];
+    trt_tfx_stats tfx{};
+    trt_gpu_get_tfx_stats(&tfx);
+    char target_stats[512];
     snprintf(target_stats, sizeof(target_stats),
              ",\"surface_tagged_buffers\":%u,\"surface_buffer_tag_failures\":%u,"
              "\"surface_bound_active\":%u,\"surface_bound_retired\":%u,\"surface_bound_untagged\":%u,"
-             "\"surface_rgb_writes_disabled\":%u,\"surface_sample_mask_zero\":%u",
+             "\"surface_rgb_writes_disabled\":%u,\"surface_sample_mask_zero\":%u,"
+             "\"tfx_enabled\":%u,\"tfx_active_pass\":%u,\"tfx_fg_enabled\":%u,"
+             "\"tfx_fg_generated_frames\":%llu,\"tfx_fg_real_frames\":%llu,"
+             "\"tfx_allocated_bytes\":%llu",
              bindings.tagged, bindings.tag_failures, bindings.active, bindings.retired,
-             bindings.untagged, bindings.rgb_writes_disabled, bindings.sample_mask_zero);
+             bindings.untagged, bindings.rgb_writes_disabled, bindings.sample_mask_zero,
+             tfx.enabled, tfx.active_pass, tfx.frame_gen_enabled,
+             static_cast<unsigned long long>(tfx.fg_generated_frames),
+             static_cast<unsigned long long>(tfx.fg_real_frames),
+             static_cast<unsigned long long>(tfx.allocated_bytes));
     body += target_stats;
     body += ",\"shader_input_views\":[";
     const auto views = swapchain_guest_shader_views();

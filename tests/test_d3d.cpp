@@ -25,7 +25,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#include <vector>
+#include <string>
 
 extern "C" {
 int TRT_STDCALL trt_GetClientRect(void* hwnd, void* rect);
@@ -1072,6 +1078,780 @@ int main(int argc, char** argv) {
       CHECK(((pres_t)tvt[8])(tfx_sc, 0, 0) == 0 &&
                 g_tfx_upscale_calls == 2 && g_prepare_presents == 2,
             "tfx bridge: Present skips upscale_d3d11_present while TFX is disabled");
+    }
+
+    // ---- Phase 1 Policy, Memory Budget & Bridge Alternation (30 -> 60) ----
+    printf("\nTFX Phase 1 (FSR 3.1 Optical Flow FG) policy & bridge checks:\n");
+    {
+      trt_tfx_config fg_cfg{};
+      CHECK(!trt_tfx_fg_active(fg_cfg), "tfx_fg: disabled when TFX is off");
+      fg_cfg.enabled = true;
+      CHECK(trt_tfx_fg_active(fg_cfg), "tfx_fg: active when TFX enabled and disable_frame_gen=false");
+      fg_cfg.disable_frame_gen = true;
+      CHECK(!trt_tfx_fg_active(fg_cfg), "tfx_fg: inactive when disable_frame_gen=true");
+
+      CHECK(trt_tfx_fg_pyramid_levels(1280, 720) == 7 &&
+                trt_tfx_fg_pyramid_levels(640, 360) == 6 &&
+                trt_tfx_fg_pyramid_levels(256, 128) == 5,
+            "tfx_fg: pyramid level count keeps coarsest level >= 8x8");
+
+      const trt_tfx_memory_budget mem_p0 =
+          trt_tfx_estimate_memory(TRT_TFX_PASS_EASU_RCAS, 1280, 720, 2560, 1440, 4, true, 1, false);
+      const trt_tfx_memory_budget mem_p1 =
+          trt_tfx_estimate_memory(TRT_TFX_PASS_EASU_RCAS, 1280, 720, 2560, 1440, 4, true, 1, true);
+      printf("  [tfx_fg memory 1280x720->2560x1440 4Bpp] history=%llu luma_pyr=%llu of=%llu vf=%llu cbuf=%llu fg_total=%llu total=%llu\n",
+             (unsigned long long)mem_p1.fg_history_frames_bytes,
+             (unsigned long long)mem_p1.fg_luma_pyramid_bytes,
+             (unsigned long long)mem_p1.fg_optical_flow_bytes,
+             (unsigned long long)mem_p1.fg_vector_field_bytes,
+             (unsigned long long)mem_p1.fg_cbuffer_bytes,
+             (unsigned long long)mem_p1.fg_total_bytes,
+             (unsigned long long)mem_p1.total_bytes);
+      CHECK(mem_p0.fg_total_bytes == 0 &&
+                mem_p1.fg_history_frames_bytes == 3ULL * 1280ULL * 720ULL * 4ULL &&
+                mem_p1.fg_cbuffer_bytes == 272ULL &&
+                mem_p1.fg_total_bytes > 0 &&
+                mem_p1.total_bytes == mem_p0.total_bytes + mem_p1.fg_total_bytes,
+            "tfx_fg: memory budget adds exact FG buffers on top of Phase 0 estimate");
+
+      // Generator disabled via disable_frame_gen=1 -> byte-for-byte Phase 0 path.
+      trt_tfx_settings p0_only = tfx_on;
+      p0_only.disable_frame_gen = 1;
+      trt_gpu_set_tfx_config(&p0_only);
+      trt_gpu_reset_render_stats();
+      g_prepare_presents = 0;
+      g_tfx_upscale_calls = 0;
+      g_tfx_upscale_result = 0;
+      g_presented = 0;
+      if (tfx_sc) {
+        const void** tvt = *static_cast<const void***>(tfx_sc);
+        using pres_t = int (TRT_GUEST_ABI *)(void*, u32, u32);
+        using pres1_t = int (TRT_GUEST_ABI *)(void*, u32, u32, const void*);
+        using rb_t = int (TRT_GUEST_ABI *)(void*, u32, u32, u32, u32, u32);
+        CHECK(((rb_t)tvt[13])(tfx_sc, 2, 2560, 1440, 87, 0) == 0,
+              "tfx_fg: ResizeBuffers re-arms 1280x720 internal backbuffer");
+        for (int f = 0; f < 3; ++f) {
+          g_last_tfx_desc = {};
+          CHECK(((pres_t)tvt[8])(tfx_sc, 0, 0) == 0 &&
+                    g_last_tfx_desc.frame_gen_stage == TRT_TFX_FG_STAGE_OFF,
+                "tfx_fg off: Present uses Phase 0 stage=OFF");
+        }
+        trt_tfx_stats st_off{};
+        trt_gpu_get_tfx_stats(&st_off);
+        CHECK(g_presented == 3 && g_tfx_upscale_calls == 3 && g_prepare_presents == 0 &&
+                  st_off.frame_gen_enabled == 0 && st_off.fg_generated_frames == 0 &&
+                  st_off.fg_real_frames == 0,
+              "tfx_fg off: disable_frame_gen=1 preserves 1:1 Phase 0 presents (no generated frames)");
+
+        // Generator ON -> frame 0 primes real, frames 1..3 emit [generated, real] pairs.
+        trt_tfx_settings fg_on = tfx_on;
+        fg_on.disable_frame_gen = 0;
+        trt_gpu_set_tfx_config(&fg_on);
+        trt_gpu_reset_render_stats();
+        g_tfx_upscale_calls = 0;
+        g_presented = 0;
+
+        static u32 s_stages[8]{};
+        static unsigned s_stage_idx = 0;
+        memset(s_stages, 0, sizeof(s_stages));
+        s_stage_idx = 0;
+        auto rec_upscale = +[](const trt_tfx_present_desc* d) TRT_GUEST_ABI -> int {
+          ++g_tfx_upscale_calls;
+          if (d) {
+            g_last_tfx_desc = *d;
+            if (s_stage_idx < 8) s_stages[s_stage_idx++] = d->frame_gen_stage;
+          }
+          return 0;
+        };
+        hooks.upscale_d3d11_present = rec_upscale;
+        trt_gpu_set_hooks(&hooks);
+
+        CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_fg on: frame 0 Present succeeds");
+        CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_fg on: frame 1 Present succeeds");
+        CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_fg on: frame 2 Present succeeds");
+        CHECK(((pres1_t)tvt[22])(tfx_sc, 2, 0, nullptr) == 0, "tfx_fg on: frame 3 Present1 succeeds");
+
+        trt_tfx_stats st_on{};
+        trt_gpu_get_tfx_stats(&st_on);
+        CHECK(s_stage_idx == 7 &&
+                  s_stages[0] == TRT_TFX_FG_STAGE_COMMIT_REAL &&
+                  s_stages[1] == TRT_TFX_FG_STAGE_INTERPOLATE &&
+                  s_stages[2] == TRT_TFX_FG_STAGE_COMMIT_REAL &&
+                  s_stages[3] == TRT_TFX_FG_STAGE_INTERPOLATE &&
+                  s_stages[4] == TRT_TFX_FG_STAGE_COMMIT_REAL &&
+                  s_stages[5] == TRT_TFX_FG_STAGE_INTERPOLATE &&
+                  s_stages[6] == TRT_TFX_FG_STAGE_COMMIT_REAL &&
+                  g_presented == 7 &&
+                  st_on.frame_gen_enabled == 1 &&
+                  st_on.fg_generated_frames == 3 &&
+                  st_on.fg_real_frames == 4,
+              "tfx_fg on: 4 guest presents emit real, gen, real, gen, real, gen, real (7 swapchain presents)");
+        hooks.upscale_d3d11_present = &mock_upscale_present;
+        trt_gpu_set_hooks(&hooks);
+      }
+    }
+
+    // ---- Phase 1 Host Shader Interpolation Correctness (real tfx_fg.hlsl via Lavapipe) ----
+    printf("\nTFX Phase 1 Host Interpolation Correctness (real FSR 3.1 shaders on Lavapipe):\n");
+    {
+      auto run_fg_vk_test = [&]() -> int {
+        const char* hlsl_path =
+            access("src/trt/fsr3_fg/tfx_fg.hlsl", R_OK) == 0
+                ? "src/trt/fsr3_fg/tfx_fg.hlsl"
+                : "../src/trt/fsr3_fg/tfx_fg.hlsl";
+        const char* inc_dir =
+            access("src/trt/fsr3_fg/ffx_core.h", R_OK) == 0
+                ? "src/trt/fsr3_fg"
+                : "../src/trt/fsr3_fg";
+        if (access(hlsl_path, R_OK) != 0) {
+          printf("  FAIL: tfx_fg.hlsl not found\n");
+          return 1;
+        }
+        void* vk_lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!vk_lib) {
+          printf("  FAIL: libvulkan.so.1 unavailable\n");
+          return 1;
+        }
+        auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(vk_lib, "vkGetInstanceProcAddr"));
+        auto vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(gipa(nullptr, "vkCreateInstance"));
+        VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "tfx_fg_test", 1, "tfx", 1, VK_API_VERSION_1_2};
+        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &ai, 0, nullptr, 0, nullptr};
+        VkInstance inst = VK_NULL_HANDLE;
+        if (!vkCreateInstance || vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) {
+          dlclose(vk_lib);
+          printf("  FAIL: vkCreateInstance failed\n");
+          return 1;
+        }
+#define VK_I(fn) auto pfn_##fn = reinterpret_cast<PFN_##fn>(gipa(inst, #fn))
+        VK_I(vkDestroyInstance);
+        VK_I(vkEnumeratePhysicalDevices);
+        VK_I(vkGetPhysicalDeviceProperties);
+        VK_I(vkGetPhysicalDeviceFeatures);
+        VK_I(vkGetPhysicalDeviceQueueFamilyProperties);
+        VK_I(vkGetPhysicalDeviceMemoryProperties);
+        VK_I(vkCreateDevice);
+        VK_I(vkGetDeviceProcAddr);
+#undef VK_I
+        uint32_t pd_count = 0;
+        pfn_vkEnumeratePhysicalDevices(inst, &pd_count, nullptr);
+        std::vector<VkPhysicalDevice> pds(pd_count);
+        if (pd_count) pfn_vkEnumeratePhysicalDevices(inst, &pd_count, pds.data());
+        VkPhysicalDevice phys = VK_NULL_HANDLE;
+        for (auto pd : pds) {
+          VkPhysicalDeviceProperties props{};
+          VkPhysicalDeviceFeatures feats{};
+          pfn_vkGetPhysicalDeviceProperties(pd, &props);
+          pfn_vkGetPhysicalDeviceFeatures(pd, &feats);
+          if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU &&
+              feats.shaderStorageImageReadWithoutFormat &&
+              feats.shaderStorageImageWriteWithoutFormat) {
+            phys = pd;
+            break;
+          }
+        }
+        if (!phys) {
+          pfn_vkDestroyInstance(inst, nullptr);
+          dlclose(vk_lib);
+          printf("  FAIL: Lavapipe CPU Vulkan device with storage read/write without format not found\n");
+          return 1;
+        }
+
+        uint32_t qf_count = 0;
+        pfn_vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_count, nullptr);
+        std::vector<VkQueueFamilyProperties> qfs(qf_count);
+        pfn_vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_count, qfs.data());
+        uint32_t qfi = UINT32_MAX;
+        for (uint32_t i = 0; i < qf_count; ++i) {
+          if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qfi = i; break; }
+        }
+        float qprio = 1.0f;
+        VkDeviceQueueCreateInfo dqci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, qfi, 1, &qprio};
+        VkPhysicalDeviceFeatures req_feats{};
+        req_feats.shaderStorageImageReadWithoutFormat = VK_TRUE;
+        req_feats.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &dqci, 0, nullptr, 0, nullptr, &req_feats};
+        VkDevice dev = VK_NULL_HANDLE;
+        if (pfn_vkCreateDevice(phys, &dci, nullptr, &dev) != VK_SUCCESS) {
+          pfn_vkDestroyInstance(inst, nullptr);
+          dlclose(vk_lib);
+          return 1;
+        }
+#define VK_D(fn) auto pfn_##fn = reinterpret_cast<PFN_##fn>(pfn_vkGetDeviceProcAddr(dev, #fn))
+        VK_D(vkDestroyDevice);
+        VK_D(vkGetDeviceQueue);
+        VK_D(vkCreateCommandPool);
+        VK_D(vkDestroyCommandPool);
+        VK_D(vkAllocateCommandBuffers);
+        VK_D(vkBeginCommandBuffer);
+        VK_D(vkEndCommandBuffer);
+        VK_D(vkQueueSubmit);
+        VK_D(vkQueueWaitIdle);
+        VK_D(vkCreateBuffer);
+        VK_D(vkDestroyBuffer);
+        VK_D(vkGetBufferMemoryRequirements);
+        VK_D(vkAllocateMemory);
+        VK_D(vkFreeMemory);
+        VK_D(vkBindBufferMemory);
+        VK_D(vkMapMemory);
+        VK_D(vkUnmapMemory);
+        VK_D(vkCreateImage);
+        VK_D(vkDestroyImage);
+        VK_D(vkGetImageMemoryRequirements);
+        VK_D(vkBindImageMemory);
+        VK_D(vkCreateImageView);
+        VK_D(vkDestroyImageView);
+        VK_D(vkCreateSampler);
+        VK_D(vkDestroySampler);
+        VK_D(vkCreateShaderModule);
+        VK_D(vkDestroyShaderModule);
+        VK_D(vkCreateDescriptorSetLayout);
+        VK_D(vkDestroyDescriptorSetLayout);
+        VK_D(vkCreatePipelineLayout);
+        VK_D(vkDestroyPipelineLayout);
+        VK_D(vkCreateComputePipelines);
+        VK_D(vkDestroyPipeline);
+        VK_D(vkCreateDescriptorPool);
+        VK_D(vkDestroyDescriptorPool);
+        VK_D(vkAllocateDescriptorSets);
+        VK_D(vkUpdateDescriptorSets);
+        VK_D(vkCmdBindPipeline);
+        VK_D(vkCmdBindDescriptorSets);
+        VK_D(vkCmdDispatch);
+        VK_D(vkCmdPipelineBarrier);
+        VK_D(vkCmdClearColorImage);
+        VK_D(vkCmdCopyBufferToImage);
+        VK_D(vkCmdCopyImageToBuffer);
+#undef VK_D
+        VkQueue queue = VK_NULL_HANDLE;
+        pfn_vkGetDeviceQueue(dev, qfi, 0, &queue);
+
+        VkPhysicalDeviceMemoryProperties mem_props{};
+        pfn_vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
+        auto find_mem = [&](uint32_t type_bits, VkMemoryPropertyFlags req) -> uint32_t {
+          for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+            if ((type_bits & (1u << i)) && (mem_props.memoryTypes[i].propertyFlags & req) == req)
+              return i;
+          }
+          return UINT32_MAX;
+        };
+
+        // Compile all 11 real tfx_fg.hlsl compute shaders via glslangValidator.
+        auto compile_hlsl = [&](const char* macro) -> std::vector<uint32_t> {
+          char spv_path[128];
+          snprintf(spv_path, sizeof(spv_path), "/tmp/tfx_fg_test_%d_%s.spv", (int)getpid(), macro);
+          std::string dflag = std::string("-D") + macro + "=1";
+          std::string iflag = std::string("-I") + inc_dir;
+          pid_t pid = fork();
+          if (pid == 0) {
+            execlp("glslangValidator", "glslangValidator",
+                   "-D", "-S", "comp", "-e", "CS", "-V", "--hlsl-offsets",
+                   "--shift-cbuffer-binding", "comp", "0",
+                   "--shift-texture-binding", "comp", "16",
+                   "--shift-image-binding", "comp", "32",
+                   "--shift-uav-binding", "comp", "32",
+                   "--shift-sampler-binding", "comp", "48",
+                   iflag.c_str(), dflag.c_str(), hlsl_path, "-o", spv_path,
+                   nullptr);
+            _exit(127);
+          }
+          int st = 0;
+          if (pid < 0 || waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            unlink(spv_path);
+            return {};
+          }
+          FILE* f = fopen(spv_path, "rb");
+          std::vector<uint32_t> words;
+          if (f) {
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (sz > 0 && (sz % 4) == 0) {
+              words.resize((size_t)sz / 4);
+              if (fread(words.data(), 1, (size_t)sz, f) != (size_t)sz) words.clear();
+            }
+            fclose(f);
+          }
+          unlink(spv_path);
+          return words;
+        };
+
+        // Shared descriptor layout matching shifted HLSL registers: b0..b1, t0..t7, u0..u5, s0.
+        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        for (uint32_t i = 0; i < 2; ++i)
+          bindings.push_back({0u + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        for (uint32_t i = 0; i < 8; ++i)
+          bindings.push_back({16u + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        for (uint32_t i = 0; i < 6; ++i)
+          bindings.push_back({32u + i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+        bindings.push_back({48u, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+
+        VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
+                                            (uint32_t)bindings.size(), bindings.data()};
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        pfn_vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl);
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
+        VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+        pfn_vkCreatePipelineLayout(dev, &plci, nullptr, &pipe_layout);
+
+        const char* pass_macros[11] = {
+            "TFX_FG_PASS_PREPARE_LUMA",
+            "TFX_FG_PASS_LUMA_PYRAMID",
+            "TFX_FG_PASS_GENERATE_SCD_HISTOGRAM",
+            "TFX_FG_PASS_COMPUTE_SCD_DIVERGENCE",
+            "TFX_FG_PASS_COMPUTE_OF",
+            "TFX_FG_PASS_FILTER_OF",
+            "TFX_FG_PASS_SCALE_OF",
+            "TFX_FG_PASS_OF_VECTOR_FIELD",
+            "TFX_FG_PASS_FRAME_INTERPOLATION",
+            "TFX_FG_PASS_INPAINTING_PYRAMID",
+            "TFX_FG_PASS_INPAINTING",
+        };
+        VkPipeline pipes[11]{};
+        bool shaders_ok = true;
+        for (int p = 0; p < 11; ++p) {
+          auto spv = compile_hlsl(pass_macros[p]);
+          if (spv.empty()) {
+            printf("  FAIL: glslangValidator failed on %s\n", pass_macros[p]);
+            shaders_ok = false;
+            break;
+          }
+          VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
+          VkShaderModule sm = VK_NULL_HANDLE;
+          pfn_vkCreateShaderModule(dev, &smci, nullptr, &sm);
+          VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+                                           {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                                            VK_SHADER_STAGE_COMPUTE_BIT, sm, "CS", nullptr},
+                                           pipe_layout, VK_NULL_HANDLE, -1};
+          if (pfn_vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipes[p]) != VK_SUCCESS)
+            shaders_ok = false;
+          pfn_vkDestroyShaderModule(dev, sm, nullptr);
+        }
+        CHECK(shaders_ok, "tfx_fg: all 11 FSR 3.1 compute shaders compile from tfx_fg.hlsl");
+
+        struct vk_buf {
+          VkBuffer buf = VK_NULL_HANDLE;
+          VkDeviceMemory mem = VK_NULL_HANDLE;
+          void* mapped = nullptr;
+        };
+        struct vk_img {
+          VkImage img = VK_NULL_HANDLE;
+          VkDeviceMemory mem = VK_NULL_HANDLE;
+          VkImageView view = VK_NULL_HANDLE;
+          VkImageView mips[6]{};
+          uint32_t w = 0, h = 0, mip_count = 1;
+        };
+        std::vector<vk_buf> all_bufs;
+        std::vector<vk_img> all_imgs;
+        auto make_buf = [&](size_t sz, VkBufferUsageFlags usage) -> vk_buf {
+          vk_buf b{};
+          VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, sz, usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+          pfn_vkCreateBuffer(dev, &bci, nullptr, &b.buf);
+          VkMemoryRequirements mr{};
+          pfn_vkGetBufferMemoryRequirements(dev, b.buf, &mr);
+          VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+                                   find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+          pfn_vkAllocateMemory(dev, &mai, nullptr, &b.mem);
+          pfn_vkBindBufferMemory(dev, b.buf, b.mem, 0);
+          pfn_vkMapMemory(dev, b.mem, 0, sz, 0, &b.mapped);
+          all_bufs.push_back(b);
+          return b;
+        };
+        auto make_img = [&](uint32_t w, uint32_t h, VkFormat fmt, uint32_t mip_cnt = 1) -> vk_img {
+          vk_img im{};
+          im.w = w; im.h = h; im.mip_count = mip_cnt;
+          VkImageCreateInfo ici2{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, fmt,
+                                 {w, h, 1}, mip_cnt, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+          pfn_vkCreateImage(dev, &ici2, nullptr, &im.img);
+          VkMemoryRequirements mr{};
+          pfn_vkGetImageMemoryRequirements(dev, im.img, &mr);
+          VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size,
+                                   find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+          pfn_vkAllocateMemory(dev, &mai, nullptr, &im.mem);
+          pfn_vkBindImageMemory(dev, im.img, im.mem, 0);
+          VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, im.img,
+                                     VK_IMAGE_VIEW_TYPE_2D, fmt,
+                                     {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                                      VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
+                                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, mip_cnt, 0, 1}};
+          pfn_vkCreateImageView(dev, &ivci, nullptr, &im.view);
+          if (mip_cnt > 1) {
+            for (uint32_t m = 0; m < mip_cnt && m < 6; ++m) {
+              ivci.subresourceRange.baseMipLevel = m;
+              ivci.subresourceRange.levelCount = 1;
+              pfn_vkCreateImageView(dev, &ivci, nullptr, &im.mips[m]);
+            }
+          }
+          all_imgs.push_back(im);
+          return im;
+        };
+
+        const uint32_t W = 256, H = 128;
+        const uint32_t levels = trt_tfx_fg_pyramid_levels(W, H); // 5 levels: 256..16
+        const uint32_t of_w = (W + 7u) / 8u, of_h = (H + 7u) / 8u;
+        const uint32_t inpaint_mips = 6u;
+
+        vk_img prev_img = make_img(W, H, VK_FORMAT_R8G8B8A8_UNORM);
+        vk_img curr_img = make_img(W, H, VK_FORMAT_R8G8B8A8_UNORM);
+        vk_img fi_raw   = make_img(W, H, VK_FORMAT_R16G16B16A16_SFLOAT);
+        vk_img gen_img  = make_img(W, H, VK_FORMAT_R8G8B8A8_UNORM);
+        vk_img dummy_u  = make_img(1, 1, VK_FORMAT_R32_UINT);
+        vk_img dummy_f  = make_img(1, 1, VK_FORMAT_R16G16B16A16_SFLOAT);
+        vk_img luma[2][7]{}, of_a[7]{}, of_b[7]{};
+        for (uint32_t l = 0; l < levels; ++l) {
+          uint32_t lw = trt_tfx_fg_level_dim(W, l), lh = trt_tfx_fg_level_dim(H, l);
+          uint32_t ow = trt_tfx_fg_level_dim(of_w, l), oh = trt_tfx_fg_level_dim(of_h, l);
+          luma[0][l] = make_img(lw, lh, VK_FORMAT_R8_UINT);
+          luma[1][l] = make_img(lw, lh, VK_FORMAT_R8_UINT);
+          of_a[l] = make_img(ow, oh, VK_FORMAT_R32_UINT);
+          of_b[l] = make_img(ow, oh, VK_FORMAT_R32_UINT);
+        }
+        vk_img scd_hist = make_img(2304, 1, VK_FORMAT_R32_UINT);
+        vk_img scd_prev = make_img(2304, 1, VK_FORMAT_R32_SFLOAT);
+        vk_img scd_temp = make_img(3, 1, VK_FORMAT_R32_UINT);
+        vk_img scd_out  = make_img(3, 1, VK_FORMAT_R32_UINT);
+        vk_img mv_x     = make_img(of_w, of_h, VK_FORMAT_R32_UINT);
+        vk_img mv_y     = make_img(of_w, of_h, VK_FORMAT_R32_UINT);
+        vk_img inp_pyr  = make_img(W / 2, H / 2, VK_FORMAT_R16G16B16A16_SFLOAT, inpaint_mips);
+
+        const size_t img_bytes = (size_t)W * H * 4;
+        vk_buf stg_prev = make_buf(img_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        vk_buf stg_curr = make_buf(img_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        vk_buf stg_out  = make_buf(img_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0,
+                                VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 0.0f, VK_FALSE, 1.0f, VK_FALSE,
+                                VK_COMPARE_OP_NEVER, 0.0f, 10.0f, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_FALSE};
+        VkSampler linear_samp = VK_NULL_HANDLE;
+        pfn_vkCreateSampler(dev, &sci, nullptr, &linear_samp);
+
+        VkCommandPoolCreateInfo cpci2{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                      VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, qfi};
+        VkCommandPool cmd_pool = VK_NULL_HANDLE;
+        pfn_vkCreateCommandPool(dev, &cpci2, nullptr, &cmd_pool);
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool,
+                                         VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        pfn_vkAllocateCommandBuffers(dev, &cbai, &cmd);
+
+        // Allocate enough descriptor sets + UBOs for all dispatches in one run (~30 dispatches).
+        constexpr uint32_t kMaxDispatches = 48;
+        VkDescriptorPoolSize dps[4] = {
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxDispatches * 2},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxDispatches * 8},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxDispatches * 6},
+            {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxDispatches},
+        };
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr,
+                                        0, kMaxDispatches, 4, dps};
+        VkDescriptorPool dpool = VK_NULL_HANDLE;
+        pfn_vkCreateDescriptorPool(dev, &dpci, nullptr, &dpool);
+        std::vector<VkDescriptorSetLayout> dsls(kMaxDispatches, dsl);
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, kMaxDispatches, dsls.data()};
+        std::vector<VkDescriptorSet> dsets(kMaxDispatches);
+        pfn_vkAllocateDescriptorSets(dev, &dsai, dsets.data());
+
+        vk_buf ubo0[kMaxDispatches]{}, ubo1[kMaxDispatches]{};
+        for (uint32_t i = 0; i < kMaxDispatches; ++i) {
+          ubo0[i] = make_buf(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+          ubo1[i] = make_buf(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        }
+
+        auto run_pair = [&](const std::vector<u8>& prev_px, const std::vector<u8>& curr_px,
+                            std::vector<u8>& out_px) {
+          memcpy(stg_prev.mapped, prev_px.data(), img_bytes);
+          memcpy(stg_curr.mapped, curr_px.data(), img_bytes);
+          memset(stg_out.mapped, 0, img_bytes);
+
+          VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+          pfn_vkBeginCommandBuffer(cmd, &cbbi);
+
+          // Transition all images from UNDEFINED -> GENERAL.
+          std::vector<VkImageMemoryBarrier> init_barriers;
+          for (const auto& im : all_imgs) {
+            init_barriers.push_back({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
+                                     VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im.img,
+                                     {VK_IMAGE_ASPECT_COLOR_BIT, 0, im.mip_count, 0, 1}});
+          }
+          pfn_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
+                                   (uint32_t)init_barriers.size(), init_barriers.data());
+
+          VkClearColorValue zc{};
+          VkImageSubresourceRange sr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+          pfn_vkCmdClearColorImage(cmd, scd_hist.img, VK_IMAGE_LAYOUT_GENERAL, &zc, 1, &sr);
+          pfn_vkCmdClearColorImage(cmd, scd_prev.img, VK_IMAGE_LAYOUT_GENERAL, &zc, 1, &sr);
+          pfn_vkCmdClearColorImage(cmd, scd_temp.img, VK_IMAGE_LAYOUT_GENERAL, &zc, 1, &sr);
+          pfn_vkCmdClearColorImage(cmd, scd_out.img,  VK_IMAGE_LAYOUT_GENERAL, &zc, 1, &sr);
+          pfn_vkCmdClearColorImage(cmd, mv_x.img,     VK_IMAGE_LAYOUT_GENERAL, &zc, 1, &sr);
+          pfn_vkCmdClearColorImage(cmd, mv_y.img,     VK_IMAGE_LAYOUT_GENERAL, &zc, 1, &sr);
+
+          VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
+          pfn_vkCmdCopyBufferToImage(cmd, stg_prev.buf, prev_img.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+          pfn_vkCmdCopyBufferToImage(cmd, stg_curr.buf, curr_img.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+
+          auto mem_barrier = [&]() {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                               VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+            pfn_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+          };
+          mem_barrier();
+
+          uint32_t ds_cursor = 0;
+          auto dispatch_pass = [&](int pipe_idx, const void* cb0, size_t sz0,
+                                   const void* cb1, size_t sz1,
+                                   VkImageView t0, VkImageView t1, VkImageView t2, VkImageView t3,
+                                   VkImageView t4, VkImageView t5, VkImageView t6, VkImageView t7,
+                                   VkImageView u0, VkImageView u1, VkImageView u2,
+                                   VkImageView u3, VkImageView u4, VkImageView u5,
+                                   uint32_t gx, uint32_t gy, uint32_t gz) {
+            const uint32_t di = ds_cursor++;
+            if (cb0 && sz0) memcpy(ubo0[di].mapped, cb0, sz0);
+            if (cb1 && sz1) memcpy(ubo1[di].mapped, cb1, sz1);
+            VkDescriptorBufferInfo bis[2] = {
+                {ubo0[di].buf, 0, 256},
+                {ubo1[di].buf, 0, 256},
+            };
+            VkImageView ts[8] = {t0, t1, t2, t3, t4, t5, t6, t7};
+            VkImageView us[6] = {u0, u1, u2, u3, u4, u5};
+            VkDescriptorImageInfo tiis[8]{}, uiis[6]{};
+            for (int i = 0; i < 8; ++i)
+              tiis[i] = {VK_NULL_HANDLE, ts[i] ? ts[i] : dummy_f.view, VK_IMAGE_LAYOUT_GENERAL};
+            for (int i = 0; i < 6; ++i)
+              uiis[i] = {VK_NULL_HANDLE, us[i] ? us[i] : dummy_u.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo sii{linear_samp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+            VkWriteDescriptorSet writes[4] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[di], 0, 0, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, bis, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[di], 16, 0, 8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, tiis, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[di], 32, 0, 6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, uiis, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[di], 48, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &sii, nullptr, nullptr},
+            };
+            pfn_vkUpdateDescriptorSets(dev, 4, writes, 0, nullptr);
+            pfn_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[pipe_idx]);
+            pfn_vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &dsets[di], 0, nullptr);
+            pfn_vkCmdDispatch(cmd, gx, gy, gz);
+            mem_barrier();
+          };
+
+          const uint32_t wg_x = (W + 63u) / 64u, wg_y = (H + 63u) / 64u;
+          auto seed_luma_scd = [&](VkImageView color_v, int slot, uint32_t fidx) {
+            trt_tfx_fg_cb_of cb_of{static_cast<i32>(W), static_cast<i32>(H), 0, levels, fidx, 0, 0.f, 1.f};
+            trt_tfx_fg_cb_of_spd cb_spd{levels - 1u, wg_x * wg_y, 0, 0, wg_x * wg_y, 0, 0, 0};
+            dispatch_pass(0, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd),
+                          color_v, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          luma[slot][0].view, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          (W + 31u) / 32u, (H + 31u) / 32u, 1u);
+            dispatch_pass(1, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd),
+                          luma[slot][0].view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          luma[slot][1].view, luma[slot][2].view, luma[slot][3].view, luma[slot][4].view,
+                          luma[slot][0].view, luma[slot][0].view, wg_x, wg_y, 1u);
+            dispatch_pass(2, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd),
+                          luma[slot][0].view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          scd_hist.view, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          ((W / 3u) + 127u) / 128u, 16u, 9u);
+            dispatch_pass(3, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd),
+                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          scd_hist.view, scd_prev.view, scd_temp.view, scd_out.view, nullptr, nullptr,
+                          9u, 3u, 1u);
+          };
+
+          // Frame 0: prev_img -> slot 1; Frame 1: curr_img -> slot 0.
+          seed_luma_scd(prev_img.view, 1, 0u);
+          seed_luma_scd(curr_img.view, 0, 1u);
+
+          for (int l = static_cast<int>(levels) - 1; l >= 0; --l) {
+            const uint32_t ul = static_cast<uint32_t>(l);
+            const uint32_t low = trt_tfx_fg_level_dim(of_w, ul);
+            const uint32_t loh = trt_tfx_fg_level_dim(of_h, ul);
+            trt_tfx_fg_cb_of cb_of{static_cast<i32>(W), static_cast<i32>(H), ul, levels, 1u, 0, 0.f, 1.f};
+            dispatch_pass(4, &cb_of, sizeof(cb_of), nullptr, 0,
+                          luma[0][ul].view, luma[1][ul].view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          of_a[ul].view, scd_out.view, nullptr, nullptr, nullptr, nullptr,
+                          (low + 1u) / 2u, (loh + 1u) / 2u, 1u);
+            dispatch_pass(5, &cb_of, sizeof(cb_of), nullptr, 0,
+                          nullptr, nullptr, nullptr, of_a[ul].view, nullptr, nullptr, nullptr, nullptr,
+                          of_b[ul].view, scd_out.view, nullptr, nullptr, nullptr, nullptr,
+                          (low + 15u) / 16u, (loh + 3u) / 4u, 1u);
+            if (l > 0) {
+              const uint32_t next_ow = trt_tfx_fg_level_dim(of_w, ul - 1u);
+              const uint32_t next_oh = trt_tfx_fg_level_dim(of_h, ul - 1u);
+              dispatch_pass(6, &cb_of, sizeof(cb_of), nullptr, 0,
+                            luma[0][ul].view, luma[1][ul].view, of_b[ul].view, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            of_a[ul - 1u].view, scd_out.view, nullptr, nullptr, nullptr, nullptr,
+                            (next_ow + 3u) / 4u, (next_oh + 3u) / 4u, 1u);
+            }
+          }
+
+          const trt_tfx_fg_cb_fi cb_fi = trt_tfx_fg_fill_cb_fi(W, H, 1u, false, 0u, false);
+          const trt_tfx_fg_cb_fi_spd cb_fi_spd{inpaint_mips, wg_x * wg_y, 0u, 0u};
+          dispatch_pass(7, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd),
+                        prev_img.view, curr_img.view, of_b[0].view, nullptr, nullptr, nullptr, nullptr, scd_out.view,
+                        mv_x.view, mv_y.view, nullptr, nullptr, nullptr, nullptr,
+                        (of_w + 7u) / 8u, (of_h + 7u) / 8u, 1u);
+          dispatch_pass(8, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd),
+                        prev_img.view, curr_img.view, of_b[0].view, mv_x.view, mv_y.view, nullptr, nullptr, scd_out.view,
+                        fi_raw.view, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        (W + 7u) / 8u, (H + 7u) / 8u, 1u);
+          dispatch_pass(9, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd),
+                        nullptr, nullptr, nullptr, nullptr, nullptr, fi_raw.view, nullptr, nullptr,
+                        inp_pyr.mips[0], inp_pyr.mips[1], inp_pyr.mips[2],
+                        inp_pyr.mips[3], inp_pyr.mips[4], inp_pyr.mips[5],
+                        wg_x, wg_y, 1u);
+          dispatch_pass(10, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd),
+                        nullptr, nullptr, nullptr, nullptr, nullptr, fi_raw.view, inp_pyr.view, nullptr,
+                        gen_img.view, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        (W + 7u) / 8u, (H + 7u) / 8u, 1u);
+
+          pfn_vkCmdCopyImageToBuffer(cmd, gen_img.img, VK_IMAGE_LAYOUT_GENERAL, stg_out.buf, 1, &region);
+          VkMemoryBarrier host_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+          pfn_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                   0, 1, &host_mb, 0, nullptr, 0, nullptr);
+          pfn_vkEndCommandBuffer(cmd);
+
+          VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+          pfn_vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+          pfn_vkQueueWaitIdle(queue);
+          out_px.resize(img_bytes);
+          memcpy(out_px.data(), stg_out.mapped, img_bytes);
+        };
+
+        auto render_pattern = [&](float cx) -> std::vector<u8> {
+          std::vector<u8> px(img_bytes);
+          for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+              // Subtle vertical gradient background + bright Gaussian-envelope textured sprite at x=cx.
+              const float bg = 0.08f + 0.05f * (static_cast<float>(y) / static_cast<float>(H));
+              const float dx = static_cast<float>(x) - cx;
+              const float dy = static_cast<float>(y) - 64.0f;
+              const float env = expf(-(dx * dx) / (2.0f * 10.0f * 10.0f)) *
+                                expf(-(dy * dy) / (2.0f * 26.0f * 26.0f));
+              const float tex = 0.72f + 0.28f * cosf(dx * 0.45f) * cosf(dy * 0.35f);
+              const float r = fminf(1.0f, bg + 0.85f * env * tex);
+              const float g = fminf(1.0f, bg * 0.9f + 0.55f * env * (0.6f + 0.4f * sinf(dx * 0.3f)));
+              const float b = fminf(1.0f, bg * 1.1f + 0.35f * env);
+              const size_t idx = ((size_t)y * W + x) * 4u;
+              px[idx + 0] = static_cast<u8>(lroundf(r * 255.0f));
+              px[idx + 1] = static_cast<u8>(lroundf(g * 255.0f));
+              px[idx + 2] = static_cast<u8>(lroundf(b * 255.0f));
+              px[idx + 3] = 255u;
+            }
+          }
+          return px;
+        };
+
+        auto measure_centroid_x = [&](const std::vector<u8>& px) -> double {
+          double wsum = 0.0, xsum = 0.0;
+          for (uint32_t y = 32; y < 96; ++y) {
+            for (uint32_t x = 40; x < 160; ++x) {
+              const size_t idx = ((size_t)y * W + x) * 4u;
+              const double r = px[idx + 0] / 255.0;
+              const double bg = 0.08 + 0.05 * (static_cast<double>(y) / static_cast<double>(H));
+              const double excess = r - bg - 0.10;
+              if (excess > 0.0) {
+                wsum += excess;
+                xsum += excess * static_cast<double>(x);
+              }
+            }
+          }
+          return wsum > 0.0 ? (xsum / wsum) : -1.0;
+        };
+
+        auto frame_mae = [&](const std::vector<u8>& a, const std::vector<u8>& b, double* out_max) -> double {
+          double sum = 0.0, mx = 0.0;
+          const size_t n = (size_t)W * H;
+          for (size_t i = 0; i < n; ++i) {
+            for (int c = 0; c < 3; ++c) {
+              const double d = fabs(static_cast<double>(a[i * 4 + c]) - static_cast<double>(b[i * 4 + c])) / 255.0;
+              sum += d;
+              if (d > mx) mx = d;
+            }
+          }
+          if (out_max) *out_max = mx;
+          return sum / static_cast<double>(n * 3u);
+        };
+
+        // Test (a): Translating gradient shifted by N = 8 px (cx: 96 -> 104).
+        const float cx_prev = 96.0f, cx_curr = 104.0f;
+        const std::vector<u8> prev_a = render_pattern(cx_prev);
+        const std::vector<u8> curr_a = render_pattern(cx_curr);
+        const std::vector<u8> mid_ref = render_pattern((cx_prev + cx_curr) * 0.5f);
+        std::vector<u8> gen_a;
+        run_pair(prev_a, curr_a, gen_a);
+
+        const double c_prev = measure_centroid_x(prev_a);
+        const double c_curr = measure_centroid_x(curr_a);
+        const double c_gen = measure_centroid_x(gen_a);
+        const double measured_shift = c_gen - c_prev;
+        const double expected_half_shift = (c_curr - c_prev) * 0.5;
+        double max_diff_prev = 0.0, max_diff_curr = 0.0, max_diff_mid = 0.0;
+        const double mae_prev = frame_mae(gen_a, prev_a, &max_diff_prev);
+        const double mae_curr = frame_mae(gen_a, curr_a, &max_diff_curr);
+        const double mae_mid = frame_mae(gen_a, mid_ref, &max_diff_mid);
+
+        // Compare against naive 50/50 blend (ghosted blend) to prove real motion compensation.
+        std::vector<u8> naive_blend(img_bytes);
+        for (size_t i = 0; i < img_bytes; ++i)
+          naive_blend[i] = static_cast<u8>((static_cast<unsigned>(prev_a[i]) + curr_a[i] + 1u) / 2u);
+        const double mae_blend_mid = frame_mae(naive_blend, mid_ref, nullptr);
+
+        printf("  [translating N=8px] c_prev=%.3f c_gen=%.3f c_curr=%.3f shift=%.3f (target N/2=%.3f)\n",
+               c_prev, c_gen, c_curr, measured_shift, expected_half_shift);
+        printf("  [translating N=8px] mae_prev=%.4f (max=%.3f) mae_curr=%.4f (max=%.3f) mae_vs_mid_ref=%.4f (naive_blend=%.4f)\n",
+               mae_prev, max_diff_prev, mae_curr, max_diff_curr, mae_mid, mae_blend_mid);
+
+        CHECK(c_gen > c_prev + 1.0 && c_gen < c_curr - 1.0 &&
+                  fabs(measured_shift - expected_half_shift) <= 1.25,
+              "tfx_fg (a): interpolated pattern centroid sits within 1.25px of N/2 midpoint");
+        CHECK(max_diff_prev > 0.08 && max_diff_curr > 0.08 &&
+                  mae_prev > 0.004 && mae_curr > 0.004,
+              "tfx_fg (a): generated frame differs meaningfully from both real inputs");
+        CHECK(mae_mid < mae_blend_mid,
+              "tfx_fg (a): optical-flow output beats naive 50/50 blend against true midpoint frame");
+
+        // Test (b): Static frame pair (identical inputs, cx = 100.0).
+        const std::vector<u8> static_f = render_pattern(100.0f);
+        std::vector<u8> gen_b;
+        run_pair(static_f, static_f, gen_b);
+        double max_diff_static = 0.0;
+        const double mae_static = frame_mae(gen_b, static_f, &max_diff_static);
+        printf("  [static pair] mae=%.6f max_diff=%.4f\n", mae_static, max_diff_static);
+        CHECK(mae_static <= 0.005 && max_diff_static <= 0.025,
+              "tfx_fg (b): static frame pair matches input within small tolerance (no hallucinated motion)");
+
+        pfn_vkDestroyDescriptorPool(dev, dpool, nullptr);
+        pfn_vkDestroyCommandPool(dev, cmd_pool, nullptr);
+        pfn_vkDestroySampler(dev, linear_samp, nullptr);
+        for (int p = 0; p < 11; ++p)
+          if (pipes[p]) pfn_vkDestroyPipeline(dev, pipes[p], nullptr);
+        pfn_vkDestroyPipelineLayout(dev, pipe_layout, nullptr);
+        pfn_vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+        for (const auto& im : all_imgs) {
+          for (uint32_t m = 0; m < 6; ++m)
+            if (im.mips[m]) pfn_vkDestroyImageView(dev, im.mips[m], nullptr);
+          if (im.view) pfn_vkDestroyImageView(dev, im.view, nullptr);
+          if (im.img) pfn_vkDestroyImage(dev, im.img, nullptr);
+          if (im.mem) pfn_vkFreeMemory(dev, im.mem, nullptr);
+        }
+        for (const auto& b : all_bufs) {
+          if (b.mapped) pfn_vkUnmapMemory(dev, b.mem);
+          if (b.buf) pfn_vkDestroyBuffer(dev, b.buf, nullptr);
+          if (b.mem) pfn_vkFreeMemory(dev, b.mem, nullptr);
+        }
+        pfn_vkDestroyDevice(dev, nullptr);
+        pfn_vkDestroyInstance(inst, nullptr);
+        dlclose(vk_lib);
+        return 0;
+      };
+      CHECK(run_fg_vk_test() == 0, "tfx_fg: Lavapipe Vulkan shader correctness suite executed cleanly");
     }
 
     trt_gpu_set_tfx_config(nullptr);

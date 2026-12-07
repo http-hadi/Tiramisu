@@ -18,6 +18,7 @@
 #include "../trt/bridge_d3dx.h"
 #include "../trt/tfx_policy.h"
 #include "../trt/fsr1/tfx_fsr1_embedded.h"
+#include "../trt/fsr3_fg/tfx_fg_embedded.h"
 #include "../trt/input.h"
 #include "../trt/bridge_img.h"
 #include <algorithm>
@@ -631,6 +632,7 @@ HRESULT resize_d3d11_backbuffers(u32 width, u32 height, u32 format) {
 }
 
 void release_tfx_easu_target();
+void release_tfx_fg_targets();
 
 void release_guest_backbuffer() {
   g_active_buffer_serial = 0;
@@ -643,6 +645,7 @@ void release_guest_backbuffer() {
   g_guest_resolved = nullptr;
   g_guest_resolve_format = DXGI_FORMAT_UNKNOWN;
   release_tfx_easu_target();
+  release_tfx_fg_targets();
 }
 
 int TRT_GUEST_ABI configure_d3d11_swapchain(u32 width, u32 height, u32 format,
@@ -1330,11 +1333,15 @@ class tfx_shader_include final : public ID3DInclude {
   HRESULT __stdcall Open(D3D_INCLUDE_TYPE, LPCSTR pFileName, LPCVOID,
                          LPCVOID* ppData, UINT* pBytes) noexcept override {
     if (!pFileName || !ppData || !pBytes) return E_INVALIDARG;
-    const char* slash = strrchr(pFileName, '/');
-    const char* bslash = strrchr(pFileName, '\\');
-    const char* base = pFileName;
-    if (slash && slash + 1 > base) base = slash + 1;
-    if (bslash && bslash + 1 > base) base = bslash + 1;
+    char norm[260]{};
+    size_t len = 0;
+    for (const char* p = pFileName; *p && len + 1 < sizeof(norm); ++p) {
+      norm[len++] = (*p == '\\') ? '/' : *p;
+    }
+    const char* rel = norm;
+    if (rel[0] == '.' && rel[1] == '/') rel += 2;
+    const char* slash = strrchr(rel, '/');
+    const char* base = slash ? (slash + 1) : rel;
     if (_stricmp(base, "ffx_a.h") == 0) {
       *ppData = k_ffx_a_h;
       *pBytes = static_cast<UINT>(k_ffx_a_h_len);
@@ -1344,6 +1351,24 @@ class tfx_shader_include final : public ID3DInclude {
       *ppData = k_ffx_fsr1_h;
       *pBytes = static_cast<UINT>(k_ffx_fsr1_h_len);
       return S_OK;
+    }
+    for (size_t i = 0; i < k_tfx_fg_embedded_file_count; ++i) {
+      const auto& entry = k_tfx_fg_embedded_files[i];
+      if (_stricmp(rel, entry.path) == 0) {
+        *ppData = entry.data;
+        *pBytes = static_cast<UINT>(entry.len);
+        return S_OK;
+      }
+    }
+    for (size_t i = 0; i < k_tfx_fg_embedded_file_count; ++i) {
+      const auto& entry = k_tfx_fg_embedded_files[i];
+      const char* es = strrchr(entry.path, '/');
+      const char* ebase = es ? (es + 1) : entry.path;
+      if (_stricmp(base, ebase) == 0) {
+        *ppData = entry.data;
+        *pBytes = static_cast<UINT>(entry.len);
+        return S_OK;
+      }
     }
     return E_FAIL;
   }
@@ -1476,6 +1501,539 @@ void release_tfx_easu_target() {
   g_tfx_pipe.easu_h = 0;
   g_tfx_pipe.easu_fmt = DXGI_FORMAT_UNKNOWN;
   trt_gpu_set_tfx_allocated_bytes(0);
+}
+
+namespace {
+
+constexpr u32 kTfxFgMaxLevels = 7u;
+constexpr u32 kTfxFgInpaintMips = 6u;
+
+struct tfx_fg_tex {
+  winrt::com_ptr<ID3D11Texture2D> tex;
+  winrt::com_ptr<ID3D11ShaderResourceView> srv;
+  winrt::com_ptr<ID3D11UnorderedAccessView> uav;
+  void reset() { srv = nullptr; uav = nullptr; tex = nullptr; }
+};
+
+struct d3d11_tfx_fg_pipe {
+  winrt::com_ptr<ID3D11ComputeShader> cs_prepare_luma;
+  winrt::com_ptr<ID3D11ComputeShader> cs_luma_pyramid;
+  winrt::com_ptr<ID3D11ComputeShader> cs_scd_histogram;
+  winrt::com_ptr<ID3D11ComputeShader> cs_scd_divergence;
+  winrt::com_ptr<ID3D11ComputeShader> cs_compute_of;
+  winrt::com_ptr<ID3D11ComputeShader> cs_filter_of;
+  winrt::com_ptr<ID3D11ComputeShader> cs_scale_of;
+  winrt::com_ptr<ID3D11ComputeShader> cs_of_vector_field;
+  winrt::com_ptr<ID3D11ComputeShader> cs_frame_interp;
+  winrt::com_ptr<ID3D11ComputeShader> cs_inpaint_pyr;
+  winrt::com_ptr<ID3D11ComputeShader> cs_inpainting;
+  winrt::com_ptr<ID3D11Buffer> cb_of;
+  winrt::com_ptr<ID3D11Buffer> cb_of_spd;
+  winrt::com_ptr<ID3D11Buffer> cb_fi;
+  winrt::com_ptr<ID3D11Buffer> cb_fi_spd;
+  winrt::com_ptr<ID3D11SamplerState> linear_clamp;
+
+  tfx_fg_tex prev_real;
+  tfx_fg_tex fi_raw;
+  tfx_fg_tex gen_tex;
+  tfx_fg_tex luma[2][kTfxFgMaxLevels];
+  tfx_fg_tex of_a[kTfxFgMaxLevels];
+  tfx_fg_tex of_b[kTfxFgMaxLevels];
+  tfx_fg_tex scd_histogram;
+  tfx_fg_tex scd_prev;
+  tfx_fg_tex scd_temp;
+  tfx_fg_tex scd_output;
+  tfx_fg_tex of_mv_x;
+  tfx_fg_tex of_mv_y;
+  winrt::com_ptr<ID3D11Texture2D> inpaint_pyr_tex;
+  winrt::com_ptr<ID3D11ShaderResourceView> inpaint_pyr_srv;
+  winrt::com_ptr<ID3D11UnorderedAccessView> inpaint_pyr_uav[kTfxFgInpaintMips];
+
+  u32 w = 0, h = 0;
+  u32 levels = 0;
+  u32 inpaint_mips = 0;
+  DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+  int curr_luma_slot = 0;
+  u32 frame_idx = 0;
+  bool has_prev = false;
+  bool init_attempted = false;
+  bool ready = false;
+  bool logged_active = false;
+} g_tfx_fg;
+
+bool compile_tfx_cs(const char* macro_name, winrt::com_ptr<ID3D11ComputeShader>& out_cs) {
+  tfx_shader_include incl;
+  const D3D_SHADER_MACRO macros[] = {{macro_name, "1"}, {nullptr, nullptr}};
+  winrt::com_ptr<ID3DBlob> csb, err;
+  const HRESULT hr = D3DCompile(k_tfx_fg_hlsl, k_tfx_fg_hlsl_len, "tfx_fg.hlsl",
+                                macros, &incl, "CS", "cs_5_0", 0, 0, csb.put(), err.put());
+  if (FAILED(hr)) {
+    char line[256];
+    const char* msg = err ? static_cast<const char*>(err->GetBufferPointer()) : "unknown";
+    snprintf(line, sizeof(line), "tfx: FG compile %s failed (0x%08lx): %.160s",
+             macro_name, static_cast<unsigned long>(hr), msg);
+    longan::log_line(line);
+    return false;
+  }
+  return SUCCEEDED(g_device->CreateComputeShader(csb->GetBufferPointer(), csb->GetBufferSize(),
+                                                 nullptr, out_cs.put()));
+}
+
+bool create_dyn_cbuf(u32 bytes, winrt::com_ptr<ID3D11Buffer>& out_buf) {
+  D3D11_BUFFER_DESC bd{};
+  bd.ByteWidth = bytes;
+  bd.Usage = D3D11_USAGE_DYNAMIC;
+  bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+  return SUCCEEDED(g_device->CreateBuffer(&bd, nullptr, out_buf.put()));
+}
+
+bool ensure_d3d11_tfx_fg_pipe() {
+  if (g_tfx_fg.ready) return true;
+  if (g_tfx_fg.init_attempted || !g_device) return false;
+  g_tfx_fg.init_attempted = true;
+  if (g_device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return false;
+
+  if (!compile_tfx_cs("TFX_FG_PASS_PREPARE_LUMA", g_tfx_fg.cs_prepare_luma) ||
+      !compile_tfx_cs("TFX_FG_PASS_LUMA_PYRAMID", g_tfx_fg.cs_luma_pyramid) ||
+      !compile_tfx_cs("TFX_FG_PASS_GENERATE_SCD_HISTOGRAM", g_tfx_fg.cs_scd_histogram) ||
+      !compile_tfx_cs("TFX_FG_PASS_COMPUTE_SCD_DIVERGENCE", g_tfx_fg.cs_scd_divergence) ||
+      !compile_tfx_cs("TFX_FG_PASS_COMPUTE_OF", g_tfx_fg.cs_compute_of) ||
+      !compile_tfx_cs("TFX_FG_PASS_FILTER_OF", g_tfx_fg.cs_filter_of) ||
+      !compile_tfx_cs("TFX_FG_PASS_SCALE_OF", g_tfx_fg.cs_scale_of) ||
+      !compile_tfx_cs("TFX_FG_PASS_OF_VECTOR_FIELD", g_tfx_fg.cs_of_vector_field) ||
+      !compile_tfx_cs("TFX_FG_PASS_FRAME_INTERPOLATION", g_tfx_fg.cs_frame_interp) ||
+      !compile_tfx_cs("TFX_FG_PASS_INPAINTING_PYRAMID", g_tfx_fg.cs_inpaint_pyr) ||
+      !compile_tfx_cs("TFX_FG_PASS_INPAINTING", g_tfx_fg.cs_inpainting))
+    return false;
+
+  if (!create_dyn_cbuf(sizeof(trt_tfx_fg_cb_of), g_tfx_fg.cb_of) ||
+      !create_dyn_cbuf(sizeof(trt_tfx_fg_cb_of_spd), g_tfx_fg.cb_of_spd) ||
+      !create_dyn_cbuf(sizeof(trt_tfx_fg_cb_fi), g_tfx_fg.cb_fi) ||
+      !create_dyn_cbuf(sizeof(trt_tfx_fg_cb_fi_spd), g_tfx_fg.cb_fi_spd))
+    return false;
+
+  D3D11_SAMPLER_DESC sd{};
+  sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+  sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+  sd.MaxLOD = D3D11_FLOAT32_MAX;
+  if (FAILED(g_device->CreateSamplerState(&sd, g_tfx_fg.linear_clamp.put()))) return false;
+
+  g_tfx_fg.ready = true;
+  longan::log_line("tfx: FSR 3.1 optical-flow + frame-interpolation compute pipeline ready");
+  return true;
+}
+
+bool create_fg_tex2d(u32 w, u32 h, DXGI_FORMAT tex_fmt, DXGI_FORMAT srv_fmt,
+                     DXGI_FORMAT uav_fmt, bool need_uav, tfx_fg_tex& out) {
+  out.reset();
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = w;
+  td.Height = h;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = tex_fmt;
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE | (need_uav ? D3D11_BIND_UNORDERED_ACCESS : 0u);
+  if (FAILED(g_device->CreateTexture2D(&td, nullptr, out.tex.put()))) return false;
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+  srvd.Format = srv_fmt;
+  srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  srvd.Texture2D.MipLevels = 1;
+  if (FAILED(g_device->CreateShaderResourceView(out.tex.get(), &srvd, out.srv.put()))) {
+    out.reset();
+    return false;
+  }
+  if (need_uav) {
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavd{};
+    uavd.Format = uav_fmt;
+    uavd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    if (FAILED(g_device->CreateUnorderedAccessView(out.tex.get(), &uavd, out.uav.put()))) {
+      out.reset();
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename T>
+bool fg_write_cb(ID3D11Buffer* buf, const T& data) {
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(g_ctx->Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+  memcpy(mapped.pData, &data, sizeof(T));
+  g_ctx->Unmap(buf, 0);
+  return true;
+}
+
+void fg_unbind_cs() {
+  ID3D11ShaderResourceView* null_srvs[8] = {};
+  ID3D11UnorderedAccessView* null_uavs[6] = {};
+  g_ctx->CSSetShaderResources(0, 8, null_srvs);
+  g_ctx->CSSetUnorderedAccessViews(0, 6, null_uavs, nullptr);
+}
+
+void fg_clear_scd() {
+  const UINT zero_u[4] = {0, 0, 0, 0};
+  const FLOAT zero_f[4] = {0.f, 0.f, 0.f, 0.f};
+  if (g_tfx_fg.scd_histogram.uav) g_ctx->ClearUnorderedAccessViewUint(g_tfx_fg.scd_histogram.uav.get(), zero_u);
+  if (g_tfx_fg.scd_prev.uav) g_ctx->ClearUnorderedAccessViewFloat(g_tfx_fg.scd_prev.uav.get(), zero_f);
+  if (g_tfx_fg.scd_temp.uav) g_ctx->ClearUnorderedAccessViewUint(g_tfx_fg.scd_temp.uav.get(), zero_u);
+  if (g_tfx_fg.scd_output.uav) g_ctx->ClearUnorderedAccessViewUint(g_tfx_fg.scd_output.uav.get(), zero_u);
+}
+
+bool ensure_tfx_fg_targets(u32 w, u32 h, DXGI_FORMAT fmt, bool is_fp16, bool is_srgb) {
+  if (g_tfx_fg.prev_real.tex && g_tfx_fg.w == w && g_tfx_fg.h == h && g_tfx_fg.fmt == fmt)
+    return true;
+  release_tfx_fg_targets();
+
+  const DXGI_FORMAT prev_srv_fmt = srv_format_for(fmt);
+  const DXGI_FORMAT gen_tex_fmt = is_fp16 ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                          : (is_srgb ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM);
+  const DXGI_FORMAT gen_srv_fmt = is_fp16 ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                          : (is_srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM);
+  const DXGI_FORMAT gen_uav_fmt = is_fp16 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+
+  if (!create_fg_tex2d(w, h, fmt, prev_srv_fmt, fmt, false, g_tfx_fg.prev_real) ||
+      !create_fg_tex2d(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                       DXGI_FORMAT_R16G16B16A16_FLOAT, true, g_tfx_fg.fi_raw) ||
+      !create_fg_tex2d(w, h, gen_tex_fmt, gen_srv_fmt, gen_uav_fmt, true, g_tfx_fg.gen_tex)) {
+    release_tfx_fg_targets();
+    return false;
+  }
+
+  const u32 levels = trt_tfx_fg_pyramid_levels(w, h);
+  const u32 of_w = (w + 7u) / 8u;
+  const u32 of_h = (h + 7u) / 8u;
+  for (u32 l = 0; l < levels; ++l) {
+    const u32 lw = trt_tfx_fg_level_dim(w, l);
+    const u32 lh = trt_tfx_fg_level_dim(h, l);
+    const u32 ow = trt_tfx_fg_level_dim(of_w, l);
+    const u32 oh = trt_tfx_fg_level_dim(of_h, l);
+    if (!create_fg_tex2d(lw, lh, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UINT, true, g_tfx_fg.luma[0][l]) ||
+        !create_fg_tex2d(lw, lh, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UINT, true, g_tfx_fg.luma[1][l]) ||
+        !create_fg_tex2d(ow, oh, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, g_tfx_fg.of_a[l]) ||
+        !create_fg_tex2d(ow, oh, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, g_tfx_fg.of_b[l])) {
+      release_tfx_fg_targets();
+      return false;
+    }
+  }
+
+  if (!create_fg_tex2d(2304u, 1u, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, g_tfx_fg.scd_histogram) ||
+      !create_fg_tex2d(2304u, 1u, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, true, g_tfx_fg.scd_prev) ||
+      !create_fg_tex2d(3u, 1u, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, g_tfx_fg.scd_temp) ||
+      !create_fg_tex2d(3u, 1u, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, g_tfx_fg.scd_output) ||
+      !create_fg_tex2d(of_w, of_h, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, g_tfx_fg.of_mv_x) ||
+      !create_fg_tex2d(of_w, of_h, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, g_tfx_fg.of_mv_y)) {
+    release_tfx_fg_targets();
+    return false;
+  }
+
+  const u32 pyr_w = w / 2u ? w / 2u : 1u;
+  const u32 pyr_h = h / 2u ? h / 2u : 1u;
+  u32 max_mips = 1u;
+  for (u32 mw = pyr_w, mh = pyr_h; max_mips < kTfxFgInpaintMips && (mw > 1u || mh > 1u); ++max_mips) {
+    mw = mw > 1u ? mw / 2u : 1u;
+    mh = mh > 1u ? mh / 2u : 1u;
+  }
+  D3D11_TEXTURE2D_DESC ptd{};
+  ptd.Width = pyr_w;
+  ptd.Height = pyr_h;
+  ptd.MipLevels = max_mips;
+  ptd.ArraySize = 1;
+  ptd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  ptd.SampleDesc.Count = 1;
+  ptd.Usage = D3D11_USAGE_DEFAULT;
+  ptd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+  if (FAILED(g_device->CreateTexture2D(&ptd, nullptr, g_tfx_fg.inpaint_pyr_tex.put()))) {
+    release_tfx_fg_targets();
+    return false;
+  }
+  D3D11_SHADER_RESOURCE_VIEW_DESC psrv{};
+  psrv.Format = ptd.Format;
+  psrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+  psrv.Texture2D.MipLevels = max_mips;
+  if (FAILED(g_device->CreateShaderResourceView(g_tfx_fg.inpaint_pyr_tex.get(), &psrv,
+                                                g_tfx_fg.inpaint_pyr_srv.put()))) {
+    release_tfx_fg_targets();
+    return false;
+  }
+  for (u32 m = 0; m < max_mips; ++m) {
+    D3D11_UNORDERED_ACCESS_VIEW_DESC puav{};
+    puav.Format = ptd.Format;
+    puav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    puav.Texture2D.MipSlice = m;
+    if (FAILED(g_device->CreateUnorderedAccessView(g_tfx_fg.inpaint_pyr_tex.get(), &puav,
+                                                   g_tfx_fg.inpaint_pyr_uav[m].put()))) {
+      release_tfx_fg_targets();
+      return false;
+    }
+  }
+
+  g_tfx_fg.w = w;
+  g_tfx_fg.h = h;
+  g_tfx_fg.levels = levels;
+  g_tfx_fg.inpaint_mips = max_mips;
+  g_tfx_fg.fmt = fmt;
+  g_tfx_fg.curr_luma_slot = 0;
+  g_tfx_fg.frame_idx = 0;
+  g_tfx_fg.has_prev = false;
+  g_tfx_fg.logged_active = false;
+  fg_clear_scd();
+  return true;
+}
+
+bool tfx_fg_prepare_luma_and_scd(ID3D11ShaderResourceView* color_srv, int slot,
+                                 u32 w, u32 h, u32 levels, u32 frame_idx) {
+  trt_tfx_fg_cb_of cb_of{};
+  cb_of.width = static_cast<i32>(w);
+  cb_of.height = static_cast<i32>(h);
+  cb_of.pyramid_level = 0;
+  cb_of.pyramid_level_count = levels;
+  cb_of.frame_index = frame_idx;
+  cb_of.transfer_function = 0;
+  cb_of.min_luminance = 0.0f;
+  cb_of.max_luminance = 1.0f;
+  if (!fg_write_cb(g_tfx_fg.cb_of.get(), cb_of)) return false;
+
+  const u32 wg_x = (w + 63u) / 64u;
+  const u32 wg_y = (h + 63u) / 64u;
+  trt_tfx_fg_cb_of_spd cb_spd{};
+  cb_spd.mips = levels > 1u ? (levels - 1u) : 1u;
+  cb_spd.num_work_groups = wg_x * wg_y;
+  cb_spd.num_wg_of_pyr = cb_spd.num_work_groups;
+  if (!fg_write_cb(g_tfx_fg.cb_of_spd.get(), cb_spd)) return false;
+
+  ID3D11Buffer* cbs[2] = {g_tfx_fg.cb_of.get(), g_tfx_fg.cb_of_spd.get()};
+  g_ctx->CSSetConstantBuffers(0, 2, cbs);
+
+  // 1. PrepareLuma
+  fg_unbind_cs();
+  g_ctx->CSSetShader(g_tfx_fg.cs_prepare_luma.get(), nullptr, 0);
+  g_ctx->CSSetShaderResources(0, 1, &color_srv);
+  ID3D11UnorderedAccessView* luma0_uav = g_tfx_fg.luma[slot][0].uav.get();
+  g_ctx->CSSetUnorderedAccessViews(0, 1, &luma0_uav, nullptr);
+  g_ctx->Dispatch((w + 31u) / 32u, (h + 31u) / 32u, 1u);
+
+  // 2. LumaPyramid (SPD)
+  fg_unbind_cs();
+  g_ctx->CSSetShader(g_tfx_fg.cs_luma_pyramid.get(), nullptr, 0);
+  ID3D11ShaderResourceView* luma0_srv = g_tfx_fg.luma[slot][0].srv.get();
+  g_ctx->CSSetShaderResources(0, 1, &luma0_srv);
+  ID3D11UnorderedAccessView* pyr_uavs[6] = {};
+  for (u32 l = 1; l < levels && l - 1 < 6u; ++l) {
+    pyr_uavs[l - 1] = g_tfx_fg.luma[slot][l].uav.get();
+  }
+  g_ctx->CSSetUnorderedAccessViews(0, 6, pyr_uavs, nullptr);
+  g_ctx->Dispatch(wg_x, wg_y, 1u);
+
+  // 3. SCD Histogram
+  fg_unbind_cs();
+  g_ctx->CSSetShader(g_tfx_fg.cs_scd_histogram.get(), nullptr, 0);
+  g_ctx->CSSetShaderResources(0, 1, &luma0_srv);
+  ID3D11UnorderedAccessView* hist_uav = g_tfx_fg.scd_histogram.uav.get();
+  g_ctx->CSSetUnorderedAccessViews(0, 1, &hist_uav, nullptr);
+  const u32 div_x = (w / 3u) ? (w / 3u) : 1u;
+  g_ctx->Dispatch((div_x + 127u) / 128u, 16u, 9u);
+
+  // 4. SCD Divergence
+  fg_unbind_cs();
+  g_ctx->CSSetShader(g_tfx_fg.cs_scd_divergence.get(), nullptr, 0);
+  ID3D11UnorderedAccessView* scd_uavs[4] = {
+      g_tfx_fg.scd_histogram.uav.get(),
+      g_tfx_fg.scd_prev.uav.get(),
+      g_tfx_fg.scd_temp.uav.get(),
+      g_tfx_fg.scd_output.uav.get(),
+  };
+  g_ctx->CSSetUnorderedAccessViews(0, 4, scd_uavs, nullptr);
+  g_ctx->Dispatch(9u, 3u, 1u);
+  fg_unbind_cs();
+  return true;
+}
+
+bool tfx_fg_run_interpolation(ID3D11ShaderResourceView* curr_srv, int curr_slot,
+                              int prev_slot, u32 w, u32 h, u32 levels,
+                              u32 frame_idx, bool output_srgb_encode) {
+  if (!tfx_fg_prepare_luma_and_scd(curr_srv, curr_slot, w, h, levels, frame_idx))
+    return false;
+
+  const u32 of_w = (w + 7u) / 8u;
+  const u32 of_h = (h + 7u) / 8u;
+
+  // 5-7. Coarse-to-fine Optical Flow pyramid
+  for (int l = static_cast<int>(levels) - 1; l >= 0; --l) {
+    const u32 ul = static_cast<u32>(l);
+    const u32 low = trt_tfx_fg_level_dim(of_w, ul);
+    const u32 loh = trt_tfx_fg_level_dim(of_h, ul);
+
+    trt_tfx_fg_cb_of cb_of{};
+    cb_of.width = static_cast<i32>(w);
+    cb_of.height = static_cast<i32>(h);
+    cb_of.pyramid_level = ul;
+    cb_of.pyramid_level_count = levels;
+    cb_of.frame_index = frame_idx;
+    if (!fg_write_cb(g_tfx_fg.cb_of.get(), cb_of)) return false;
+    ID3D11Buffer* cbs[1] = {g_tfx_fg.cb_of.get()};
+    g_ctx->CSSetConstantBuffers(0, 1, cbs);
+
+    // ComputeOpticalFlow
+    fg_unbind_cs();
+    g_ctx->CSSetShader(g_tfx_fg.cs_compute_of.get(), nullptr, 0);
+    ID3D11ShaderResourceView* comp_srvs[4] = {
+        g_tfx_fg.luma[curr_slot][ul].srv.get(),
+        g_tfx_fg.luma[prev_slot][ul].srv.get(),
+        nullptr,
+        nullptr,
+    };
+    ID3D11UnorderedAccessView* comp_uavs[2] = {
+        g_tfx_fg.of_a[ul].uav.get(),
+        g_tfx_fg.scd_output.uav.get(),
+    };
+    g_ctx->CSSetShaderResources(0, 4, comp_srvs);
+    g_ctx->CSSetUnorderedAccessViews(0, 2, comp_uavs, nullptr);
+    g_ctx->Dispatch((low + 1u) / 2u, (loh + 1u) / 2u, 1u);
+
+    // FilterOpticalFlow (of_a[l] -> of_b[l])
+    fg_unbind_cs();
+    g_ctx->CSSetShader(g_tfx_fg.cs_filter_of.get(), nullptr, 0);
+    ID3D11ShaderResourceView* filt_srvs[4] = {
+        nullptr, nullptr, nullptr, g_tfx_fg.of_a[ul].srv.get(),
+    };
+    ID3D11UnorderedAccessView* filt_uavs[2] = {
+        g_tfx_fg.of_b[ul].uav.get(),
+        g_tfx_fg.scd_output.uav.get(),
+    };
+    g_ctx->CSSetShaderResources(0, 4, filt_srvs);
+    g_ctx->CSSetUnorderedAccessViews(0, 2, filt_uavs, nullptr);
+    g_ctx->Dispatch((low + 15u) / 16u, (loh + 3u) / 4u, 1u);
+
+    // ScaleOpticalFlowAdvanced (of_b[l] -> of_a[l - 1], using level l luma/OF coords)
+    if (l > 0) {
+      const u32 next_ow = trt_tfx_fg_level_dim(of_w, ul - 1u);
+      const u32 next_oh = trt_tfx_fg_level_dim(of_h, ul - 1u);
+      fg_unbind_cs();
+      g_ctx->CSSetShader(g_tfx_fg.cs_scale_of.get(), nullptr, 0);
+      ID3D11ShaderResourceView* scale_srvs[4] = {
+          g_tfx_fg.luma[curr_slot][ul].srv.get(),
+          g_tfx_fg.luma[prev_slot][ul].srv.get(),
+          g_tfx_fg.of_b[ul].srv.get(),
+          nullptr,
+      };
+      ID3D11UnorderedAccessView* scale_uavs[2] = {
+          g_tfx_fg.of_a[ul - 1u].uav.get(),
+          g_tfx_fg.scd_output.uav.get(),
+      };
+      g_ctx->CSSetShaderResources(0, 4, scale_srvs);
+      g_ctx->CSSetUnorderedAccessViews(0, 2, scale_uavs, nullptr);
+      g_ctx->Dispatch((next_ow + 3u) / 4u, (next_oh + 3u) / 4u, 1u);
+    }
+  }
+
+  // Frame Interpolation constants
+  const trt_tfx_fg_cb_fi cb_fi = trt_tfx_fg_fill_cb_fi(
+      w, h, frame_idx, false, 0u, output_srgb_encode);
+  if (!fg_write_cb(g_tfx_fg.cb_fi.get(), cb_fi)) return false;
+  const u32 fi_wg_x = (w + 63u) / 64u;
+  const u32 fi_wg_y = (h + 63u) / 64u;
+  trt_tfx_fg_cb_fi_spd cb_fi_spd{g_tfx_fg.inpaint_mips, fi_wg_x * fi_wg_y, 0u, 0u};
+  if (!fg_write_cb(g_tfx_fg.cb_fi_spd.get(), cb_fi_spd)) return false;
+
+  ID3D11Buffer* fi_cbs[2] = {g_tfx_fg.cb_fi.get(), g_tfx_fg.cb_fi_spd.get()};
+  g_ctx->CSSetConstantBuffers(0, 2, fi_cbs);
+  ID3D11SamplerState* samp = g_tfx_fg.linear_clamp.get();
+  g_ctx->CSSetSamplers(0, 1, &samp);
+
+  // 8. Clear & build Optical Flow Vector Field
+  fg_unbind_cs();
+  const UINT zero_u[4] = {0, 0, 0, 0};
+  g_ctx->ClearUnorderedAccessViewUint(g_tfx_fg.of_mv_x.uav.get(), zero_u);
+  g_ctx->ClearUnorderedAccessViewUint(g_tfx_fg.of_mv_y.uav.get(), zero_u);
+  g_ctx->CSSetShader(g_tfx_fg.cs_of_vector_field.get(), nullptr, 0);
+  ID3D11ShaderResourceView* vf_srvs[8] = {
+      g_tfx_fg.prev_real.srv.get(), curr_srv, g_tfx_fg.of_b[0].srv.get(),
+      nullptr, nullptr, nullptr, nullptr, g_tfx_fg.scd_output.srv.get(),
+  };
+  ID3D11UnorderedAccessView* vf_uavs[2] = {
+      g_tfx_fg.of_mv_x.uav.get(), g_tfx_fg.of_mv_y.uav.get(),
+  };
+  g_ctx->CSSetShaderResources(0, 8, vf_srvs);
+  g_ctx->CSSetUnorderedAccessViews(0, 2, vf_uavs, nullptr);
+  g_ctx->Dispatch((of_w + 7u) / 8u, (of_h + 7u) / 8u, 1u);
+
+  // 9. Frame Interpolation (prev_real + curr -> fi_raw)
+  fg_unbind_cs();
+  g_ctx->CSSetShader(g_tfx_fg.cs_frame_interp.get(), nullptr, 0);
+  ID3D11ShaderResourceView* fi_srvs[8] = {
+      g_tfx_fg.prev_real.srv.get(), curr_srv, g_tfx_fg.of_b[0].srv.get(),
+      g_tfx_fg.of_mv_x.srv.get(), g_tfx_fg.of_mv_y.srv.get(), nullptr, nullptr,
+      g_tfx_fg.scd_output.srv.get(),
+  };
+  ID3D11UnorderedAccessView* fi_uav = g_tfx_fg.fi_raw.uav.get();
+  g_ctx->CSSetShaderResources(0, 8, fi_srvs);
+  g_ctx->CSSetUnorderedAccessViews(0, 1, &fi_uav, nullptr);
+  g_ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+
+  // 10. Inpainting Pyramid (fi_raw -> inpaint_pyr mips)
+  fg_unbind_cs();
+  g_ctx->CSSetShader(g_tfx_fg.cs_inpaint_pyr.get(), nullptr, 0);
+  ID3D11ShaderResourceView* pyr_srvs[8] = {
+      nullptr, nullptr, nullptr, nullptr, nullptr, g_tfx_fg.fi_raw.srv.get(), nullptr, nullptr,
+  };
+  ID3D11UnorderedAccessView* ip_uavs[6] = {};
+  for (u32 m = 0; m < g_tfx_fg.inpaint_mips && m < kTfxFgInpaintMips; ++m) {
+    ip_uavs[m] = g_tfx_fg.inpaint_pyr_uav[m].get();
+  }
+  g_ctx->CSSetShaderResources(0, 8, pyr_srvs);
+  g_ctx->CSSetUnorderedAccessViews(0, 6, ip_uavs, nullptr);
+  g_ctx->Dispatch(fi_wg_x, fi_wg_y, 1u);
+
+  // 11. Inpainting composite (fi_raw + inpaint_pyr -> gen_tex)
+  fg_unbind_cs();
+  g_ctx->CSSetShader(g_tfx_fg.cs_inpainting.get(), nullptr, 0);
+  ID3D11ShaderResourceView* inp_srvs[8] = {
+      nullptr, nullptr, nullptr, nullptr, nullptr,
+      g_tfx_fg.fi_raw.srv.get(), g_tfx_fg.inpaint_pyr_srv.get(), nullptr,
+  };
+  ID3D11UnorderedAccessView* gen_uav = g_tfx_fg.gen_tex.uav.get();
+  g_ctx->CSSetShaderResources(0, 8, inp_srvs);
+  g_ctx->CSSetUnorderedAccessViews(0, 1, &gen_uav, nullptr);
+  g_ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+  fg_unbind_cs();
+  g_ctx->CSSetShader(nullptr, nullptr, 0);
+  return true;
+}
+
+}  // namespace
+
+void release_tfx_fg_targets() {
+  g_tfx_fg.prev_real.reset();
+  g_tfx_fg.fi_raw.reset();
+  g_tfx_fg.gen_tex.reset();
+  for (u32 s = 0; s < 2; ++s) {
+    for (u32 l = 0; l < kTfxFgMaxLevels; ++l) g_tfx_fg.luma[s][l].reset();
+  }
+  for (u32 l = 0; l < kTfxFgMaxLevels; ++l) {
+    g_tfx_fg.of_a[l].reset();
+    g_tfx_fg.of_b[l].reset();
+  }
+  g_tfx_fg.scd_histogram.reset();
+  g_tfx_fg.scd_prev.reset();
+  g_tfx_fg.scd_temp.reset();
+  g_tfx_fg.scd_output.reset();
+  g_tfx_fg.of_mv_x.reset();
+  g_tfx_fg.of_mv_y.reset();
+  for (u32 m = 0; m < kTfxFgInpaintMips; ++m) g_tfx_fg.inpaint_pyr_uav[m] = nullptr;
+  g_tfx_fg.inpaint_pyr_srv = nullptr;
+  g_tfx_fg.inpaint_pyr_tex = nullptr;
+  g_tfx_fg.w = 0;
+  g_tfx_fg.h = 0;
+  g_tfx_fg.levels = 0;
+  g_tfx_fg.inpaint_mips = 0;
+  g_tfx_fg.fmt = DXGI_FORMAT_UNKNOWN;
+  g_tfx_fg.has_prev = false;
+  g_tfx_fg.frame_idx = 0;
+  g_tfx_fg.logged_active = false;
 }
 
 // In-game overlay composite: ui.cpp draws the menu into the backbuffer the
@@ -1614,13 +2172,74 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
     release_tfx_easu_target();
   }
 
+  const bool fg_requested = (desc->frame_gen_stage != TRT_TFX_FG_STAGE_OFF);
+  if (fg_requested && !ensure_d3d11_tfx_fg_pipe()) {
+    draw_guest_pointer();
+    begin_guest_draw_sample();
+    return (int)E_FAIL;
+  }
+
   const auto budget = trt_tfx_estimate_memory(
-      eff.pass, sd.Width, sd.Height, dd.Width, dd.Height, bpp, src_has_srv, sample_count);
+      eff.pass, sd.Width, sd.Height, dd.Width, dd.Height, bpp, src_has_srv,
+      sample_count, fg_requested);
   trt_gpu_set_tfx_allocated_bytes(budget.total_bytes);
 
   winrt::com_ptr<ID3DDeviceContextState> guest_state;
   g_ctx->SwapDeviceContextState(g_blit_pipe.state.get(), guest_state.put());
   if (sample_tex != present_source) g_ctx->CopyResource(sample_tex, present_source);
+
+  ID3D11ShaderResourceView* upscale_srv = src_srv.get();
+  if (fg_requested) {
+    if (!ensure_tfx_fg_targets(sd.Width, sd.Height, sd.Format, is_fp16, is_srgb)) {
+      g_ctx->ClearState();
+      g_ctx->SwapDeviceContextState(guest_state.get(), nullptr);
+      draw_guest_pointer();
+      begin_guest_draw_sample();
+      return (int)E_FAIL;
+    }
+    const int curr_slot = g_tfx_fg.curr_luma_slot;
+    const int prev_slot = 1 - curr_slot;
+    if (desc->frame_gen_stage == TRT_TFX_FG_STAGE_INTERPOLATE) {
+      if (!g_tfx_fg.has_prev) {
+        g_ctx->ClearState();
+        g_ctx->SwapDeviceContextState(guest_state.get(), nullptr);
+        begin_guest_draw_sample();
+        return (int)S_FALSE;
+      }
+      if (!tfx_fg_run_interpolation(src_srv.get(), curr_slot, prev_slot,
+                                    sd.Width, sd.Height, g_tfx_fg.levels,
+                                    g_tfx_fg.frame_idx, is_srgb)) {
+        g_ctx->ClearState();
+        g_ctx->SwapDeviceContextState(guest_state.get(), nullptr);
+        draw_guest_pointer();
+        begin_guest_draw_sample();
+        return (int)E_FAIL;
+      }
+      upscale_srv = g_tfx_fg.gen_tex.srv.get();
+      if (!g_tfx_fg.logged_active) {
+        g_tfx_fg.logged_active = true;
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "tfx: FSR 3.1 FG active (%ux%u, %u OF levels, fg_mem=%.1f MB)",
+                 sd.Width, sd.Height, g_tfx_fg.levels,
+                 static_cast<double>(budget.fg_total_bytes) / (1024.0 * 1024.0));
+        longan::log_line(line);
+      }
+    } else {
+      // TRT_TFX_FG_STAGE_COMMIT_REAL: seed warmup luma/SCD on frame 0, or promote
+      // current frame's luma + pixel buffer to previous-frame history.
+      if (!g_tfx_fg.has_prev) {
+        tfx_fg_prepare_luma_and_scd(src_srv.get(), prev_slot, sd.Width, sd.Height,
+                                    g_tfx_fg.levels, 0u);
+        g_tfx_fg.curr_luma_slot = curr_slot;
+      } else {
+        g_tfx_fg.curr_luma_slot = prev_slot;
+      }
+      g_ctx->CopyResource(g_tfx_fg.prev_real.tex.get(), sample_tex);
+      g_tfx_fg.has_prev = true;
+      ++g_tfx_fg.frame_idx;
+    }
+  }
 
   bool ok = true;
   if (eff.pass == TRT_TFX_PASS_EASU_RCAS) {
@@ -1637,7 +2256,7 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
     if (ok) {
       draw_fullscreen_quad(g_tfx_pipe.easu_rtv.get(), 0.0f, 0.0f,
                            (float)dd.Width, (float)dd.Height,
-                           g_tfx_pipe.ps_easu.get(), src_srv.get(),
+                           g_tfx_pipe.ps_easu.get(), upscale_srv,
                            g_tfx_pipe.cbuffer.get(), true);
       ID3D11ShaderResourceView* null_srv = nullptr;
       ID3D11RenderTargetView* null_rtv = nullptr;
@@ -1675,7 +2294,7 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
       draw_fullscreen_quad(back_rtv.get(),
                            (float)eff.viewport_x, (float)eff.viewport_y,
                            (float)eff.viewport_width, (float)eff.viewport_height,
-                           g_tfx_pipe.ps_integer.get(), src_srv.get(),
+                           g_tfx_pipe.ps_integer.get(), upscale_srv,
                            g_tfx_pipe.cbuffer.get(), false);
     }
   } else {
@@ -1689,7 +2308,7 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
     if (ok) {
       draw_fullscreen_quad(back_rtv.get(), 0.0f, 0.0f,
                            (float)dd.Width, (float)dd.Height,
-                           g_tfx_pipe.ps_rcas.get(), src_srv.get(),
+                           g_tfx_pipe.ps_rcas.get(), upscale_srv,
                            g_tfx_pipe.cbuffer.get(), false);
     }
   }
@@ -1706,7 +2325,8 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
              static_cast<double>(budget.total_bytes) / (1024.0 * 1024.0));
     longan::log_line(line);
   }
-  if (ok) measure_surface_pair(present_source, back.get());
+  if (ok && desc->frame_gen_stage != TRT_TFX_FG_STAGE_INTERPOLATE)
+    measure_surface_pair(present_source, back.get());
   draw_guest_pointer();
   begin_guest_draw_sample();
   return ok ? (int)S_OK : (int)E_FAIL;
@@ -2175,6 +2795,7 @@ void swapchain_restore_launcher_format() {
   if (!g_swap) return;
   if (g_guest_backbuffer) release_guest_backbuffer();
   release_tfx_easu_target();
+  release_tfx_fg_targets();
   if (g_rtv && g_backbuffer_width == g_w && g_backbuffer_height == g_h &&
       g_backbuffer_format == DXGI_FORMAT_B8G8R8A8_UNORM)
     return;
@@ -2258,6 +2879,8 @@ void swapchain_shutdown() {
   motion::gpu.reset();
   g_blit_pipe = {};
   g_tfx_pipe = {};
+  release_tfx_fg_targets();
+  g_tfx_fg = {};
   trt_gpu_set_tfx_allocated_bytes(0);
   d3d9_rt::shutdown();
   gl_rt::shutdown();

@@ -217,7 +217,9 @@
   "engine": "Unknown",
   "engine_detail": "Unity Mono",
   "scripting": "Mono",
-  "graphics_api": [],
+  "graphics_api": [
+   "D3D11"
+  ],
   "middleware": [],
   "runtimes": [
    "corefonts",
@@ -226,7 +228,7 @@
   "dll_overrides": [],
   "env_flags": [],
   "anticheat": "none",
-  "notes": "Lutris winetricks verbs found | console-verified playable",
+  "notes": "Lutris winetricks verbs found | console-verified playable | TFX Phase 1 prototype candidate (provisional: D3D11, simple 2D layered scene, zero anti-cheat, opt-in frame_rate_cap=30 + tfx_upscale=1; GPU headroom CONSOLE-PENDING)",
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=268910",
    "https://lutris.net/api/installers/cuphead",

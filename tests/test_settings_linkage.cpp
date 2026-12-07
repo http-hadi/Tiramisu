@@ -35,6 +35,8 @@ int trt_settings_tfx_mode_int(void);
 int trt_settings_tfx_internal_width_int(void);
 int trt_settings_tfx_internal_height_int(void);
 int trt_settings_tfx_sharpness_int(void);
+int trt_settings_frame_rate_cap_int(void);
+int trt_settings_vsync_int(void);
 }
 
 static int g_pass = 0, g_fail = 0;
@@ -85,6 +87,10 @@ int main() {
         "trt_settings_tfx_internal_height_int is exported with C linkage");
   CHECK(&trt_settings_tfx_sharpness_int != nullptr,
         "trt_settings_tfx_sharpness_int is exported with C linkage");
+  CHECK(&trt_settings_frame_rate_cap_int != nullptr,
+        "trt_settings_frame_rate_cap_int is exported with C linkage");
+  CHECK(&trt_settings_vsync_int != nullptr,
+        "trt_settings_vsync_int is exported with C linkage");
 
   // Store values that differ from every built-in default, then read them
   // back through the bridge-side hooks.
@@ -104,6 +110,8 @@ int main() {
   s.tfx_internal_width = 1600;
   s.tfx_internal_height = 900;
   s.tfx_sharpness = 65;
+  s.frame_rate_cap = 30;
+  s.vsync = false;
   longan::settings_store(s, root);
 
   int mj = 0, mn = 0, bd = 0;
@@ -132,6 +140,8 @@ int main() {
         "tfx_internal_width/height reach the D3D bridge");
   CHECK(trt_settings_tfx_sharpness_int() == 65,
         "tfx_sharpness=65 reaches the D3D bridge");
+  CHECK(trt_settings_frame_rate_cap_int() == 30 && trt_settings_vsync_int() == 0,
+        "frame_rate_cap=30 and vsync=0 reach the D3D bridge");
 
   // win11_personality still floors the reported build at 22000 even when the
   // stored build is lower — the same rule the dashboard promises.
