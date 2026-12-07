@@ -191,7 +191,7 @@ bool trt_input_mouse_pointer_enabled(void) {
 }
 
 void trt_input_accept_pointer(const trt_msg* msg, u64 window, u32 time) {
-  if (!msg->pointer_flags) return;
+  if (!msg || !msg->pointer_flags) return;
   t_mouse_pointer.x = static_cast<i16>(msg->lparam);
   t_mouse_pointer.y = static_cast<i16>(static_cast<u64>(msg->lparam) >> 16);
   t_mouse_pointer.flags = msg->pointer_flags;

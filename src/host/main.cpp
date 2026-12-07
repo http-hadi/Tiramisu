@@ -2981,13 +2981,22 @@ struct tiramisu_host
           trt_input_char_event((u32)a.KeyCode());
         });
     m_pe = window.PointerEntered([](CoreWindow const&, PointerEventArgs const& a) {
-      static bool logged = false;
-      if (!logged) {
-        logged = true;
-        char line[96];
-        std::snprintf(line, sizeof(line), "input: CoreWindow PointerEntered type=%u",
-                      static_cast<unsigned>(a.CurrentPoint().PointerDevice().PointerDeviceType()));
-        longan::log_line(line);
+      // A pointer event with no backing device (PointerDevices count=0)
+      // must be a no-op, never an unhandled WinRT throw: PointerDevice()
+      // is null for a device-less point, and calling PointerDeviceType()
+      // on it terminates the app.
+      try {
+        const auto point = a.CurrentPoint();
+        const auto device = point.PointerDevice();
+        static bool logged = false;
+        if (!logged && device) {
+          logged = true;
+          char line[96];
+          std::snprintf(line, sizeof(line), "input: CoreWindow PointerEntered type=%u",
+                        static_cast<unsigned>(device.PointerDeviceType()));
+          longan::log_line(line);
+        }
+      } catch (...) {
       }
     });
     m_aka = window.Dispatcher().AcceleratorKeyActivated(
@@ -3007,62 +3016,85 @@ struct tiramisu_host
         });
     m_pp = window.PointerPressed([](CoreWindow const& sender,
                                     PointerEventArgs const& a) {
-      const auto point = a.CurrentPoint();
-      feed_core_pointer(sender, point.Position());
-      const int btn = host_mouse_btn_for_press(point.Properties().PointerUpdateKind());
-      if (btn >= 0) {
-        static bool logged = false;
-        if (!logged) {
-          logged = true;
-          longan::log_line("input: physical mouse button received");
+      // Device-less pointer press (no hardware pointer): ignore instead
+      // of letting a WinRT throw escape the event handler and kill the app.
+      try {
+        const auto point = a.CurrentPoint();
+        feed_core_pointer(sender, point.Position());
+        const int btn = host_mouse_btn_for_press(point.Properties().PointerUpdateKind());
+        if (btn >= 0) {
+          static bool logged = false;
+          if (!logged) {
+            logged = true;
+            longan::log_line("input: physical mouse button received");
+          }
+          trt_input_mouse_button(btn, true);
         }
-        trt_input_mouse_button(btn, true);
+      } catch (...) {
       }
     });
     m_pr = window.PointerReleased([this](CoreWindow const& sender,
                                          PointerEventArgs const& a) {
-      const auto point = a.CurrentPoint();
-      feed_core_pointer(sender, point.Position());
-      const int btn = host_mouse_btn_for_release(point.Properties().PointerUpdateKind());
-      if (btn >= 0 && trt_input_mouse_button(btn, false) && btn == 0) launcher_click();
+      // Device-less pointer release (no hardware pointer): ignore instead
+      // of letting a WinRT throw escape the event handler and kill the app.
+      try {
+        const auto point = a.CurrentPoint();
+        feed_core_pointer(sender, point.Position());
+        const int btn = host_mouse_btn_for_release(point.Properties().PointerUpdateKind());
+        if (btn >= 0 && trt_input_mouse_button(btn, false) && btn == 0) launcher_click();
+      } catch (...) {
+      }
     });
     m_pm = window.PointerMoved([](CoreWindow const& sender,
                                   PointerEventArgs const& a) {
-      static bool logged = false;
-      if (!logged) {
-        logged = true;
-        longan::log_line("input: physical pointer motion received");
-      }
-      const auto point = a.CurrentPoint();
-      feed_core_pointer(sender, point.Position());
-      if (g_native_input.mouse_active_recent(300)) return;
-      const auto properties = point.Properties();
-      const bool held[5] = {properties.IsLeftButtonPressed(),
-                            properties.IsRightButtonPressed(),
-                            properties.IsMiddleButtonPressed(),
-                            properties.IsXButton1Pressed(),
-                            properties.IsXButton2Pressed()};
-      for (unsigned button = 0; button < 5; ++button) {
-        if (trt_mouse_button(button) != held[button])
-          trt_input_mouse_button(button, held[button]);
-      }
-      static bool type_logged = false;
-      if (!type_logged) {
-        type_logged = true;
-        const auto type = point.PointerDevice().PointerDeviceType();
-        char line[96];
-        std::snprintf(line, sizeof(line),
-                      "input: physical pointer motion type=%u",
-                      static_cast<unsigned>(type));
-        longan::log_line(line);
+      // Device-less pointer motion (no hardware pointer): ignore instead
+      // of letting a WinRT throw escape the event handler and kill the app.
+      try {
+        static bool logged = false;
+        if (!logged) {
+          logged = true;
+          longan::log_line("input: physical pointer motion received");
+        }
+        const auto point = a.CurrentPoint();
+        feed_core_pointer(sender, point.Position());
+        if (g_native_input.mouse_active_recent(300)) return;
+        const auto properties = point.Properties();
+        const bool held[5] = {properties.IsLeftButtonPressed(),
+                              properties.IsRightButtonPressed(),
+                              properties.IsMiddleButtonPressed(),
+                              properties.IsXButton1Pressed(),
+                              properties.IsXButton2Pressed()};
+        for (unsigned button = 0; button < 5; ++button) {
+          if (trt_mouse_button(button) != held[button])
+            trt_input_mouse_button(button, held[button]);
+        }
+        static bool type_logged = false;
+        if (!type_logged) {
+          type_logged = true;
+          const auto device = point.PointerDevice();
+          if (device) {
+            const auto type = device.PointerDeviceType();
+            char line[96];
+            std::snprintf(line, sizeof(line),
+                          "input: physical pointer motion type=%u",
+                          static_cast<unsigned>(type));
+            longan::log_line(line);
+          }
+        }
+      } catch (...) {
       }
     });
     m_pw = window.PointerWheelChanged([](CoreWindow const& sender,
                                          PointerEventArgs const& a) {
-      if (g_native_input.wheel_active_recent()) return;
-      const auto point = a.CurrentPoint();
-      feed_core_pointer(sender, point.Position());
-      trt_input_wheel(static_cast<i32>(point.Properties().MouseWheelDelta()));
+      // Device-less pointer wheel event (no hardware pointer): ignore
+      // instead of letting a WinRT throw escape the event handler.
+      try {
+        if (g_native_input.wheel_active_recent()) return;
+        const auto point = a.CurrentPoint();
+        feed_core_pointer(sender, point.Position());
+        trt_input_wheel(static_cast<i32>(point.Properties().MouseWheelDelta()));
+      } catch (...) {
+      }
     });
     m_input_enabled = window.InputEnabled([](CoreWindow const&, InputEnabledEventArgs const& a) {
       longan::log_line(a.InputEnabled() ? "input: CoreWindow input enabled"
@@ -4353,6 +4385,15 @@ struct tiramisu_host
                 if (down == was_btn[i]) continue;
                 was_btn[i] = down;
                 if (core_pointer_recent || native_buttons) continue;
+                // No pointer device exists on this package (PointerDevices
+                // count=0 and no physical pointer ever seen): the OS button
+                // state cannot belong to a real device, so a phantom edge
+                // must not feed the bridge or fire a launcher click. The
+                // pad-driven virtual cursor already feeds its own button
+                // state through the pad-as-mouse block below.
+                if (!longan::probe_click_allowed(g_host_mouse_present.load(),
+                                                 g_physical_pointer_seen.load()))
+                  continue;
                 record_physical_pointer(now_input_ms);
                 const bool transitioned = trt_input_mouse_button(i, down);
                 if (i == 0 && transitioned && !down) launcher_click();
@@ -5081,7 +5122,16 @@ struct tiramisu_host
           const bool lt = xs.Gamepad.bLeftTrigger >
                           XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
           const bool rb = (b & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
-          if (rt != mm_was_rt) { trt_input_mouse_button(0, rt); mm_was_rt = rt; }
+          if (rt != mm_was_rt) {
+            const bool transitioned = trt_input_mouse_button(0, rt);
+            mm_was_rt = rt;
+            // Pad-driven virtual pointer click in the launcher: dispatch
+            // the release as a launcher click, like the physical-mouse
+            // PointerReleased path and the KBM path do. The virtual click
+            // used to stop here (only a guest message was posted), so a
+            // pad click never activated the UI element under the cursor.
+            if (!rt && transitioned && !g_guest_running.load()) launcher_click();
+          }
           if (lt != mm_was_lt) { trt_input_mouse_button(1, lt); mm_was_lt = lt; }
           if (rb != mm_was_rb) { trt_input_mouse_button(2, rb); mm_was_rb = rb; }
 

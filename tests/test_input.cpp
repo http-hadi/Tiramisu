@@ -734,6 +734,96 @@ int main() {
           "clearing focus notifies the window that lost it");
   }
 
+  // ---- issue #12 bug 3: virtual-pointer click with zero pointer devices ----
+  // With no physical mouse (PointerDevices count=0) the pad-driven virtual
+  // cursor is the only pointer. Its click path must never crash and must
+  // report exactly one release transition per press.
+  {
+    // trt_input_accept_pointer must tolerate a null message: a click that
+    // flows through the pointer-message path with no message is a no-op.
+    trt_input_accept_pointer(nullptr, 0, 0);
+    CHECK(true, "accept_pointer(null) is a safe no-op");
+    trt_msg null_flag_msg{};
+    trt_input_accept_pointer(&null_flag_msg, 0x1234, 17);
+    CHECK(true, "accept_pointer(zero flags) is a safe no-op");
+
+    // The user32 probe may only turn an OS button edge into a launcher
+    // click when some pointer actually exists.
+    CHECK(!longan::probe_click_allowed(false, false),
+          "zero pointer devices: probe click disallowed");
+    CHECK(longan::probe_click_allowed(true, false),
+          "hardware pointer present: probe click allowed");
+    CHECK(longan::probe_click_allowed(false, true),
+          "physical pointer seen: probe click allowed");
+    CHECK(longan::probe_click_allowed(true, true),
+          "hardware pointer and seen pointer: probe click allowed");
+
+    // Zero-device cursor policy: the pad-driven virtual cursor stays
+    // visible (launcher owns it) even though no hardware pointer exists,
+    // so the user can see where a click will land.
+    {
+      using longan::cursor_owner;
+      longan::cursor_context vptr{true, false, false, false, true, false,
+                                  false, true, true};
+      CHECK(longan::choose_cursor(vptr) == cursor_owner::launcher,
+            "virtual pointer owns the cursor with zero pointer devices");
+      vptr.virtual_pointer = false;
+      CHECK(longan::choose_cursor(vptr) == cursor_owner::system,
+            "no virtual pointer and no hardware pointer: shell keeps the cursor");
+    }
+
+    // Pad-driven click sequence with ZERO physical pointer events fed:
+    // RT press/release through the button bridge only. Exactly one
+    // release transition per press, exactly one WM_LBUTTONDOWN and one
+    // WM_LBUTTONUP per press, button state ends up.
+    {
+      trt_input_release_all();
+      trt_msg drain{};
+      while (trt_msg_peek(&drain, true)) {}
+      CHECK(!trt_mouse_button(0), "virtual click starts with button up");
+      CHECK(trt_input_mouse_button(0, true) && trt_mouse_button(0),
+            "pad RT press transitions button down");
+      CHECK(!trt_input_mouse_button(0, true), "duplicate pad RT press is ignored");
+      CHECK(trt_input_mouse_button(0, false) && !trt_mouse_button(0),
+            "pad RT release transitions button up");
+      CHECK(!trt_input_mouse_button(0, false), "duplicate pad RT release is ignored");
+      trt_msg m{};
+      CHECK(trt_msg_peek(&m, true) && m.message == 0x0201 &&
+                trt_msg_peek(&m, true) && m.message == 0x0202 &&
+                !trt_msg_peek(&m, true),
+            "one pad click posts exactly one down and one up message");
+    }
+
+    // Soak: rapid repeated virtual clicks with no pointer device and no
+    // UI element under the cursor (position never moves, no physical
+    // pointer event is ever fed). 1000 press/release cycles must each
+    // produce exactly one down + one up, leave the button up, and drain
+    // cleanly.
+    {
+      trt_input_release_all();
+      trt_msg drain{};
+      while (trt_msg_peek(&drain, true)) {}
+      int downs = 0, ups = 0, down_msgs = 0, up_msgs = 0;
+      for (int i = 0; i < 1000; ++i) {
+        if (trt_input_mouse_button(0, true)) ++downs;
+        if (trt_input_mouse_button(0, false)) ++ups;
+        // Interleaved virtual-cursor motion with no target under it.
+        trt_input_mouse_delta_raw(3, -2);
+        trt_input_mouse_delta_raw(-3, 2);
+        trt_msg m{};
+        while (trt_msg_peek(&m, true)) {
+          if (m.message == 0x0201) ++down_msgs;
+          else if (m.message == 0x0202) ++up_msgs;
+        }
+      }
+      CHECK(downs == 1000 && ups == 1000 && !trt_mouse_button(0),
+            "1000 rapid virtual clicks: one down and one up each, button ends up");
+      CHECK(down_msgs == 1000 && up_msgs == 1000,
+            "1000 rapid virtual clicks: 1000 down and 1000 up messages queued");
+      CHECK(!trt_msg_pending(), "message ring drained after soak");
+    }
+  }
+
   printf(failures ? "\nRESULT: %d FAILURES\n" : "\nRESULT: ALL PASS\n",
          failures);
   return failures ? 1 : 0;

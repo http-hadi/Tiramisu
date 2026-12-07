@@ -22,6 +22,15 @@ constexpr bool pointer_event_recent(uint64_t now, uint64_t event, uint64_t windo
   return event && now >= event && now - event < window;
 }
 
+// A synthetic/OS-probed mouse-button edge may only dispatch a launcher
+// click when some pointer actually exists. With zero pointer devices and
+// no physical pointer ever seen, the OS button state cannot belong to a
+// device: the pad-driven virtual cursor already feeds its own button
+// state, so the probe must stay silent instead of firing phantom clicks.
+constexpr bool probe_click_allowed(bool host_mouse_present, bool physical_pointer_seen) {
+  return host_mouse_present || physical_pointer_seen;
+}
+
 constexpr cursor_owner choose_cursor(cursor_context c) {
   if (!c.focused || c.loading || (!c.physical_input_seen && !c.virtual_pointer))
     return cursor_owner::system;
