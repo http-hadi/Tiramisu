@@ -2259,9 +2259,9 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
               : " (" + prof->needs_engine_detail + ")"));
   }
   if (!prof->needs_runtimes.empty()) {
-    // Report runtime families with no visible provider candidates. A
-    // candidate says nothing about which exports a particular game needs.
-    std::vector<std::string> unmet;
+    // Research hints can name redistributables the selected image never calls.
+    // An unavailable member is a blocker only when the startup graph needs it.
+    std::vector<std::string> unmet, unverified;
     for (const auto& rt : prof->needs_runtimes) {
       if (rt == "xna" || rt.rfind("dotnet", 0) == 0) {
         if (!c->mono_host) unmet.push_back(rt + " (no Mono host)");
@@ -2275,8 +2275,7 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
         }
       }
       if (!mods) continue;  // fonts / OS-version verbs: no module surface
-      bool any = false;
-      std::string missing;
+      std::vector<std::string> missing_startup, missing_optional;
       std::string ms = mods;
       size_t pos = 0;
       while (pos <= ms.size()) {
@@ -2290,22 +2289,30 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
           const bool from_depot =
               trt_runtime_find_depot_dll(one.c_str(), depot_path, sizeof(depot_path)) == 0 &&
               trt_runtime_verify_depot_file(one.c_str(), depot_path);
-          if (route == TRT_ROUTE_BUILTIN || route == TRT_ROUTE_SYSTEM ||
-              bundled_modules_present(one) || trt_has_system_runtime(one.c_str(), false) || from_depot)
-            any = true;
-          else
-            missing += (missing.empty() ? "" : ", ") + one;
+          if (route != TRT_ROUTE_BUILTIN && route != TRT_ROUTE_SYSTEM &&
+              !bundled_modules_present(one) &&
+              !trt_has_system_runtime(one.c_str(), false) && !from_depot) {
+            if (std::binary_search(prof->startup_modules.begin(),
+                                   prof->startup_modules.end(), one))
+              missing_startup.push_back(one);
+            else
+              missing_optional.push_back(one);
+          }
         }
         if (comma == std::string::npos) break;
         pos = comma + 1;
       }
-      if (!any) unmet.push_back(rt + " (" + missing + ")");
+      if (!missing_startup.empty()) unmet.push_back(rt + " (" + join(missing_startup, 4) + ")");
+      if (!missing_optional.empty()) unverified.push_back(rt + " (" + join(missing_optional, 4) + ")");
     }
     if (!unmet.empty()) {
       block(TRT_PRE_UNMET_NEEDS,
-            "game-needs database: no provider candidates for runtime hints (" +
+            "game-needs database: no provider candidates for required runtimes (" +
                 join(unmet, 3) + ")");
     }
+    if (!unverified.empty())
+      note("Runtime hints outside the startup graph without a visible provider (" +
+           join(unverified, 3) + ")");
   }
   if (!stub_core.empty()) {
     block(TRT_PRE_STUB_MODULES,

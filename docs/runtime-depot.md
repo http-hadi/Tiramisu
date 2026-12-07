@@ -119,6 +119,13 @@ verified cache and produced the same result. The regular dashboard was
 restored. This exercise uses a synthetic executable. The HTTPS transport and
 individual commercial games need their own on-console runs.
 
+The integrated Series S preview `0.2.41.1` repeated the cold and warm Play
+runs and restored the regular dashboard. Engine-wide runtime defaults now
+apply to unknown titles. A redistributable suggested by research appears as
+an advisory when the startup import graph does not require it. When a
+startup import needs a module with no visible provider, preflight names the
+specific module even if another member of the same family is available.
+
 The offline build exported 7,494 unique catalog entries across 207 module
 names. Long API Set and middleware names retain their full registry keys.
 The synthesizer, x86 execution, PE32 loading and ABI conformance suites

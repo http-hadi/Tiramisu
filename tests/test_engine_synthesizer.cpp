@@ -789,7 +789,18 @@ int main() {
     full.audio_device = 1;
     trt_preflight_report rep2;
     CHECK(trt_engine_launch_preflight(&ok_prof, &full, &rep2) == 0 && rep2.runnable,
-          "preflight reports launchable when the host has every capability");
+          "preflight keeps an unimported engine runtime hint advisory");
+#ifndef _WIN32
+    make_pe_with_imports(ok_dir + "/Payload.exe", 0x20b,
+                         {"unityplayer.dll", "d3d11.dll", "msvcp140.dll"});
+    trt_engine_profile crt_prof;
+    CHECK(trt_synthesize_engine(ok_dir.c_str(), "Payload.exe", &crt_prof),
+          "synthesized payload with an actual VC runtime import");
+    trt_preflight_report crt_pre;
+    trt_engine_launch_preflight(&crt_prof, &full, &crt_pre);
+    CHECK((crt_pre.blockers & TRT_PRE_UNMET_NEEDS) != 0,
+          "preflight flags a startup VC runtime import without a provider");
+#endif
 
     auto gl_prof = ok_prof;
     gl_prof.preferred_gfx = TRT_GFX_OPENGL;
@@ -1538,7 +1549,7 @@ int main() {
     trt_preflight_report rep3;
     trt_engine_launch_preflight(&muck, &none, &rep3);
     CHECK((rep3.blockers & TRT_PRE_UNMET_NEEDS) == 0,
-          "needs-db: vcrun2022 is met by the module catalog");
+          "needs-db: Muck fixture has no startup import requiring vcrun2022");
   }
 
   printf("== 23. Mount composition (general, not per-game) ==\n");
