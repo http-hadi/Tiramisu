@@ -114,6 +114,122 @@ i32   TRT_GUEST_ABI trt_crt_toupper(i32 c);
 const char* trt_crt_lconv_decimal_point(void);
 const char* trt_crt_lconv_empty(void);
 
+// ---- Wine-port module 2: msvcp140 shared iostream / locale / MP core ----
+// Guest-agnostic environment adapter used by BOTH PE64 (direct 64-bit VAs in
+// bridge_msvcrt.cpp) and PE32 (32-bit guest VAs via x86_bridge.cpp).
+// One shared implementation per trt_msvcp140_* function; never duplicate logic.
+struct trt_msvcp140_env {
+  void* user;
+  bool is_64;
+  u32 ptr_size;
+
+  u64  (*read_ptr)(void* user, u64 va);
+  void (*write_ptr)(void* user, u64 va, u64 val);
+  i32  (*read_i32)(void* user, u64 va);
+  void (*write_i32)(void* user, u64 va, i32 val);
+  i64  (*read_i64)(void* user, u64 va);
+  void (*write_i64)(void* user, u64 va, i64 val);
+  u8   (*read_u8)(void* user, u64 va);
+  void (*write_u8)(void* user, u64 va, u8 val);
+  void* (*host_ptr)(void* user, u64 va, size_t bytes);
+  u64  (*alloc)(void* user, size_t bytes);
+  void (*free_mem)(void* user, u64 va);
+
+  void (*mtx_lock)(void* user, u64 key_va);
+  void (*mtx_unlock)(void* user, u64 key_va);
+  void (*mtx_destroy)(void* user, u64 key_va);
+
+  // Virtual / callback dispatchers: when a subclass overrode the guest
+  // vtable slot, invoke the guest override; otherwise invoke the shared base.
+  void (*vcall_sb_lock)(void* user, u64 sb_va);
+  void (*vcall_sb_unlock)(void* user, u64 sb_va);
+  i32  (*vcall_sb_overflow)(void* user, u64 sb_va, i32 ch);
+  i32  (*vcall_sb_pbackfail)(void* user, u64 sb_va, i32 ch);
+  i64  (*vcall_sb_showmanyc)(void* user, u64 sb_va);
+  i32  (*vcall_sb_underflow)(void* user, u64 sb_va);
+  i32  (*vcall_sb_uflow)(void* user, u64 sb_va);
+  i64  (*vcall_sb_xsgetn)(void* user, u64 sb_va, u64 dst_va, i64 count);
+  i64  (*vcall_sb_xsputn)(void* user, u64 sb_va, u64 src_va, i64 count);
+  u64  (*vcall_sb_seekoff)(void* user, u64 sb_va, u64 ret_va, i64 off, i32 way, i32 mode);
+  u64  (*vcall_sb_seekpos)(void* user, u64 sb_va, u64 ret_va, u64 pos_va, i32 mode);
+  u64  (*vcall_sb_setbuf)(void* user, u64 sb_va, u64 buf_va, i64 count);
+  i32  (*vcall_sb_sync)(void* user, u64 sb_va);
+  void (*vcall_sb_imbue)(void* user, u64 sb_va, u64 loc_va);
+  void (*call_ios_pfunc)(void* user, u64 fn_va, u64 ios_base_va);
+  void (*throw_failure)(void* user, const char* msg, bool reraise);
+
+  u64 vtable_sb;
+  u64 vtable_ios;
+  u64 vtable_istream;
+  u64 vtable_ostream;
+  u64 vtable_iostream;
+  u64 vbtable_istream;
+  u64 vbtable_ostream;
+  u64 vbtable_iostream1;
+  u64 vbtable_iostream2;
+};
+
+void trt_msvcp140_mp_mul(u64* arr, u64 m0, u64 m1);
+void trt_msvcp140_mp_add(u64* arr, u64 val);
+void trt_msvcp140_mp_rem(u64* arr, u64 d);
+u64  trt_msvcp140_mp_get(const u64* arr);
+
+i32  trt_msvcp140_codecvt_char_in(u64 from_va, u64 from_end_va, u64* from_next_out,
+                                  u64 to_va, u64 to_end_va, u64* to_next_out);
+i32  trt_msvcp140_codecvt_char_out(u64 from_va, u64 from_end_va, u64* from_next_out,
+                                   u64 to_va, u64 to_end_va, u64* to_next_out);
+void trt_msvcp140_xlength_error_log(const char* msg);
+
+u64  trt_msvcp140_setprecision(const trt_msvcp140_env* env, u64 ret_va, u64 pfunc_va, i64 prec);
+void trt_msvcp140_setprecision_apply(const trt_msvcp140_env* env, u64 ios_base_va, i64 prec);
+
+u64  trt_msvcp140_streambuf_ctor(const trt_msvcp140_env* env, u64 self_va);
+void trt_msvcp140_streambuf_init_empty(const trt_msvcp140_env* env, u64 self_va);
+void trt_msvcp140_streambuf_init(const trt_msvcp140_env* env, u64 self_va,
+                                 u64 gf, u64 gn, u64 gc, u64 pf, u64 pn, u64 pc);
+void trt_msvcp140_streambuf_dtor(const trt_msvcp140_env* env, u64 self_va);
+void trt_msvcp140_streambuf_setp(const trt_msvcp140_env* env, u64 self_va, u64 first, u64 next, u64 last);
+void trt_msvcp140_streambuf_setg(const trt_msvcp140_env* env, u64 self_va, u64 first, u64 next, u64 last);
+void trt_msvcp140_streambuf_lock(const trt_msvcp140_env* env, u64 self_va);
+void trt_msvcp140_streambuf_unlock(const trt_msvcp140_env* env, u64 self_va);
+i32  trt_msvcp140_streambuf_sputc(const trt_msvcp140_env* env, u64 self_va, i32 ch);
+i64  trt_msvcp140_streambuf_sputn(const trt_msvcp140_env* env, u64 self_va, u64 ptr_va, i64 count);
+i64  trt_msvcp140_streambuf_xsputn(const trt_msvcp140_env* env, u64 self_va, u64 ptr_va, i64 count);
+i64  trt_msvcp140_streambuf_xsgetn(const trt_msvcp140_env* env, u64 self_va, u64 ptr_va, i64 count);
+i32  trt_msvcp140_streambuf_uflow(const trt_msvcp140_env* env, u64 self_va);
+i32  trt_msvcp140_streambuf_pbackfail(const trt_msvcp140_env* env, u64 self_va, i32 ch);
+u64  trt_msvcp140_streambuf_seekoff(const trt_msvcp140_env* env, u64 self_va, u64 ret_va, i64 off, i32 way, i32 mode);
+u64  trt_msvcp140_streambuf_seekpos(const trt_msvcp140_env* env, u64 self_va, u64 ret_va, u64 pos_va, i32 mode);
+u64  trt_msvcp140_streambuf_setbuf(const trt_msvcp140_env* env, u64 self_va, u64 buf_va, i64 count);
+i32  trt_msvcp140_streambuf_sync(const trt_msvcp140_env* env, u64 self_va);
+void trt_msvcp140_streambuf_imbue(const trt_msvcp140_env* env, u64 self_va, u64 loc_va);
+
+u64  trt_msvcp140_basic_ios_ctor(const trt_msvcp140_env* env, u64 self_va);
+void trt_msvcp140_basic_ios_init(const trt_msvcp140_env* env, u64 self_va, u64 strbuf_va, bool isstd);
+void trt_msvcp140_basic_ios_dtor(const trt_msvcp140_env* env, u64 self_va);
+void trt_msvcp140_basic_ios_clear(const trt_msvcp140_env* env, u64 self_va, i32 state, bool reraise);
+void trt_msvcp140_basic_ios_setstate(const trt_msvcp140_env* env, u64 self_va, i32 state, bool reraise);
+u64  trt_msvcp140_basic_ios_rdbuf_get(const trt_msvcp140_env* env, u64 self_va);
+u64  trt_msvcp140_basic_ios_tie_get(const trt_msvcp140_env* env, u64 self_va);
+
+u64  trt_msvcp140_basic_istream_ctor(const trt_msvcp140_env* env, u64 self_va, u64 strbuf_va,
+                                     bool isstd, bool noinit, bool virt_init);
+u64  trt_msvcp140_basic_istream_read(const trt_msvcp140_env* env, u64 self_va, u64 dst_va, i64 count);
+u64  trt_msvcp140_basic_istream_seekg(const trt_msvcp140_env* env, u64 self_va, i64 off, i32 dir);
+u64  trt_msvcp140_basic_istream_tellg(const trt_msvcp140_env* env, u64 self_va, u64 ret_va);
+
+u64  trt_msvcp140_basic_ostream_ctor(const trt_msvcp140_env* env, u64 self_va, u64 strbuf_va,
+                                     bool isstd, bool virt_init);
+u64  trt_msvcp140_basic_ostream_ctor_uninit(const trt_msvcp140_env* env, u64 self_va, i32 uninit,
+                                            bool addstd, bool virt_init);
+u64  trt_msvcp140_basic_ostream_flush(const trt_msvcp140_env* env, u64 self_va);
+void trt_msvcp140_basic_ostream_osfx(const trt_msvcp140_env* env, u64 self_va);
+u64  trt_msvcp140_basic_ostream_write(const trt_msvcp140_env* env, u64 self_va, u64 src_va, i64 count);
+u64  trt_msvcp140_basic_ostream_print_double(const trt_msvcp140_env* env, u64 self_va, double val);
+u64  trt_msvcp140_basic_ostream_print_func_ios_base(const trt_msvcp140_env* env, u64 self_va, u64 pfunc_va);
+
+u64  trt_msvcp140_basic_iostream_ctor(const trt_msvcp140_env* env, u64 self_va, u64 strbuf_va, bool virt_init);
+
 #ifdef __cplusplus
 }
 #endif

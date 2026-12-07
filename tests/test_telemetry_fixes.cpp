@@ -1684,14 +1684,28 @@ static void test_geometry_dash_crt() {
     check(resolve_fn<void*>("MSVCP140.dll", sym) != nullptr, sym);
   }
 
-  // Functional checks
-  u64 dummy_obj = 0;
-  auto ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+  // Functional checks against real buffer-backed PE64 iostream objects
+  alignas(8) u8 gd_sb[128]{};
+  alignas(8) u8 gd_os[128]{};
+  char gd_wbuf[32]{};
+  auto sb_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ");
+  auto sb_dtor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ");
+  auto sb_setp = resolve_fn<void(TRT_GUEST_ABI*)(void*, char*, char*)>(
+      "MSVCP140.dll", "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z");
+  auto os_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, i32)>(
+      "MSVCP140.dll", "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z");
+  auto ios_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
       "MSVCP140.dll", "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ");
-  auto dtor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+  auto ios_dtor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
       "MSVCP140.dll", "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ");
-  check(ctor && ctor(&dummy_obj) == &dummy_obj, "gd_ctor_returns_this");
-  check(dtor && dtor(&dummy_obj) == &dummy_obj, "gd_dtor_returns_this");
+  check(sb_ctor && sb_ctor(gd_sb) == gd_sb, "gd_sb_ctor");
+  if (sb_setp) sb_setp(gd_sb, gd_wbuf, gd_wbuf + sizeof(gd_wbuf));
+  check(os_ctor && os_ctor(gd_os, gd_sb, 1) == gd_os, "gd_os_ctor");
+  alignas(8) u8 gd_ios_only[128]{};
+  check(ios_ctor && ios_ctor(gd_ios_only) == gd_ios_only, "gd_ctor_returns_this");
+  check(ios_dtor && ios_dtor(gd_ios_only) == gd_ios_only, "gd_dtor_returns_this");
 
   auto seh = resolve_fn<int(TRT_GUEST_ABI*)(void*, void*, void*, void*)>(
       "VCRUNTIME140.dll", "__C_specific_handler");
@@ -1729,12 +1743,12 @@ static void test_geometry_dash_crt() {
       "MSVCP140.dll", "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z");
   auto showmanyc = resolve_fn<i64(TRT_GUEST_ABI*)(void*)>(
       "MSVCP140.dll", "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ");
-  check(sputn && sputn(&dummy_obj, "abc", 3) == 3, "gd_sputn");
-  check(sputc && sputc(&dummy_obj, 'Z') == 'Z', "gd_sputc");
-  check(sgetc && sgetc(&dummy_obj) == -1, "gd_sgetc");
-  check(sbumpc && sbumpc(&dummy_obj) == -1, "gd_sbumpc");
-  check(xsgetn && xsgetn(&dummy_obj, nullptr, 4) == 0, "gd_xsgetn");
-  check(showmanyc && showmanyc(&dummy_obj) == 0, "gd_showmanyc");
+  check(sputn && sputn(gd_sb, "abc", 3) == 3, "gd_sputn");
+  check(sputc && sputc(gd_sb, 'Z') == 'Z', "gd_sputc");
+  check(sgetc && sgetc(gd_sb) == -1, "gd_sgetc");
+  check(sbumpc && sbumpc(gd_sb) == -1, "gd_sbumpc");
+  check(xsgetn && xsgetn(gd_sb, nullptr, 4) == 0, "gd_xsgetn");
+  check(showmanyc && showmanyc(gd_sb) == 0, "gd_showmanyc");
 
   auto flush = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
       "MSVCP140.dll", "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ");
@@ -1744,10 +1758,12 @@ static void test_geometry_dash_crt() {
       "MSVCP140.dll", "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ");
   auto fill = resolve_fn<char(TRT_GUEST_ABI*)(void*)>(
       "MSVCP140.dll", "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ");
-  check(flush && flush(&dummy_obj) == &dummy_obj, "gd_flush");
-  check(pnavail && pnavail(&dummy_obj) == 0, "gd_pnavail");
-  check(gnavail && gnavail(&dummy_obj) == 0, "gd_gnavail");
-  check(fill && fill(&dummy_obj) == ' ', "gd_fill");
+  check(flush && flush(gd_os) == gd_os, "gd_flush");
+  check(pnavail && pnavail(gd_sb) == (i64)(sizeof(gd_wbuf) - 4), "gd_pnavail");
+  check(gnavail && gnavail(gd_sb) == 0, "gd_gnavail");
+  check(fill && fill(gd_os + 16) == ' ', "gd_fill");
+  if (ios_dtor) ios_dtor(gd_os + 16);
+  if (sb_dtor) sb_dtor(gd_sb);
 
   auto cnd_b = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
       "MSVCP140.dll", "_Cnd_broadcast");
@@ -2152,6 +2168,500 @@ static void test_wineport_crt() {
   remove("wineport-test-dir");
 }
 
+// Wine-port module 2 regression: msvcp140 iostream/locale/MP core (PE64 bridge
+// table + synthesized vtables/vbtables + PE32 trap lane).
+static void test_wineport_msvcp140() {
+  // ---- 1. PE64 symbol resolution across all 38 telemetry + core symbols ----
+  static const char* const k_syms_38[] = {
+      "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IAE@XZ",
+      "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z",
+      "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
+      "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
+      "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
+      "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@N@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@P6AAAVios_base@1@AAV21@@Z@Z",
+      "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UAEXXZ",
+      "?_MP_Add@std@@YAXQEA_K_K@Z",
+      "?_MP_Get@std@@YA_KQEA_K@Z",
+      "?_MP_Mul@std@@YAXQEA_K_K1@Z",
+      "?_MP_Rem@std@@YAXQEA_K_K@Z",
+      "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEXXZ",
+      "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UAEXXZ",
+      "?_Xlength_error@std@@YAXPBD@Z",
+      "?_Xlength_error@std@@YAXPEBD@Z",
+      "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QAEXH_N@Z",
+      "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@XZ",
+      "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEXABVlocale@2@@Z",
+      "?in@?$codecvt@DDU_Mbstatet@@@std@@QBEHAAU_Mbstatet@@PBD1AAPBDPAD3AAPAD@Z",
+      "?out@?$codecvt@DDU_Mbstatet@@@std@@QBEHAAU_Mbstatet@@PBD1AAPBDPAD3AAPAD@Z",
+      "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHH@Z",
+      "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@XZ",
+      "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV12@PAD_J@Z",
+      "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV12@_JH@Z",
+      "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2@_JHH@Z",
+      "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2@V32@H@Z",
+      "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEPAV12@PAD_J@Z",
+      "?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z",
+      "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QAEXH_N@Z",
+      "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHD@Z",
+      "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAE_JPBD_J@Z",
+      "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHXZ",
+      "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@U_Mbstatet@@@2@XZ",
+      "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@std@@XZ",
+      "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHXZ",
+      "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@PBD_J@Z",
+  };
+  for (const char* s : k_syms_38) {
+    check(resolve_fn<void*>("msvcp140.dll", s) != nullptr, s);
+  }
+
+  // ---- 2. PE64 stub->real upgrade check + streambuf/ios/istream/ostream/iostream ----
+  auto sb_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ");
+  auto sb_dtor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ");
+  auto sb_setg = resolve_fn<void(TRT_GUEST_ABI*)(void*, char*, char*, char*)>(
+      "msvcp140.dll", "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z");
+  auto sb_setp = resolve_fn<void(TRT_GUEST_ABI*)(void*, char*, char*, char*)>(
+      "msvcp140.dll", "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z");
+  auto sb_sputc = resolve_fn<i32(TRT_GUEST_ABI*)(void*, char)>(
+      "msvcp140.dll", "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z");
+  auto sb_sputn = resolve_fn<i64(TRT_GUEST_ABI*)(void*, const char*, i64)>(
+      "msvcp140.dll", "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z");
+  auto sb_xsgetn = resolve_fn<i64(TRT_GUEST_ABI*)(void*, char*, i64)>(
+      "msvcp140.dll", "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z");
+  auto sb_xsputn = resolve_fn<i64(TRT_GUEST_ABI*)(void*, const char*, i64)>(
+      "msvcp140.dll", "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z");
+  auto sb_seekoff = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, i64, i32, i32)>(
+      "msvcp140.dll", "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z");
+  auto sb_seekpos = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, const void*, i32)>(
+      "msvcp140.dll", "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z");
+  auto sb_gnavail = resolve_fn<i64(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ");
+  auto sb_pnavail = resolve_fn<i64(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ");
+
+  alignas(8) u8 sb_mem[128]{};
+  check(sb_ctor && sb_ctor(sb_mem) == sb_mem, "msvcp140 PE64 sb ctor");
+  u64 sb_vtbl = 0, sb_prbuf = 0, sb_loc = 0;
+  memcpy(&sb_vtbl, sb_mem + 0, 8);
+  memcpy(&sb_prbuf, sb_mem + 24, 8);
+  memcpy(&sb_loc, sb_mem + 96, 8);
+  check(sb_vtbl != 0 && sb_prbuf != 0 && sb_loc != 0,
+        "msvcp140 PE64 sb ctor initializes real vtable, indirect ptrs, and locale");
+
+  char wbuf[64]{};
+  char rbuf[32] = "hello world!";
+  sb_setp(sb_mem, wbuf, wbuf, wbuf + 32);
+  sb_setg(sb_mem, rbuf, rbuf, rbuf + 12);
+  check(sb_sputc(sb_mem, 'A') == 'A' && sb_sputn(sb_mem, "BC", 2) == 2 &&
+            sb_xsputn(sb_mem, "DE", 2) == 2 && memcmp(wbuf, "ABCDE", 5) == 0 &&
+            sb_pnavail(sb_mem) == 27,
+        "msvcp140 PE64 streambuf sputc/sputn/xsputn write into put area");
+  char got[16]{};
+  check(sb_xsgetn(sb_mem, got, 5) == 5 && memcmp(got, "hello", 5) == 0 &&
+            sb_gnavail(sb_mem) == 7,
+        "msvcp140 PE64 streambuf xsgetn reads get area and advances gptr");
+
+  struct test_fpos { i64 off; i64 pos; i32 wchar; u16 byte; u16 state; } fpos_out{};
+  sb_seekoff(sb_mem, &fpos_out, 3, 0, 1);
+  check(fpos_out.off == -1, "msvcp140 PE64 base streambuf::seekoff returns invalid fpos");
+  test_fpos fpos_in{5, 0, 0, 0, 0};
+  sb_seekpos(sb_mem, &fpos_out, &fpos_in, 1);
+  check(fpos_out.off == -1, "msvcp140 PE64 base streambuf::seekpos returns invalid fpos");
+
+  // basic_ostream ctor + write + operator<<(double) + setprecision + flush
+  auto os_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, u8, i32)>(
+      "msvcp140.dll", "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
+  auto os_write = resolve_fn<void*(TRT_GUEST_ABI*)(void*, const char*, i64)>(
+      "msvcp140.dll", "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z");
+  auto os_dbl = resolve_fn<void*(TRT_GUEST_ABI*)(void*, double)>(
+      "msvcp140.dll", "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z");
+  auto os_flush = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ");
+  auto ios_rdbuf = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ");
+  auto ios_dtor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ");
+  auto setprec = resolve_fn<void*(TRT_GUEST_ABI*)(void*, i64)>(
+      "msvcp140.dll", "?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z");
+
+  alignas(8) u8 os_mem[128]{};
+  check(os_ctor && os_ctor(os_mem, sb_mem, 0, 1) == os_mem, "msvcp140 PE64 ostream ctor");
+  u64 os_vb = 0;
+  memcpy(&os_vb, os_mem, 8);
+  check(os_vb != 0 && ios_rdbuf(os_mem + 16) == sb_mem,
+        "msvcp140 PE64 ostream ctor initializes vbtable + basic_ios state (stub->real upgrade)");
+
+  struct test_smanip { void (TRT_GUEST_ABI* pfun)(void*, i64); i64 arg; } manip{};
+  setprec(&manip, 3);
+  check(manip.pfun != nullptr && manip.arg == 3, "msvcp140 PE64 setprecision returns manipulator");
+  manip.pfun(os_mem + 16, manip.arg);
+  i64 os_prec = 0;
+  memcpy(&os_prec, os_mem + 16 + 32, 8);
+  check(os_prec == 3, "msvcp140 PE64 setprecision applies precision=3 to ios_base");
+
+  sb_setp(sb_mem, wbuf, wbuf, wbuf + sizeof(wbuf));
+  memset(wbuf, 0, sizeof(wbuf));
+  os_write(os_mem, "v=", 2);
+  os_dbl(os_mem, 3.25);
+  os_flush(os_mem);
+  check(strcmp(wbuf, "v=3.25") == 0, "msvcp140 PE64 ostream write + operator<<(double)");
+
+  // basic_istream + custom streambuf override verifying vcall_sb_seekoff/xsgetn
+  static void* g_custom_sb_base_vtbl[15]{};
+  auto copy_vtbl_and_override = [&]() {
+    void** base_vt = reinterpret_cast<void**>(static_cast<uintptr_t>(sb_vtbl));
+    for (int i = 0; i < 15; ++i) g_custom_sb_base_vtbl[i] = base_vt[i];
+  };
+  copy_vtbl_and_override();
+  struct custom_seek_fn {
+    // A real derived streambuf owns its position: seekoff must move it, or
+    // tellg (seekoff(0, cur)) can never observe an earlier seekg.
+    static void* TRT_GUEST_ABI seekoff(void*, void* ret, i64 off, i32 way, i32) {
+      static i64 pos = 0;  // 10-byte get area (is_src), seekdir beg=0 cur=1 end=2
+      if (way == 0) pos = off;
+      else if (way == 1) pos += off;
+      else if (way == 2) pos = 10 + off;
+      auto* fp = static_cast<test_fpos*>(ret);
+      fp->off = pos;
+      fp->pos = pos;
+      fp->wchar = 0;
+      fp->byte = 0;
+      fp->state = 0;
+      return ret;
+    }
+  };
+  g_custom_sb_base_vtbl[10] = reinterpret_cast<void*>(&custom_seek_fn::seekoff);
+  alignas(8) u8 custom_sb[128]{};
+  sb_ctor(custom_sb);
+  void* cvp = g_custom_sb_base_vtbl;
+  memcpy(custom_sb, &cvp, 8);
+  char is_src[16] = "0123456789";
+  sb_setg(custom_sb, is_src, is_src, is_src + 10);
+
+  auto is_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, u8, i32)>(
+      "msvcp140.dll", "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
+  auto is_read = resolve_fn<void*(TRT_GUEST_ABI*)(void*, char*, i64)>(
+      "msvcp140.dll", "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z");
+  auto is_seekg = resolve_fn<void*(TRT_GUEST_ABI*)(void*, i64, i32)>(
+      "msvcp140.dll", "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z");
+  auto is_tellg = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*)>(
+      "msvcp140.dll", "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@U_Mbstatet@@@2@XZ");
+
+  alignas(8) u8 is_mem[128]{};
+  check(is_ctor && is_ctor(is_mem, custom_sb, 0, 1) == is_mem, "msvcp140 PE64 istream ctor");
+  char is_dst[8]{};
+  is_read(is_mem, is_dst, 4);
+  i64 gcount = 0;
+  memcpy(&gcount, is_mem + 8, 8);
+  check(memcmp(is_dst, "0123", 4) == 0 && gcount == 4, "msvcp140 PE64 istream read");
+  is_seekg(is_mem, 7, 0);
+  test_fpos tg{};
+  is_tellg(is_mem, &tg);
+  check(tg.off == 7, "msvcp140 PE64 istream seekg/tellg dispatches through guest vcall override");
+
+  // basic_iostream ctor: base1 at +0, base2 at +16, shared basic_ios at +32
+  auto ios_strm_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, i32)>(
+      "msvcp140.dll", "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z");
+  alignas(8) u8 iostr_mem[160]{};
+  check(ios_strm_ctor && ios_strm_ctor(iostr_mem, custom_sb, 1) == iostr_mem,
+        "msvcp140 PE64 basic_iostream ctor");
+  u64 vb1 = 0, vb2 = 0;
+  memcpy(&vb1, iostr_mem, 8);
+  memcpy(&vb2, iostr_mem + 16, 8);
+  const i32 d1 = vb1 ? reinterpret_cast<const i32*>(static_cast<uintptr_t>(vb1))[1] : -1;
+  const i32 d2 = vb2 ? reinterpret_cast<const i32*>(static_cast<uintptr_t>(vb2))[1] : -1;
+  check(d1 == 32 && d2 == 16 && ios_rdbuf(iostr_mem + 32) == custom_sb,
+        "msvcp140 PE64 basic_iostream shares basic_ios at +32 from both base1(+0) and base2(+16)");
+
+  ios_dtor(os_mem + 16);
+  ios_dtor(is_mem + 24);
+  ios_dtor(iostr_mem + 32);
+  sb_dtor(sb_mem);
+  sb_dtor(custom_sb);
+
+  // Vector-deleting dtor (??_E) destroys the basic_ios SUBOBJECT: the dtor must
+  // adjust through the vbtable, not free fmtflags/precision as heap pointers.
+  // Poison fmtflags (basic_ios+24) and _Wide (basic_ios+40) with values that
+  // would crash a wrong-offset dtor (it would free them as pointers).
+  auto is_vdtor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u32)>(
+      "msvcp140.dll", "??_E?$basic_istream@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z");
+  auto os_vdtor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u32)>(
+      "msvcp140.dll", "??_E?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z");
+  check(is_vdtor != nullptr && os_vdtor != nullptr, "msvcp140 PE64 ??_E resolves");
+  alignas(8) u8 vd_sb[128]{};
+  alignas(8) u8 vd_is[128]{};
+  alignas(8) u8 vd_os[128]{};
+  check(sb_ctor && sb_ctor(vd_sb) == vd_sb, "msvcp140 PE64 vdtor sb ctor");
+  check(is_ctor && is_ctor(vd_is, vd_sb, 0, 1) == vd_is, "msvcp140 PE64 vdtor istream ctor");
+  check(os_ctor && os_ctor(vd_os, vd_sb, 0, 1) == vd_os, "msvcp140 PE64 vdtor ostream ctor");
+  {
+    u64 vb = 0;
+    memcpy(&vb, vd_is, 8);
+    const i32 disp = vb ? *reinterpret_cast<const i32*>(static_cast<uintptr_t>(vb) + 4) : -1;
+    check(disp == 24, "msvcp140 PE64 vdtor istream vbtable disp is 24");
+    memcpy(&vb, vd_os, 8);
+    const i32 odisp = vb ? *reinterpret_cast<const i32*>(static_cast<uintptr_t>(vb) + 4) : -1;
+    check(odisp == 16, "msvcp140 PE64 vdtor ostream vbtable disp is 16");
+    i64 chcount_before = 0;
+    memcpy(&chcount_before, vd_is + 8, 8);
+    const i32 poison_fmt = 0x1234;
+    const i64 poison_wide = 0x00000000DEADBEEFLL;
+    memcpy(vd_is + 24 + 24, &poison_fmt, 4);    // basic_ios(+24)+fmtflags(+24)
+    memcpy(vd_is + 24 + 40, &poison_wide, 8);   // basic_ios(+24)+_Wide(+40)
+    memcpy(vd_os + 16 + 24, &poison_fmt, 4);    // basic_ios(+16)+fmtflags(+24)
+    memcpy(vd_os + 16 + 40, &poison_wide, 8);   // basic_ios(+16)+_Wide(+40)
+    check(is_vdtor(vd_is, 0) == vd_is, "msvcp140 PE64 ??_E istream flags=0");
+    check(os_vdtor(vd_os, 0) == vd_os, "msvcp140 PE64 ??_E ostream flags=0");
+    i32 fmt_after = 0;
+    i64 wide_after = 0, chcount_after = 0;
+    memcpy(&fmt_after, vd_is + 24 + 24, 4);
+    memcpy(&wide_after, vd_is + 24 + 40, 8);
+    memcpy(&chcount_after, vd_is + 8, 8);
+    check(fmt_after == 0x1234 && wide_after == 0x00000000DEADBEEFLL &&
+              chcount_after == chcount_before,
+          "msvcp140 PE64 ??_E destroys basic_ios at +24, leaves derived state alone");
+    memcpy(&fmt_after, vd_os + 16 + 24, 4);
+    memcpy(&wide_after, vd_os + 16 + 40, 8);
+    check(fmt_after == 0x1234 && wide_after == 0x00000000DEADBEEFLL,
+          "msvcp140 PE64 ??_E ostream destroys basic_ios at +16");
+  }
+  if (sb_dtor) sb_dtor(vd_sb);
+
+  // codecvt<char, char, _Mbstatet> in/out
+  auto cv_in = resolve_fn<i32(TRT_GUEST_ABI*)(void*, void*, const char*, const char*, const char**, char*, char*, char**)>(
+      "msvcp140.dll", "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z");
+  auto cv_out = resolve_fn<i32(TRT_GUEST_ABI*)(void*, void*, const char*, const char*, const char**, char*, char*, char**)>(
+      "msvcp140.dll", "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z");
+  const char src_cv[] = "abc";
+  char dst_cv[8]{};
+  const char* fnext = nullptr;
+  char* tnext = nullptr;
+  u64 mbst = 0;
+  check(cv_in && cv_in(nullptr, &mbst, src_cv, src_cv + 3, &fnext, dst_cv, dst_cv + 8, &tnext) == 3 &&
+            fnext == src_cv && tnext == dst_cv,
+        "msvcp140 PE64 codecvt::in returns noconv(3) per Wine locale.c:3364");
+  fnext = nullptr;
+  tnext = nullptr;
+  check(cv_out && cv_out(nullptr, &mbst, src_cv, src_cv + 3, &fnext, dst_cv, dst_cv + 8, &tnext) == 3 &&
+            fnext == src_cv && tnext == dst_cv,
+        "msvcp140 PE64 codecvt::out returns noconv(3) per Wine locale.c:3402");
+
+  // _MP_* arithmetic vectors
+  auto mp_mul = resolve_fn<void(TRT_GUEST_ABI*)(u64*, u64, u64)>(
+      "msvcp140.dll", "?_MP_Mul@std@@YAXQEA_K_K1@Z");
+  auto mp_add = resolve_fn<void(TRT_GUEST_ABI*)(u64*, u64)>(
+      "msvcp140.dll", "?_MP_Add@std@@YAXQEA_K_K@Z");
+  auto mp_rem = resolve_fn<void(TRT_GUEST_ABI*)(u64*, u64)>(
+      "msvcp140.dll", "?_MP_Rem@std@@YAXQEA_K_K@Z");
+  auto mp_get = resolve_fn<u64(TRT_GUEST_ABI*)(const u64*)>(
+      "msvcp140.dll", "?_MP_Get@std@@YA_KQEA_K@Z");
+  u64 arr[5]{};
+  mp_mul(arr, 0x100000002ULL, 0x300000004ULL);
+  check(arr[0] == 8ULL && arr[1] == 10ULL && arr[2] == 3ULL && arr[3] == 0ULL && arr[4] == 0ULL,
+        "msvcp140 _MP_Mul 64x64->128 limbs");
+  mp_add(arr, 5ULL);
+  check(arr[0] == 13ULL && arr[1] == 10ULL && arr[2] == 3ULL, "msvcp140 _MP_Add carry");
+  mp_rem(arr, 1000000007ULL);
+  const unsigned __int128 exact =
+      (static_cast<unsigned __int128>(0x100000002ULL) * 0x300000004ULL + 5ULL) % 1000000007ULL;
+  check(mp_get(arr) == static_cast<u64>(exact), "msvcp140 _MP_Rem + _MP_Get exact 128-bit mod");
+
+  // _Xlength_error throw path (PE64)
+  auto xlen = resolve_fn<void(TRT_GUEST_ABI*)(const char*)>(
+      "msvcp140.dll", "?_Xlength_error@std@@YAXPEBD@Z");
+  std::vector<std::string> xl_logs;
+  g_capture_logs = &xl_logs;
+  if (xlen) xlen("vec_overflow");
+  g_capture_logs = nullptr;
+  bool saw_xlen = false, saw_cxx = false;
+  for (const auto& l : xl_logs) {
+    if (l.find("_Xlength_error(vec_overflow)") != std::string::npos) saw_xlen = true;
+    if (l.find("_CxxThrowException") != std::string::npos) saw_cxx = true;
+  }
+  check(saw_xlen && saw_cxx, "msvcp140 PE64 _Xlength_error logs and routes through _CxxThrowException");
+
+  // ---- 3. PE32 trap lane (x86_special_msvcp140) ----
+  x86_guest_heap_reset();
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  check(x86_mem_commit(&ctx, 0x00010000u, 0x40000u) == 0, "msvcp140 PE32 commit guest");
+  ctx.seh_sentinel = 0x00010FF0u;
+  x86_mem_write8(&ctx, ctx.seh_sentinel, 0xF4u); // HLT
+  ctx.regs.esp = 0x0003F000u;
+  ctx.regs.eip = 0xF0000020u;
+  ctx.regs.fs_base = 0x00030000u;
+  x86_mem_write32(&ctx, ctx.regs.fs_base, 0xFFFFFFFFu);
+  ctx.running = 1;
+
+  auto x86_thiscall = [&](const char* sym, uint32_t self_va, const uint32_t* a, int n) -> uint32_t {
+    int on = 0, oc = 0;
+    ctx.regs.ecx = self_va;
+    ctx.regs.esp = 0x0003F000u;
+    x86_mem_write32(&ctx, ctx.regs.esp, 0x00010500u);
+    for (int i = 0; i < n; ++i)
+      x86_mem_write32(&ctx, ctx.regs.esp + 4u + static_cast<uint32_t>(i * 4), a[i]);
+    return x86_dispatch_import(&ctx, -1, "msvcp140.dll", sym, &on, &oc);
+  };
+
+  const uint32_t g_sb = 0x00020000u;
+  const uint32_t g_wbuf = 0x00020200u;
+  const uint32_t g_rbuf = 0x00020300u;
+  const uint32_t g_os = 0x00020400u;
+  const uint32_t g_is = 0x00020500u;
+  const uint32_t g_iostr = 0x00020600u;
+  const uint32_t g_fpos = 0x00020700u;
+  const uint32_t g_smanip = 0x00020740u;
+
+  check(x86_thiscall("??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAE@XZ", g_sb, nullptr, 0) == g_sb,
+        "msvcp140 PE32 sb ctor");
+  const uint32_t g_sb_vtbl = x86_mem_read32(&ctx, g_sb);
+  const uint32_t g_sb_loc = x86_mem_read32(&ctx, g_sb + 52u);
+  check(g_sb_vtbl >= 0x20000000u && g_sb_loc >= 0x20000000u &&
+            trt_pe32_is_trap(x86_mem_read32(&ctx, g_sb_vtbl + 4u)),
+        "msvcp140 PE32 sb ctor synthesizes guest vtable with trap VAs and guest locale");
+
+  // setp + sputc + sputn (64-bit EDX:EAX return)
+  {
+    uint32_t a[3] = {g_wbuf, g_wbuf, g_wbuf + 48u};
+    x86_thiscall("?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD00@Z", g_sb, a, 3);
+  }
+  {
+    uint32_t c = 'X';
+    check(x86_thiscall("?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHD@Z", g_sb, &c, 1) == 'X',
+          "msvcp140 PE32 sputc");
+  }
+  {
+    memcpy(ctx.mem.base + g_wbuf + 32u, "YZ", 3);
+    uint32_t a[3] = {g_wbuf + 32u, 2u, 0u};
+    uint32_t lo = x86_thiscall("?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAE_JPBD_J@Z", g_sb, a, 3);
+    check(lo == 2u && ctx.regs.edx == 0u && memcmp(ctx.mem.base + g_wbuf, "XYZ", 3) == 0,
+          "msvcp140 PE32 sputn writes guest buffer and returns EDX:EAX=2");
+  }
+
+  // basic_iostream ctor on PE32: verify base2 at +16 and shared basic_ios at +32
+  {
+    uint32_t a[2] = {g_sb, 1u};
+    check(x86_thiscall("??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
+                       g_iostr, a, 2) == g_iostr,
+          "msvcp140 PE32 basic_iostream ctor");
+    const uint32_t vb1 = x86_mem_read32(&ctx, g_iostr);
+    const uint32_t vb2 = x86_mem_read32(&ctx, g_iostr + 16u);
+    check(vb1 && vb2 && x86_mem_read32(&ctx, vb1 + 4u) == 32u &&
+              x86_mem_read32(&ctx, vb2 + 4u) == 16u,
+          "msvcp140 PE32 basic_iostream vbtable1(+32) & vbtable2(+16) share basic_ios");
+  }
+
+  // basic_ostream ctor + write + operator<<(double) + setprecision
+  {
+    uint32_t a[3] = {g_sb, 0u, 1u};
+    x86_thiscall("??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+                 g_os, a, 3);
+    uint32_t sp_args[3] = {g_smanip, 4u, 0u};
+    x86_thiscall("?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z", 0u, sp_args, 3);
+    const uint32_t pfun_trap = x86_mem_read32(&ctx, g_smanip);
+    check(trt_pe32_is_trap(pfun_trap) && x86_mem_read32(&ctx, g_smanip + 8u) == 4u,
+          "msvcp140 PE32 setprecision writes trap pfun and 64-bit prec");
+    uint32_t ap[3] = {g_os + 8u, 4u, 0u};
+    x86_thiscall("__tiramisu_setprecision_apply", 0u, ap, 3);
+    check(x86_mem_read32(&ctx, g_os + 8u + 24u) == 4u,
+          "msvcp140 PE32 setprecision apply sets ios_base::prec=4");
+
+    uint32_t p_args[3] = {g_wbuf, g_wbuf, g_wbuf + 48u};
+    x86_thiscall("?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD00@Z", g_sb, p_args, 3);
+    memset(ctx.mem.base + g_wbuf, 0, 48);
+    double dv = 1.5;
+    uint64_t dbits = 0;
+    memcpy(&dbits, &dv, 8);
+    uint32_t da[2] = {static_cast<uint32_t>(dbits), static_cast<uint32_t>(dbits >> 32)};
+    x86_thiscall("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@N@Z", g_os, da, 2);
+    check(strcmp(reinterpret_cast<const char*>(ctx.mem.base + g_wbuf), "1.5") == 0,
+          "msvcp140 PE32 basic_ostream::operator<<(double) formats 1.5");
+  }
+
+  // basic_istream ctor + read + seekg (fails on base streambuf) + tellg
+  {
+    memcpy(ctx.mem.base + g_rbuf, "pe32data", 8);
+    uint32_t ga[3] = {g_rbuf, g_rbuf, g_rbuf + 8u};
+    x86_thiscall("?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD00@Z", g_sb, ga, 3);
+    uint32_t ia[3] = {g_sb, 0u, 1u};
+    x86_thiscall("??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+                 g_is, ia, 3);
+    const uint32_t g_dst = 0x00020800u;
+    uint32_t ra[3] = {g_dst, 4u, 0u};
+    x86_thiscall("?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV12@PAD_J@Z", g_is, ra, 3);
+    check(memcmp(ctx.mem.base + g_dst, "pe32", 4) == 0 &&
+              x86_mem_read32(&ctx, g_is + 8u) == 4u,
+          "msvcp140 PE32 istream read populates guest buffer and _Chcount at +8");
+    x86_thiscall("?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@U_Mbstatet@@@2@XZ",
+                 g_is, &g_fpos, 1);
+    check(x86_mem_read32(&ctx, g_fpos) == 0xFFFFFFFFu,
+          "msvcp140 PE32 istream tellg on base streambuf yields invalid fpos");
+  }
+
+  // PE32 vector-deleting dtor (??_E) must destroy the basic_ios subobject at
+  // +24. Poison fmtflags (basic_ios+20) so a wrong-offset dtor frees it.
+  {
+    x86_mem_write32(&ctx, g_is + 24u + 20u, 0x1234u);
+    x86_mem_write32(&ctx, g_is + 24u + 32u, 0xDEADu);
+    x86_mem_write32(&ctx, g_is + 24u + 36u, 0xBEEFu);
+    uint32_t vd_args[1] = {0u};
+    check(x86_thiscall("??_E?$basic_istream@DU?$char_traits@D@std@@@std@@UAEPAXI@Z",
+                       g_is, vd_args, 1) == g_is,
+          "msvcp140 PE32 ??_E istream flags=0");
+    check(x86_mem_read32(&ctx, g_is + 24u + 20u) == 0x1234u &&
+              x86_mem_read32(&ctx, g_is + 8u) == 4u,
+          "msvcp140 PE32 ??_E istream destroys basic_ios at +24, leaves _Chcount alone");
+  }
+
+  // PE32 codecvt in/out
+  {
+    const uint32_t st_va = 0x00020820u, fn_va = 0x00020830u, tn_va = 0x00020834u;
+    uint32_t ca[7] = {st_va, g_rbuf, g_rbuf + 4u, fn_va, g_wbuf, g_wbuf + 4u, tn_va};
+    check(x86_thiscall("?in@?$codecvt@DDU_Mbstatet@@@std@@QBEHAAU_Mbstatet@@PBD1AAPBDPAD3AAPAD@Z",
+                       0u, ca, 7) == 3u &&
+              x86_mem_read32(&ctx, fn_va) == g_rbuf && x86_mem_read32(&ctx, tn_va) == g_wbuf,
+          "msvcp140 PE32 codecvt::in");
+    check(x86_thiscall("?out@?$codecvt@DDU_Mbstatet@@@std@@QBEHAAU_Mbstatet@@PBD1AAPBDPAD3AAPAD@Z",
+                       0u, ca, 7) == 3u &&
+              x86_mem_read32(&ctx, fn_va) == g_rbuf && x86_mem_read32(&ctx, tn_va) == g_wbuf,
+          "msvcp140 PE32 codecvt::out");
+  }
+
+  // PE32 custom streambuf override invoked via guest x86 code
+  {
+    const uint32_t g_code = 0x00012000u;
+    // mov eax, 0x4B ('K'); ret 4
+    const uint8_t ov_code[8] = {0xB8, 0x4B, 0x00, 0x00, 0x00, 0xC2, 0x04, 0x00};
+    memcpy(ctx.mem.base + g_code, ov_code, sizeof(ov_code));
+    const uint32_t g_cvtbl = 0x00020900u;
+    memcpy(ctx.mem.base + g_cvtbl, ctx.mem.base + g_sb_vtbl, 15u * 4u);
+    x86_mem_write32(&ctx, g_cvtbl + 3u * 4u, g_code); // override slot 3 (overflow)
+    x86_mem_write32(&ctx, g_sb, g_cvtbl);
+    uint32_t empty_p[3] = {g_wbuf, g_wbuf, g_wbuf};
+    x86_thiscall("?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD00@Z", g_sb, empty_p, 3);
+    uint32_t ch = 'Z';
+    check(x86_thiscall("?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHD@Z", g_sb, &ch, 1) == 0x4Bu,
+          "msvcp140 PE32 sputc dispatches overflow through guest x86 vtable override");
+  }
+
+  // PE32 _Xlength_error raises 0xE06D7363 via x86_raise_guest_or_halt
+  {
+    const uint32_t g_msg = 0x00020980u;
+    memcpy(ctx.mem.base + g_msg, "pe32_len", 9);
+    ctx.running = 1;
+    ctx.execution = X86_EXEC_OK;
+    x86_thiscall("?_Xlength_error@std@@YAXPBD@Z", 0u, &g_msg, 1);
+    check(ctx.running == 0 && ctx.execution == X86_EXEC_GUEST_ERROR,
+          "msvcp140 PE32 _Xlength_error raises unhandled 0xE06D7363 and stops guest");
+  }
+
+  x86_guest_heap_reset();
+  x86_mem_free(&ctx);
+}
+
 static u64 rd64_raw(const u8* p) {
   u64 v = 0;
   memcpy(&v, p, sizeof(v));
@@ -2542,6 +3052,7 @@ int main(int argc, char** argv) {
   test_game_api_resolutions();
   test_geometry_dash_crt();
   test_wineport_crt();
+  test_wineport_msvcp140();
   test_d3dx10_matrix_math();
   test_delay_import_handle_binding(&be);
   test_forwarded_ordinal_export(&be);

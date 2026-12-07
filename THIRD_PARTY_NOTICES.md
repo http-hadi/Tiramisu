@@ -112,14 +112,17 @@ THE SOFTWARE.
 
 ## Wine (LGPL-2.1)
 
-Source: https://github.com/wine-mirror/wine (`dlls/msvcrt`, commit 42c95e676ec8,
-Release 12.0-rc1, 2026-12-04)
+Source: https://github.com/wine-mirror/wine (`dlls/msvcrt`, `dlls/msvcp90`,
+`dlls/msvcp140`, commit 42c95e676ec8, Release 12.0-rc1, 2026-12-04)
 License: GNU Lesser General Public License, version 2.1
 
 Portions of the C-runtime implementation in `src/trt/trt_crt_core.inc` and
 `src/trt/x86_crt_fileio.inc` (file IO, time, formatted IO, errno, exception
-filter, `__p__*` accessors) are adapted from Wine's `dlls/msvcrt`
-implementation, pinned to wine-mirror commit `42c95e676ec8`.
+filter, `__p__*` accessors) and the MSVCP140 iostream/locale/exception core in
+`src/trt/trt_msvcp140_core.inc` and `src/trt/x86_msvcp140.inc`
+(`dlls/msvcp90/{ios.c,locale.c,exception.c,msvcp90.h}` built with
+`_MSVCP_VER=140`) are adapted from Wine's implementation, pinned to
+wine-mirror commit `42c95e676ec8`.
 
 Wine is free software; you can redistribute it and/or modify it under the
 terms of the GNU Lesser General Public License as published by the Free

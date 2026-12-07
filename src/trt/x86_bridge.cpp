@@ -2310,6 +2310,27 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"msvcp140","_Thrd_yield",0},{"msvcp140","_Thrd_sleep",1},
         {"msvcp140","_Thrd_id",0},{"msvcp140","_Thrd_hardware_concurrency",0},
         {"msvcp140","_Xtime_get_ticks",0},
+        {"msvcp140","__tiramisu_setprecision_apply",3},
+        {"msvcp140","??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",2},
+        {"msvcp140","??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z",2},
+        {"msvcp140","??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",3},
+        {"msvcp140","??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N1@Z",4},
+        {"msvcp140","??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z",2},
+        {"msvcp140","??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",2},
+        {"msvcp140","??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",3},
+        {"msvcp140","??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z",2},
+        {"msvcp140","??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",2},
+        {"msvcp140","??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@P6AAAVios_base@1@AAV21@@Z@Z",1},
+        {"msvcp140","?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2@_JHH@Z",5},
+        {"msvcp140","?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2@V32@H@Z",8},
+        {"msvcp140","??_E?$basic_streambuf@DU?$char_traits@D@std@@@std@@UAEPAXI@Z",1},
+        {"msvcp140","??_E?$basic_ios@DU?$char_traits@D@std@@@std@@UAEPAXI@Z",1},
+        {"msvcp140","??_E?$basic_istream@DU?$char_traits@D@std@@@std@@UAEPAXI@Z",1},
+        {"msvcp140","??_E?$basic_ostream@DU?$char_traits@D@std@@@std@@UAEPAXI@Z",1},
+        {"msvcp140","??_E?$basic_iostream@DU?$char_traits@D@std@@@std@@UAEPAXI@Z",1},
+        {"msvcp140","?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHH@Z",1},
+        {"msvcp140","?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE_JXZ",0},
+        {"msvcp140","?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHXZ",0},
         // kernel32 / kernelbase handle-taking & AppPolicy exports
         {"kernel32","SetDllDirectoryA",1},{"kernel32","SetDllDirectoryW",1},
         {"kernel32","CreateThreadpoolIo",4},{"kernel32","StartThreadpoolIo",1},
@@ -2559,7 +2580,8 @@ static int lookup_cdecl(const char* module, const char* symbol) {
     if (module_is_cdecl(module)) return 1;
     if (module && strncasecmp(module, "msvcp", 5) == 0 && symbol &&
         (strncmp(symbol, "_Mtx_", 5) == 0 || strncmp(symbol, "_Cnd_", 5) == 0 ||
-         strncmp(symbol, "_Thrd_", 6) == 0 || strcmp(symbol, "_Xtime_get_ticks") == 0)) {
+         strncmp(symbol, "_Thrd_", 6) == 0 || strcmp(symbol, "_Xtime_get_ticks") == 0 ||
+         strcmp(symbol, "__tiramisu_setprecision_apply") == 0)) {
         return 1;
     }
     if (mod_eq(module, "msvcrt") && (sym_eq(symbol, "_telli64") ||
@@ -3930,6 +3952,18 @@ struct x86_crt_state {
     uint32_t sys_nerr_va = 0;
     uint32_t iob_va = 0;
     uint32_t locale_va = 0;
+    // Wine-port module 2 (msvcp140 PE32 synthesized vtables/vbtables & traps)
+    uint32_t msvcp_vtable_sb = 0;
+    uint32_t msvcp_vtable_ios = 0;
+    uint32_t msvcp_vtable_istream = 0;
+    uint32_t msvcp_vtable_ostream = 0;
+    uint32_t msvcp_vtable_iostream = 0;
+    uint32_t msvcp_vbtable_istream = 0;
+    uint32_t msvcp_vbtable_ostream = 0;
+    uint32_t msvcp_vbtable_iostream1 = 0;
+    uint32_t msvcp_vbtable_iostream2 = 0;
+    uint32_t msvcp_sb_traps[15] = {0};
+    uint32_t msvcp_setprec_trap = 0;
 
 
     std::vector<uint32_t> atexit_fns;
@@ -4971,48 +5005,6 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
 
     if (is_msvcp || is_vcrt || symbol[0] == '?') {
         if (sym_eq(symbol, "?uncaught_exception@std@@YA_NXZ")) { *out = 0; return 1; }
-        if (strncmp(symbol, "?setprecision@std@@", 19) == 0 && args[0] &&
-            x86_span_mapped(ctx, args[0], 12)) {
-            x86_mem_write32(ctx, args[0], 0);
-            x86_mem_write32(ctx, args[0] + 4u, args[1]);
-            x86_mem_write32(ctx, args[0] + 8u, args[2]);
-            *out = args[0];
-            return 1;
-        }
-        if (strstr(symbol, "basic_streambuf") && (strstr(symbol, "?uflow@") || strstr(symbol, "?pbackfail@"))) {
-            *out = (uint32_t)-1;
-            return 1;
-        }
-        if (strstr(symbol, "basic_streambuf") && strstr(symbol, "?sputc@")) {
-            *out = args[0] & 0xFFu;
-            return 1;
-        }
-        if (strstr(symbol, "basic_streambuf") && strstr(symbol, "?sputn@")) {
-            ctx->regs.edx = args[2];
-            *out = args[1];
-            return 1;
-        }
-        if ((strstr(symbol, "fpos") && strstr(symbol, "?seek")) || strstr(symbol, "?tellg@")) {
-            if (args[0] && x86_span_mapped(ctx, args[0], 24)) {
-                memset(ctx->mem.base + args[0], 0, 24);
-                x86_mem_write32(ctx, args[0], (uint32_t)-1);
-                x86_mem_write32(ctx, args[0] + 4u, (uint32_t)-1);
-            }
-            *out = args[0];
-            return 1;
-        }
-        if (strstr(symbol, "codecvt") && (strstr(symbol, "?in@") || strstr(symbol, "?out@"))) {
-            if (args[3] && x86_span_mapped(ctx, args[3], 4)) x86_mem_write32(ctx, args[3], args[1]);
-            if (args[6] && x86_span_mapped(ctx, args[6], 4)) x86_mem_write32(ctx, args[6], args[4]);
-            *out = 3u; // std::codecvt_base::noconv
-            return 1;
-        }
-        if (strstr(symbol, "??0?$basic_") || strstr(symbol, "??6?$basic_ostream") ||
-            strstr(symbol, "?write@") || strstr(symbol, "?flush@") ||
-            strstr(symbol, "?read@") || strstr(symbol, "?seekg@")) {
-            *out = ctx->regs.ecx;
-            return 1;
-        }
         *out = 0;
         return 1;
     }
@@ -5160,6 +5152,7 @@ static int x86_special_shlwapi_and_cef(x86_context* ctx, const char* module,
 
 // Per-thread state the guest expects to be local, not host-global.
 #include "x86_crt_fileio.inc"
+#include "x86_msvcp140.inc"
 
 static int special_import(x86_context* ctx, const char* module, const char* symbol,
                           const uint32_t* args, uint32_t* out) {
@@ -5168,6 +5161,7 @@ static int special_import(x86_context* ctx, const char* module, const char* symb
     if (x86_create_process(ctx, module, symbol, args, out)) return 1;
     if (x86_guest_string_copy(ctx, module, symbol, args, out)) return 1;
     if (x86_pe32_runtime(ctx, module, symbol, args, out)) return 1;
+    if (x86_special_msvcp140(ctx, module, symbol, args, out)) return 1;
     if (x86_special_crt_cpp_and_seh(ctx, module, symbol, args, out)) return 1;
     if (x86_special_crt_fileio(ctx, module, symbol, args, out)) return 1;
     if (x86_special_shlwapi_and_cef(ctx, module, symbol, args, out)) return 1;

@@ -3376,51 +3376,738 @@ extern "C" int trt_bridge_register_vcruntime_fallback(void) {
   return 0;
 }
 
-static void* TRT_GUEST_ABI msvcp_ctor_dtor_this(void* self) {
+// Shared Wine-ported msvcp140 iostream/locale/MP core (Wine dlls/msvcp90 @ 42c95e676ec8).
+#include "trt_msvcp140_core.inc"
+
+namespace {
+
+// PE64 host memory accessors & budgeted allocator for trt_msvcp140_env.
+u64 pe64_read_ptr(void*, u64 va) {
+  if (!va) return 0;
+  u64 v = 0;
+  memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(va)), sizeof(v));
+  return v;
+}
+void pe64_write_ptr(void*, u64 va, u64 val) {
+  if (!va) return;
+  memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), &val, sizeof(val));
+}
+i32 pe64_read_i32(void*, u64 va) {
+  if (!va) return 0;
+  i32 v = 0;
+  memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(va)), sizeof(v));
+  return v;
+}
+void pe64_write_i32(void*, u64 va, i32 val) {
+  if (!va) return;
+  memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), &val, sizeof(val));
+}
+i64 pe64_read_i64(void*, u64 va) {
+  if (!va) return 0;
+  i64 v = 0;
+  memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(va)), sizeof(v));
+  return v;
+}
+void pe64_write_i64(void*, u64 va, i64 val) {
+  if (!va) return;
+  memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), &val, sizeof(val));
+}
+u8 pe64_read_u8(void*, u64 va) {
+  if (!va) return 0;
+  return *reinterpret_cast<const u8*>(static_cast<uintptr_t>(va));
+}
+void pe64_write_u8(void*, u64 va, u8 val) {
+  if (!va) return;
+  *reinterpret_cast<u8*>(static_cast<uintptr_t>(va)) = val;
+}
+void* pe64_host_ptr(void*, u64 va, size_t) {
+  return va ? reinterpret_cast<void*>(static_cast<uintptr_t>(va)) : nullptr;
+}
+u64 pe64_alloc(void*, size_t bytes) {
+  void* p = crt_malloc(bytes ? static_cast<u64>(bytes) : 1ULL);
+  if (p && bytes) memset(p, 0, bytes);
+  return static_cast<u64>(reinterpret_cast<uintptr_t>(p));
+}
+void pe64_free(void*, u64 va) {
+  if (va) crt_free(reinterpret_cast<void*>(static_cast<uintptr_t>(va)));
+}
+
+// Host recursive mutex table keyed by guest streambuf VA (PE64 has no _Mtx_* in
+// k_msvcp140_fns; PE32 shares x86_crt_state::guest_mtx used by _Mtx_*).
+std::mutex g_pe64_msvcp_mtx_guard;
+std::unordered_map<u64, std::shared_ptr<std::recursive_mutex>> g_pe64_msvcp_mtx;
+
+void pe64_mtx_lock(void*, u64 key_va) {
+  if (!key_va) return;
+  std::shared_ptr<std::recursive_mutex> m;
+  {
+    std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
+    auto& sp = g_pe64_msvcp_mtx[key_va];
+    if (!sp) sp = std::make_shared<std::recursive_mutex>();
+    m = sp;
+  }
+  m->lock();
+}
+void pe64_mtx_unlock(void*, u64 key_va) {
+  if (!key_va) return;
+  std::shared_ptr<std::recursive_mutex> m;
+  {
+    std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
+    auto it = g_pe64_msvcp_mtx.find(key_va);
+    if (it == g_pe64_msvcp_mtx.end()) return;
+    m = it->second;
+  }
+  m->unlock();
+}
+void pe64_mtx_destroy(void*, u64 key_va) {
+  if (!key_va) return;
+  std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
+  g_pe64_msvcp_mtx.erase(key_va);
+}
+
+// Minimal MSVC std::exception-compatible payload + ThrowInfo for _CxxThrowException.
+struct pe64_std_exception_obj {
+  const void* vtable;
+  const char* what;
+  u8 do_free;
+  u8 pad[7];
+};
+struct pe64_cxx_throw_info {
+  u32 attributes;
+  i32 pmfn_unwind;
+  i32 pforward_compat;
+  i32 pcatchable_type_array;
+};
+
+void pe64_throw_cxx(const char* msg, bool reraise) {
+  typedef void(TRT_GUEST_ABI * pfn_cxx_throw)(void*, const void*);
+  void* resolved = trt_resolve_module(nullptr, "vcruntime140.dll", "_CxxThrowException", 0);
+  pfn_cxx_throw throw_fn = resolved ? reinterpret_cast<pfn_cxx_throw>(resolved)
+                                    : &crt__CxxThrowException;
+  if (reraise) {
+    throw_fn(nullptr, nullptr);
+    return;
+  }
+  static const pe64_cxx_throw_info k_empty_throw_info = {0, 0, 0, 0};
+  pe64_std_exception_obj exc{};
+  exc.what = msg ? msg : "";
+  exc.do_free = 0;
+  throw_fn(&exc, &k_empty_throw_info);
+}
+
+void pe64_throw_failure(void*, const char* msg, bool reraise) {
+  char buf[256];
+  snprintf(buf, sizeof(buf), "msvcp140: ios_base::failure(%s)",
+           reraise ? "reraise" : (msg ? msg : ""));
+  trt_core_log(buf);
+  pe64_throw_cxx(msg, reraise);
+}
+
+void pe64_call_ios_pfunc(void*, u64 fn_va, u64 ios_base_va) {
+  if (!fn_va || !ios_base_va) return;
+  typedef void*(TRT_GUEST_ABI * pfn_ios_manip)(void*);
+  reinterpret_cast<pfn_ios_manip>(static_cast<uintptr_t>(fn_va))(
+      reinterpret_cast<void*>(static_cast<uintptr_t>(ios_base_va)));
+}
+
+// Forward declarations for vtable synthesis and vcall dispatch.
+trt_msvcp140_env make_pe64_msvcp_env();
+extern const void* const g_pe64_vtable_sb[15];
+extern const void* const g_pe64_vtable_ios[1];
+extern const void* const g_pe64_vtable_istream[1];
+extern const void* const g_pe64_vtable_ostream[1];
+extern const void* const g_pe64_vtable_iostream[1];
+
+// Virtual-base displacement tables (Wine dlls/msvcp90/ios.c:408-450 @ _MSVCP_VER=140).
+const i32 g_pe64_vbtable_istream[2] = {0, 24};
+const i32 g_pe64_vbtable_ostream[2] = {0, 16};
+const i32 g_pe64_vbtable_iostream1[2] = {0, 32};
+const i32 g_pe64_vbtable_iostream2[2] = {0, 16};
+
+u64 pe64_sb_override_slot(u64 sb_va, size_t slot_idx) {
+  if (!sb_va) return 0;
+  const u64 vptr = pe64_read_ptr(nullptr, sb_va);
+  if (!vptr || vptr == reinterpret_cast<uintptr_t>(g_pe64_vtable_sb)) return 0;
+  const u64 slot_va = pe64_read_ptr(nullptr, vptr + slot_idx * sizeof(void*));
+  if (!slot_va || slot_va == reinterpret_cast<uintptr_t>(g_pe64_vtable_sb[slot_idx]))
+    return 0;
+  return slot_va;
+}
+
+void pe64_vcall_sb_lock(void*, u64 sb_va) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 1)) {
+    reinterpret_cast<void(TRT_GUEST_ABI*)(u64)>(static_cast<uintptr_t>(fn))(sb_va);
+    return;
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_lock(&env, sb_va);
+}
+void pe64_vcall_sb_unlock(void*, u64 sb_va) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 2)) {
+    reinterpret_cast<void(TRT_GUEST_ABI*)(u64)>(static_cast<uintptr_t>(fn))(sb_va);
+    return;
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_unlock(&env, sb_va);
+}
+i32 pe64_vcall_sb_overflow(void*, u64 sb_va, i32 ch) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 3)) {
+    return reinterpret_cast<i32(TRT_GUEST_ABI*)(u64, i32)>(static_cast<uintptr_t>(fn))(sb_va, ch);
+  }
+  return -1;
+}
+i32 pe64_vcall_sb_pbackfail(void*, u64 sb_va, i32 ch) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 4)) {
+    return reinterpret_cast<i32(TRT_GUEST_ABI*)(u64, i32)>(static_cast<uintptr_t>(fn))(sb_va, ch);
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_pbackfail(&env, sb_va, ch);
+}
+i64 pe64_vcall_sb_showmanyc(void*, u64 sb_va) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 5)) {
+    return reinterpret_cast<i64(TRT_GUEST_ABI*)(u64)>(static_cast<uintptr_t>(fn))(sb_va);
+  }
+  return 0;
+}
+i32 pe64_vcall_sb_underflow(void*, u64 sb_va) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 6)) {
+    return reinterpret_cast<i32(TRT_GUEST_ABI*)(u64)>(static_cast<uintptr_t>(fn))(sb_va);
+  }
+  return -1;
+}
+i32 pe64_vcall_sb_uflow(void*, u64 sb_va) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 7)) {
+    return reinterpret_cast<i32(TRT_GUEST_ABI*)(u64)>(static_cast<uintptr_t>(fn))(sb_va);
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_uflow(&env, sb_va);
+}
+i64 pe64_vcall_sb_xsgetn(void*, u64 sb_va, u64 dst_va, i64 count) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 8)) {
+    return reinterpret_cast<i64(TRT_GUEST_ABI*)(u64, u64, i64)>(static_cast<uintptr_t>(fn))(
+        sb_va, dst_va, count);
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_xsgetn(&env, sb_va, dst_va, count);
+}
+i64 pe64_vcall_sb_xsputn(void*, u64 sb_va, u64 src_va, i64 count) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 9)) {
+    return reinterpret_cast<i64(TRT_GUEST_ABI*)(u64, u64, i64)>(static_cast<uintptr_t>(fn))(
+        sb_va, src_va, count);
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_xsputn(&env, sb_va, src_va, count);
+}
+u64 pe64_vcall_sb_seekoff(void*, u64 sb_va, u64 ret_va, i64 off, i32 way, i32 mode) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 10)) {
+    return reinterpret_cast<u64(TRT_GUEST_ABI*)(u64, u64, i64, i32, i32)>(
+        static_cast<uintptr_t>(fn))(sb_va, ret_va, off, way, mode);
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_seekoff(&env, sb_va, ret_va, off, way, mode);
+}
+u64 pe64_vcall_sb_seekpos(void*, u64 sb_va, u64 ret_va, u64 pos_va, i32 mode) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 11)) {
+    return reinterpret_cast<u64(TRT_GUEST_ABI*)(u64, u64, u64, i32)>(
+        static_cast<uintptr_t>(fn))(sb_va, ret_va, pos_va, mode);
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_seekpos(&env, sb_va, ret_va, pos_va, mode);
+}
+u64 pe64_vcall_sb_setbuf(void*, u64 sb_va, u64 buf_va, i64 count) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 12)) {
+    return reinterpret_cast<u64(TRT_GUEST_ABI*)(u64, u64, i64)>(static_cast<uintptr_t>(fn))(
+        sb_va, buf_va, count);
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_setbuf(&env, sb_va, buf_va, count);
+}
+i32 pe64_vcall_sb_sync(void*, u64 sb_va) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 13)) {
+    return reinterpret_cast<i32(TRT_GUEST_ABI*)(u64)>(static_cast<uintptr_t>(fn))(sb_va);
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_sync(&env, sb_va);
+}
+void pe64_vcall_sb_imbue(void*, u64 sb_va, u64 loc_va) {
+  if (const u64 fn = pe64_sb_override_slot(sb_va, 14)) {
+    reinterpret_cast<void(TRT_GUEST_ABI*)(u64, u64)>(static_cast<uintptr_t>(fn))(sb_va, loc_va);
+    return;
+  }
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_imbue(&env, sb_va, loc_va);
+}
+
+trt_msvcp140_env make_pe64_msvcp_env() {
+  trt_msvcp140_env env{};
+  env.user = nullptr;
+  env.is_64 = true;
+  env.ptr_size = 8;
+  env.read_ptr = &pe64_read_ptr;
+  env.write_ptr = &pe64_write_ptr;
+  env.read_i32 = &pe64_read_i32;
+  env.write_i32 = &pe64_write_i32;
+  env.read_i64 = &pe64_read_i64;
+  env.write_i64 = &pe64_write_i64;
+  env.read_u8 = &pe64_read_u8;
+  env.write_u8 = &pe64_write_u8;
+  env.host_ptr = &pe64_host_ptr;
+  env.alloc = &pe64_alloc;
+  env.free_mem = &pe64_free;
+  env.mtx_lock = &pe64_mtx_lock;
+  env.mtx_unlock = &pe64_mtx_unlock;
+  env.mtx_destroy = &pe64_mtx_destroy;
+  env.vcall_sb_lock = &pe64_vcall_sb_lock;
+  env.vcall_sb_unlock = &pe64_vcall_sb_unlock;
+  env.vcall_sb_overflow = &pe64_vcall_sb_overflow;
+  env.vcall_sb_pbackfail = &pe64_vcall_sb_pbackfail;
+  env.vcall_sb_showmanyc = &pe64_vcall_sb_showmanyc;
+  env.vcall_sb_underflow = &pe64_vcall_sb_underflow;
+  env.vcall_sb_uflow = &pe64_vcall_sb_uflow;
+  env.vcall_sb_xsgetn = &pe64_vcall_sb_xsgetn;
+  env.vcall_sb_xsputn = &pe64_vcall_sb_xsputn;
+  env.vcall_sb_seekoff = &pe64_vcall_sb_seekoff;
+  env.vcall_sb_seekpos = &pe64_vcall_sb_seekpos;
+  env.vcall_sb_setbuf = &pe64_vcall_sb_setbuf;
+  env.vcall_sb_sync = &pe64_vcall_sb_sync;
+  env.vcall_sb_imbue = &pe64_vcall_sb_imbue;
+  env.call_ios_pfunc = &pe64_call_ios_pfunc;
+  env.throw_failure = &pe64_throw_failure;
+  env.vtable_sb = reinterpret_cast<uintptr_t>(g_pe64_vtable_sb);
+  env.vtable_ios = reinterpret_cast<uintptr_t>(g_pe64_vtable_ios);
+  env.vtable_istream = reinterpret_cast<uintptr_t>(g_pe64_vtable_istream);
+  env.vtable_ostream = reinterpret_cast<uintptr_t>(g_pe64_vtable_ostream);
+  env.vtable_iostream = reinterpret_cast<uintptr_t>(g_pe64_vtable_iostream);
+  env.vbtable_istream = reinterpret_cast<uintptr_t>(g_pe64_vbtable_istream);
+  env.vbtable_ostream = reinterpret_cast<uintptr_t>(g_pe64_vbtable_ostream);
+  env.vbtable_iostream1 = reinterpret_cast<uintptr_t>(g_pe64_vbtable_iostream1);
+  env.vbtable_iostream2 = reinterpret_cast<uintptr_t>(g_pe64_vbtable_iostream2);
+  return env;
+}
+
+inline u64 as_va(const void* p) { return static_cast<u64>(reinterpret_cast<uintptr_t>(p)); }
+inline void* as_ptr(u64 va) { return reinterpret_cast<void*>(static_cast<uintptr_t>(va)); }
+
+}  // namespace
+
+// ---- PE64 msvcp140 TRT_GUEST_ABI adapters (exported via k_msvcp140_fns) ----
+static void* TRT_GUEST_ABI msvcp_sb_ctor(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_streambuf_ctor(&env, as_va(self)));
+}
+static void* TRT_GUEST_ABI msvcp_sb_dtor(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_dtor(&env, as_va(self));
+  return self;
+}
+static void* TRT_GUEST_ABI msvcp_sb_vector_dtor(void* self, u32 flags) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_dtor(&env, as_va(self));
+  if (flags & 1u) crt_free(self);
+  return self;
+}
+static void TRT_GUEST_ABI msvcp_sb_init_empty(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_init_empty(&env, as_va(self));
+}
+static void TRT_GUEST_ABI msvcp_sb_lock(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_lock(&env, as_va(self));
+}
+static void TRT_GUEST_ABI msvcp_sb_unlock(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_unlock(&env, as_va(self));
+}
+static i32 TRT_GUEST_ABI msvcp_sb_overflow(void*, i32) { return -1; }
+static i32 TRT_GUEST_ABI msvcp_sb_pbackfail(void* self, i32 ch) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_pbackfail(&env, as_va(self), ch);
+}
+static i64 TRT_GUEST_ABI msvcp_sb_showmanyc(void*) { return 0; }
+static i32 TRT_GUEST_ABI msvcp_sb_underflow(void*) { return -1; }
+static i32 TRT_GUEST_ABI msvcp_sb_uflow(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_uflow(&env, as_va(self));
+}
+static i64 TRT_GUEST_ABI msvcp_sb_xsgetn(void* self, char* dst, i64 count) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_xsgetn(&env, as_va(self), as_va(dst), count);
+}
+static i64 TRT_GUEST_ABI msvcp_sb_xsputn(void* self, const char* src, i64 count) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_xsputn(&env, as_va(self), as_va(src), count);
+}
+static void* TRT_GUEST_ABI msvcp_sb_seekoff(void* self, void* ret, i64 off, i32 way, i32 mode) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_streambuf_seekoff(&env, as_va(self), as_va(ret), off, way, mode));
+}
+static void* TRT_GUEST_ABI msvcp_sb_seekpos(void* self, void* ret, const void* pos, i32 mode) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_streambuf_seekpos(&env, as_va(self), as_va(ret), as_va(pos), mode));
+}
+static void* TRT_GUEST_ABI msvcp_sb_setbuf(void* self, char* buf, i64 count) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_streambuf_setbuf(&env, as_va(self), as_va(buf), count));
+}
+static i32 TRT_GUEST_ABI msvcp_sb_sync(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_sync(&env, as_va(self));
+}
+static void TRT_GUEST_ABI msvcp_sb_imbue(void* self, const void* loc) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_imbue(&env, as_va(self), as_va(loc));
+}
+static i32 TRT_GUEST_ABI msvcp_sb_sputc(void* self, char c) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_sputc(&env, as_va(self), static_cast<unsigned char>(c));
+}
+static i64 TRT_GUEST_ABI msvcp_sb_sputn(void* self, const char* s, i64 n) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_streambuf_sputn(&env, as_va(self), as_va(s), n);
+}
+static void TRT_GUEST_ABI msvcp_sb_setg(void* self, char* first, char* next, char* last) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_setg(&env, as_va(self), as_va(first), as_va(next), as_va(last));
+}
+static void TRT_GUEST_ABI msvcp_sb_setp3(void* self, char* first, char* next, char* last) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_setp(&env, as_va(self), as_va(first), as_va(next), as_va(last));
+}
+static void TRT_GUEST_ABI msvcp_sb_setp2(void* self, char* first, char* last) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_streambuf_setp(&env, as_va(self), as_va(first), as_va(first), as_va(last));
+}
+
+// Inline basic_streambuf<char> buffer-pointer accessors (Wine dlls/msvcp90/ios.c).
+static i64 TRT_GUEST_ABI msvcp_sb_gnavail(void* self) {
+  if (!self) return 0;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return sb_gnavail(&env, get_abi_offsets(true), as_va(self));
+}
+static i64 TRT_GUEST_ABI msvcp_sb_pnavail(void* self) {
+  if (!self) return 0;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return sb_pnavail(&env, get_abi_offsets(true), as_va(self));
+}
+static char* TRT_GUEST_ABI msvcp_sb_eback(void* self) {
+  if (!self) return nullptr;
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 p = pe64_read_ptr(nullptr, as_va(self) + off.sb_prbuf);
+  return p ? reinterpret_cast<char*>(static_cast<uintptr_t>(pe64_read_ptr(nullptr, p))) : nullptr;
+}
+static char* TRT_GUEST_ABI msvcp_sb_gptr(void* self) {
+  if (!self) return nullptr;
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 p = pe64_read_ptr(nullptr, as_va(self) + off.sb_prpos);
+  return p ? reinterpret_cast<char*>(static_cast<uintptr_t>(pe64_read_ptr(nullptr, p))) : nullptr;
+}
+static char* TRT_GUEST_ABI msvcp_sb_egptr(void* self) {
+  if (!self) return nullptr;
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 prpos = pe64_read_ptr(nullptr, as_va(self) + off.sb_prpos);
+  const u64 prsize = pe64_read_ptr(nullptr, as_va(self) + off.sb_prsize);
+  if (!prpos) return nullptr;
+  const u64 cur = pe64_read_ptr(nullptr, prpos);
+  const i32 cnt = prsize ? pe64_read_i32(nullptr, prsize) : 0;
+  return reinterpret_cast<char*>(static_cast<uintptr_t>(cur + static_cast<i64>(cnt)));
+}
+static char* TRT_GUEST_ABI msvcp_sb_pbase(void* self) {
+  if (!self) return nullptr;
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 p = pe64_read_ptr(nullptr, as_va(self) + off.sb_pwbuf);
+  return p ? reinterpret_cast<char*>(static_cast<uintptr_t>(pe64_read_ptr(nullptr, p))) : nullptr;
+}
+static char* TRT_GUEST_ABI msvcp_sb_pptr(void* self) {
+  if (!self) return nullptr;
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 p = pe64_read_ptr(nullptr, as_va(self) + off.sb_pwpos);
+  return p ? reinterpret_cast<char*>(static_cast<uintptr_t>(pe64_read_ptr(nullptr, p))) : nullptr;
+}
+static char* TRT_GUEST_ABI msvcp_sb_epptr(void* self) {
+  if (!self) return nullptr;
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 pwpos = pe64_read_ptr(nullptr, as_va(self) + off.sb_pwpos);
+  const u64 pwsize = pe64_read_ptr(nullptr, as_va(self) + off.sb_pwsize);
+  if (!pwpos) return nullptr;
+  const u64 cur = pe64_read_ptr(nullptr, pwpos);
+  const i32 cnt = pwsize ? pe64_read_i32(nullptr, pwsize) : 0;
+  return reinterpret_cast<char*>(static_cast<uintptr_t>(cur + static_cast<i64>(cnt)));
+}
+static void TRT_GUEST_ABI msvcp_sb_gbump(void* self, i32 delta) {
+  if (!self) return;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  sb_gbump_inline(&env, get_abi_offsets(true), as_va(self), delta);
+}
+static void TRT_GUEST_ABI msvcp_sb_pbump(void* self, i32 delta) {
+  if (!self) return;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  sb_pbump_inline(&env, get_abi_offsets(true), as_va(self), delta);
+}
+static char* TRT_GUEST_ABI msvcp_sb_gninc(void* self) {
+  if (!self) return nullptr;
+  char* cur = msvcp_sb_gptr(self);
+  msvcp_sb_gbump(self, 1);
+  return cur;
+}
+static char* TRT_GUEST_ABI msvcp_sb_gndec(void* self) {
+  if (!self) return nullptr;
+  msvcp_sb_gbump(self, -1);
+  return msvcp_sb_gptr(self);
+}
+static char* TRT_GUEST_ABI msvcp_sb_pninc(void* self) {
+  if (!self) return nullptr;
+  char* cur = msvcp_sb_pptr(self);
+  msvcp_sb_pbump(self, 1);
+  return cur;
+}
+static i32 TRT_GUEST_ABI msvcp_sb_sgetc(void* self) {
+  if (!self) return -1;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  if (sb_gnavail(&env, off, as_va(self)) > 0) {
+    char* cur = msvcp_sb_gptr(self);
+    return cur ? static_cast<i32>(static_cast<u8>(*cur)) : -1;
+  }
+  return env.vcall_sb_underflow ? env.vcall_sb_underflow(env.user, as_va(self)) : -1;
+}
+static i32 TRT_GUEST_ABI msvcp_sb_sbumpc(void* self) {
+  if (!self) return -1;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  if (sb_gnavail(&env, off, as_va(self)) > 0) {
+    char* cur = msvcp_sb_gptr(self);
+    if (!cur) return -1;
+    const i32 ch = static_cast<i32>(static_cast<u8>(*cur));
+    sb_gbump_inline(&env, off, as_va(self), 1);
+    return ch;
+  }
+  return env.vcall_sb_uflow ? env.vcall_sb_uflow(env.user, as_va(self)) : -1;
+}
+static void* TRT_GUEST_ABI msvcp_sb_getloc(void* self, void* ret) {
+  if (!ret) return nullptr;
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  const u64 loc_va = self ? pe64_read_ptr(nullptr, as_va(self) + off.sb_loc) : 0;
+  if (loc_va) {
+    memcpy(ret, as_ptr(loc_va), off.loc_size);
+  } else {
+    memset(ret, 0, off.loc_size);
+  }
+  return ret;
+}
+
+// basic_ios<char> adapters
+static void* TRT_GUEST_ABI msvcp_basic_ios_ctor(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ios_ctor(&env, as_va(self)));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ios_dtor(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_basic_ios_dtor(&env, as_va(self));
+  return self;
+}
+static void* TRT_GUEST_ABI msvcp_basic_ios_vector_dtor(void* self, u32 flags) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_basic_ios_dtor(&env, as_va(self));
+  if (flags & 1u) crt_free(self);
+  return self;
+}
+static void TRT_GUEST_ABI msvcp_basic_ios_clear(void* self, i32 state, u8 reraise) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_basic_ios_clear(&env, as_va(self), state, reraise != 0);
+}
+static void TRT_GUEST_ABI msvcp_basic_ios_setstate(void* self, i32 state, u8 reraise) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_basic_ios_setstate(&env, as_va(self), state, reraise != 0);
+}
+static void* TRT_GUEST_ABI msvcp_basic_ios_rdbuf(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ios_rdbuf_get(&env, as_va(self)));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ios_tie(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ios_tie_get(&env, as_va(self)));
+}
+static char TRT_GUEST_ABI msvcp_basic_ios_fill(void* self) {
+  if (!self) return ' ';
+  const msvcp140_abi_offsets off = get_abi_offsets(true);
+  return static_cast<char>(pe64_read_u8(nullptr, as_va(self) + off.bios_fillch));
+}
+
+// basic_istream / basic_ostream / basic_iostream adapters
+static void* TRT_GUEST_ABI msvcp_basic_istream_ctor(void* self, void* strbuf, u8 isstd,
+                                                    i32 virt_init) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_istream_ctor(&env, as_va(self), as_va(strbuf), isstd != 0,
+                                                false, virt_init != 0));
+}
+static void* TRT_GUEST_ABI msvcp_basic_istream_ctor_init(void* self, void* strbuf, u8 isstd,
+                                                         u8 noinit, i32 virt_init) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_istream_ctor(&env, as_va(self), as_va(strbuf), isstd != 0,
+                                                noinit != 0, virt_init != 0));
+}
+static void* TRT_GUEST_ABI msvcp_basic_istream_ctor_simple(void* self, void* strbuf,
+                                                           i32 virt_init) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_istream_ctor(&env, as_va(self), as_va(strbuf), false, false,
+                                                virt_init != 0));
+}
+static void* TRT_GUEST_ABI msvcp_basic_istream_read(void* self, char* dst, i64 count) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_istream_read(&env, as_va(self), as_va(dst), count));
+}
+static void* TRT_GUEST_ABI msvcp_basic_istream_seekg(void* self, i64 off, i32 dir) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_istream_seekg(&env, as_va(self), off, dir));
+}
+static void* TRT_GUEST_ABI msvcp_basic_istream_tellg(void* self, void* ret) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_istream_tellg(&env, as_va(self), as_va(ret)));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_ctor(void* self, void* strbuf, u8 isstd,
+                                                    i32 virt_init) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ostream_ctor(&env, as_va(self), as_va(strbuf), isstd != 0,
+                                                virt_init != 0));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_ctor_simple(void* self, void* strbuf,
+                                                           i32 virt_init) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ostream_ctor(&env, as_va(self), as_va(strbuf), false,
+                                                virt_init != 0));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_flush(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ostream_flush(&env, as_va(self)));
+}
+static void TRT_GUEST_ABI msvcp_basic_ostream_osfx(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_basic_ostream_osfx(&env, as_va(self));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_write(void* self, const char* src, i64 count) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ostream_write(&env, as_va(self), as_va(src), count));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_print_double(void* self, double val) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ostream_print_double(&env, as_va(self), val));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_print_float(void* self, float val) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ostream_print_double(&env, as_va(self), static_cast<double>(val)));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_print_func_ios_base(void* self, void* pfunc) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ostream_print_func_ios_base(&env, as_va(self), as_va(pfunc)));
+}
+static void* TRT_GUEST_ABI msvcp_basic_iostream_ctor(void* self, void* strbuf, i32 virt_init) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_iostream_ctor(&env, as_va(self), as_va(strbuf), virt_init != 0));
+}
+// Wine ios.c:6373,8273,11335: non-vbase stream dtors do not destroy virtual base basic_ios.
+static void* TRT_GUEST_ABI msvcp_stream_dtor(void* self) { return self; }
+// Wine ios.c:6373,8273,11335: the vector-deleting dtor (??_E) of a stream with a
+// virtual base receives the DERIVED object, not the basic_ios subobject. Adjust
+// through the vbtable first: basic_ios_dtor's offsets are basic_ios-relative,
+// so destroying at the derived base would free fmtflags/precision/width as if
+// they were heap pointers (heap corruption on stream destruction).
+static void* TRT_GUEST_ABI msvcp_stream_vbase_vector_dtor(void* self, u32 flags) {
+  if (!self) return nullptr;
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  const u64 ios_va = get_basic_ios_va(&env, as_va(self));
+  if (ios_va) trt_msvcp140_basic_ios_dtor(&env, ios_va);
+  if (flags & 1u) crt_free(self);
   return self;
 }
 
-static void TRT_GUEST_ABI msvcp_noop_void(void) {}
+// setprecision / codecvt / _Xlength_error / _MP_* adapters
+static void TRT_GUEST_ABI msvcp_setprecision_func(void* ios_base, i64 prec) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_setprecision_apply(&env, as_va(ios_base), prec);
+}
+static void* TRT_GUEST_ABI msvcp_setprecision(void* ret, i64 prec) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_setprecision(&env, as_va(ret),
+                                          as_va(reinterpret_cast<const void*>(&msvcp_setprecision_func)),
+                                          prec));
+}
+static i32 TRT_GUEST_ABI msvcp_codecvt_in(void*, void*, const char* from, const char* from_end,
+                                          const char** from_next, char* to, char* to_end,
+                                          char** to_next) {
+  u64 fn_va = 0, tn_va = 0;
+  const i32 res = trt_msvcp140_codecvt_char_in(as_va(from), as_va(from_end), &fn_va,
+                                               as_va(to), as_va(to_end), &tn_va);
+  if (from_next) *from_next = static_cast<const char*>(as_ptr(fn_va));
+  if (to_next) *to_next = static_cast<char*>(as_ptr(tn_va));
+  return res;
+}
+static i32 TRT_GUEST_ABI msvcp_codecvt_out(void*, void*, const char* from, const char* from_end,
+                                           const char** from_next, char* to, char* to_end,
+                                           char** to_next) {
+  u64 fn_va = 0, tn_va = 0;
+  const i32 res = trt_msvcp140_codecvt_char_out(as_va(from), as_va(from_end), &fn_va,
+                                                as_va(to), as_va(to_end), &tn_va);
+  if (from_next) *from_next = static_cast<const char*>(as_ptr(fn_va));
+  if (to_next) *to_next = static_cast<char*>(as_ptr(tn_va));
+  return res;
+}
+static void TRT_GUEST_ABI msvcp_xlength_error(const char* msg) {
+  trt_msvcp140_xlength_error_log(msg);
+  pe64_throw_cxx(msg, false);
+}
+static void TRT_GUEST_ABI msvcp_mp_mul(u64* arr, u64 m0, u64 m1) {
+  trt_msvcp140_mp_mul(arr, m0, m1);
+}
+static void TRT_GUEST_ABI msvcp_mp_add(u64* arr, u64 val) {
+  trt_msvcp140_mp_add(arr, val);
+}
+static void TRT_GUEST_ABI msvcp_mp_rem(u64* arr, u64 d) {
+  trt_msvcp140_mp_rem(arr, d);
+}
+static u64 TRT_GUEST_ABI msvcp_mp_get(const u64* arr) {
+  return trt_msvcp140_mp_get(arr);
+}
+
+namespace {
+
+// Synthesized PE64 vtables (COM-vtable pattern from bridge_d3d.cpp / Wine ios.c @ _MSVCP_VER=140).
+const void* const g_pe64_vtable_sb[15] = {
+    reinterpret_cast<const void*>(&msvcp_sb_vector_dtor),  // slot 0: vector_dtor
+    reinterpret_cast<const void*>(&msvcp_sb_lock),         // slot 1: _Lock
+    reinterpret_cast<const void*>(&msvcp_sb_unlock),       // slot 2: _Unlock
+    reinterpret_cast<const void*>(&msvcp_sb_overflow),     // slot 3: overflow
+    reinterpret_cast<const void*>(&msvcp_sb_pbackfail),    // slot 4: pbackfail
+    reinterpret_cast<const void*>(&msvcp_sb_showmanyc),    // slot 5: showmanyc
+    reinterpret_cast<const void*>(&msvcp_sb_underflow),    // slot 6: underflow
+    reinterpret_cast<const void*>(&msvcp_sb_uflow),        // slot 7: uflow
+    reinterpret_cast<const void*>(&msvcp_sb_xsgetn),       // slot 8: xsgetn
+    reinterpret_cast<const void*>(&msvcp_sb_xsputn),       // slot 9: xsputn
+    reinterpret_cast<const void*>(&msvcp_sb_seekoff),      // slot 10: seekoff
+    reinterpret_cast<const void*>(&msvcp_sb_seekpos),      // slot 11: seekpos
+    reinterpret_cast<const void*>(&msvcp_sb_setbuf),       // slot 12: setbuf
+    reinterpret_cast<const void*>(&msvcp_sb_sync),         // slot 13: sync
+    reinterpret_cast<const void*>(&msvcp_sb_imbue),        // slot 14: imbue
+};
+static_assert(sizeof(g_pe64_vtable_sb) / sizeof(g_pe64_vtable_sb[0]) == 15,
+              "basic_streambuf<char> vtable must stay 15 slots (_MSVCP_VER=140)");
+
+const void* const g_pe64_vtable_ios[1] = {
+    reinterpret_cast<const void*>(&msvcp_basic_ios_vector_dtor),
+};
+const void* const g_pe64_vtable_istream[1] = {
+    reinterpret_cast<const void*>(&msvcp_stream_vbase_vector_dtor),
+};
+const void* const g_pe64_vtable_ostream[1] = {
+    reinterpret_cast<const void*>(&msvcp_stream_vbase_vector_dtor),
+};
+const void* const g_pe64_vtable_iostream[1] = {
+    reinterpret_cast<const void*>(&msvcp_stream_vbase_vector_dtor),
+};
+
+}  // namespace
 
 static int TRT_GUEST_ABI msvcp_cnd_zero(void) {
   return 0;
-}
-
-static int TRT_GUEST_ABI msvcp_sputc(void* self, char c) {
-  (void)self;
-  return (int)(unsigned char)c;
-}
-
-static i64 TRT_GUEST_ABI msvcp_sputn(void* self, const char* s, i64 n) {
-  (void)self; (void)s;
-  return n;
-}
-
-static int TRT_GUEST_ABI msvcp_eof(void* self) {
-  (void)self;
-  return -1;
-}
-
-static i64 TRT_GUEST_ABI msvcp_zero_i64(void* self) {
-  (void)self;
-  return 0;
-}
-
-static char TRT_GUEST_ABI msvcp_fill(void* self) {
-  (void)self;
-  return ' ';
-}
-
-static void* TRT_GUEST_ABI msvcp_null(void* self) {
-  (void)self;
-  return nullptr;
-}
-
-// Minimal: std::locale is one pointer wide; static zeroed object is never written.
-static void* TRT_GUEST_ABI msvcp_getloc(void* self) {
-  (void)self;
-  static u64 s_empty_locale = 0;
-  return &s_empty_locale;
 }
 
 static void* TRT_GUEST_ABI msvcp__Fiopen(const char* filename, i32 mode,
@@ -3469,57 +4156,128 @@ static void TRT_GUEST_ABI msvcp__Xbad_function_call(void) {
 
 extern "C" int trt_bridge_register_msvcp140_fallback(void) {
   static const trt_named_fn k_msvcp140_fns[] = {
-      {"??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", (void*)&msvcp_ctor_dtor_this},
-      {"??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_ctor_dtor_this},
-      {"??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_ctor_dtor_this},
-      {"??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_ctor_dtor_this},
-      {"??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_ctor_dtor_this},
-      {"??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_ctor_dtor_this},
-      {"??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_ctor_dtor_this},
-      {"??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_ctor_dtor_this},
-      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z", (void*)&msvcp_ctor_dtor_this},
+      // Upgraded iostream entries (43 stub -> real upgrades; _Fiopen, _Xbad_function_call, _Cnd_* kept)
+      {"??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", (void*)&msvcp_basic_ios_ctor},
+      {"??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_basic_iostream_ctor},
+      {"??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_basic_istream_ctor_simple},
+      {"??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_basic_ostream_ctor_simple},
+      {"??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_basic_ios_dtor},
+      {"??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_stream_dtor},
+      {"??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_stream_dtor},
+      {"??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_stream_dtor},
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z", (void*)&msvcp_basic_ostream_print_float},
       {"?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z", (void*)&msvcp__Fiopen},
-      {"?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", (void*)&msvcp_zero_i64},
-      {"?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", (void*)&msvcp_null},
-      {"?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", (void*)&msvcp_null},
-      {"?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ", (void*)&msvcp_noop_void},
-      {"?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", (void*)&msvcp_noop_void},
-      {"?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", (void*)&msvcp_noop_void},
-      {"?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", (void*)&msvcp_zero_i64},
-      {"?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", (void*)&msvcp_null},
-      {"?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", (void*)&msvcp_noop_void},
+      {"?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", (void*)&msvcp_sb_gnavail},
+      {"?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", (void*)&msvcp_sb_gndec},
+      {"?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", (void*)&msvcp_sb_gninc},
+      {"?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ", (void*)&msvcp_sb_init_empty},
+      {"?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", (void*)&msvcp_sb_lock},
+      {"?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", (void*)&msvcp_basic_ostream_osfx},
+      {"?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", (void*)&msvcp_sb_pnavail},
+      {"?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", (void*)&msvcp_sb_pninc},
+      {"?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", (void*)&msvcp_sb_unlock},
       {"?_Xbad_function_call@std@@YAXXZ", (void*)&msvcp__Xbad_function_call},
-      {"?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
-      {"?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
-      {"?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
-      {"?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ", (void*)&msvcp_fill},
-      {"?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ", (void*)&msvcp_ctor_dtor_this},
-      {"?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", (void*)&msvcp_noop_void},
-      {"?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ", (void*)&msvcp_getloc},
-      {"?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
-      {"?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
-      {"?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", (void*)&msvcp_noop_void},
-      {"?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
-      {"?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@XZ", (void*)&msvcp_null},
-      {"?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", (void*)&msvcp_eof},
-      {"?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z", (void*)&msvcp_ctor_dtor_this},
-      {"?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", (void*)&msvcp_noop_void},
-      {"?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", (void*)&msvcp_noop_void},
-      {"?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z", (void*)&msvcp_noop_void},
-      {"?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", (void*)&msvcp_noop_void},
-      {"?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", (void*)&msvcp_eof},
-      {"?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ", (void*)&msvcp_zero_i64},
-      {"?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z", (void*)&msvcp_sputc},
-      {"?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z", (void*)&msvcp_sputn},
-      {"?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@std@@XZ", (void*)&msvcp_null},
-      {"?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", (void*)&msvcp_zero_i64},
-      {"?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z", (void*)&msvcp_sputn},
+      {"?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_sb_eback},
+      {"?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_sb_egptr},
+      {"?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_sb_epptr},
+      {"?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ", (void*)&msvcp_basic_ios_fill},
+      {"?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ", (void*)&msvcp_basic_ostream_flush},
+      {"?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", (void*)&msvcp_sb_gbump},
+      {"?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ", (void*)&msvcp_sb_getloc},
+      {"?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_sb_gptr},
+      {"?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_sb_pbase},
+      {"?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", (void*)&msvcp_sb_pbump},
+      {"?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_sb_pptr},
+      {"?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@XZ", (void*)&msvcp_basic_ios_rdbuf},
+      {"?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", (void*)&msvcp_sb_sbumpc},
+      {"?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z", (void*)&msvcp_sb_setbuf},
+      {"?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", (void*)&msvcp_sb_setg},
+      {"?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", (void*)&msvcp_sb_setp3},
+      {"?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z", (void*)&msvcp_sb_setp2},
+      {"?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", (void*)&msvcp_basic_ios_setstate},
+      {"?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", (void*)&msvcp_sb_sgetc},
+      {"?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ", (void*)&msvcp_sb_showmanyc},
+      {"?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z", (void*)&msvcp_sb_sputc},
+      {"?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z", (void*)&msvcp_sb_sputn},
+      {"?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@std@@XZ", (void*)&msvcp_basic_ios_tie},
+      {"?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", (void*)&msvcp_sb_xsgetn},
+      {"?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z", (void*)&msvcp_sb_xsputn},
       {"_Cnd_broadcast", (void*)&msvcp_cnd_zero},
       {"_Cnd_signal", (void*)&msvcp_cnd_zero},
       {"_Cnd_wait", (void*)&msvcp_cnd_zero},
       {"_Cnd_init_in_situ", (void*)&msvcp_cnd_zero},
       {"_Cnd_destroy_in_situ", (void*)&msvcp_cnd_zero},
       {"_Cnd_timedwait", (void*)&msvcp_cnd_zero},
+
+      // Core basic_streambuf<char> ctor/dtor + additional Wine/MSVC x64 forms
+      {"??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ", (void*)&msvcp_sb_ctor},
+      {"??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_sb_dtor},
+      {"??_E?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z", (void*)&msvcp_sb_vector_dtor},
+      {"??_E?$basic_ios@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z", (void*)&msvcp_basic_ios_vector_dtor},
+      {"??_E?$basic_istream@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z", (void*)&msvcp_stream_vbase_vector_dtor},
+      {"??_E?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z", (void*)&msvcp_stream_vbase_vector_dtor},
+      {"??_E?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAAPEAXI@Z", (void*)&msvcp_stream_vbase_vector_dtor},
+      {"??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", (void*)&msvcp_basic_iostream_ctor},
+      {"??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", (void*)&msvcp_basic_istream_ctor},
+      {"??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N1@Z", (void*)&msvcp_basic_istream_ctor_init},
+      {"??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", (void*)&msvcp_basic_ostream_ctor},
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z", (void*)&msvcp_basic_ostream_print_double},
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", (void*)&msvcp_basic_ostream_print_func_ios_base},
+      {"?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", (void*)&msvcp_basic_ios_clear},
+      {"?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z", (void*)&msvcp_sb_imbue},
+      {"?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", (void*)&msvcp_codecvt_in},
+      {"?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", (void*)&msvcp_codecvt_out},
+      {"?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z", (void*)&msvcp_sb_pbackfail},
+      {"?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ", (void*)&msvcp_basic_ios_rdbuf},
+      {"?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z", (void*)&msvcp_basic_istream_read},
+      {"?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", (void*)&msvcp_basic_istream_seekg},
+      {"?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z", (void*)&msvcp_sb_seekoff},
+      {"?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z", (void*)&msvcp_sb_seekpos},
+      {"?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", (void*)&msvcp_sb_sync},
+      {"?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", (void*)&msvcp_basic_istream_tellg},
+      {"?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ", (void*)&msvcp_basic_ios_tie},
+      {"?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", (void*)&msvcp_sb_uflow},
+      {"?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z", (void*)&msvcp_basic_ostream_write},
+
+      // 38 telemetry gap symbols from /tmp/still-miss-msvcp140.txt (exact strings)
+      {"??0?$basic_ios@DU?$char_traits@D@std@@@std@@IAE@XZ", (void*)&msvcp_basic_ios_ctor},
+      {"??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_basic_iostream_ctor},
+      {"??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", (void*)&msvcp_basic_istream_ctor},
+      {"??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", (void*)&msvcp_basic_istream_ctor},
+      {"??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", (void*)&msvcp_basic_ostream_ctor},
+      {"??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", (void*)&msvcp_basic_ostream_ctor},
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@N@Z", (void*)&msvcp_basic_ostream_print_double},
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@P6AAAVios_base@1@AAV21@@Z@Z", (void*)&msvcp_basic_ostream_print_func_ios_base},
+      {"?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UAEXXZ", (void*)&msvcp_sb_lock},
+      {"?_MP_Add@std@@YAXQEA_K_K@Z", (void*)&msvcp_mp_add},
+      {"?_MP_Get@std@@YA_KQEA_K@Z", (void*)&msvcp_mp_get},
+      {"?_MP_Mul@std@@YAXQEA_K_K1@Z", (void*)&msvcp_mp_mul},
+      {"?_MP_Rem@std@@YAXQEA_K_K@Z", (void*)&msvcp_mp_rem},
+      {"?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEXXZ", (void*)&msvcp_basic_ostream_osfx},
+      {"?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UAEXXZ", (void*)&msvcp_sb_unlock},
+      {"?_Xlength_error@std@@YAXPBD@Z", (void*)&msvcp_xlength_error},
+      {"?_Xlength_error@std@@YAXPEBD@Z", (void*)&msvcp_xlength_error},
+      {"?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QAEXH_N@Z", (void*)&msvcp_basic_ios_clear},
+      {"?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@XZ", (void*)&msvcp_basic_ostream_flush},
+      {"?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEXABVlocale@2@@Z", (void*)&msvcp_sb_imbue},
+      {"?in@?$codecvt@DDU_Mbstatet@@@std@@QBEHAAU_Mbstatet@@PBD1AAPBDPAD3AAPAD@Z", (void*)&msvcp_codecvt_in},
+      {"?out@?$codecvt@DDU_Mbstatet@@@std@@QBEHAAU_Mbstatet@@PBD1AAPBDPAD3AAPAD@Z", (void*)&msvcp_codecvt_out},
+      {"?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHH@Z", (void*)&msvcp_sb_pbackfail},
+      {"?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@XZ", (void*)&msvcp_basic_ios_rdbuf},
+      {"?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV12@PAD_J@Z", (void*)&msvcp_basic_istream_read},
+      {"?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV12@_JH@Z", (void*)&msvcp_basic_istream_seekg},
+      {"?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2@_JHH@Z", (void*)&msvcp_sb_seekoff},
+      {"?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2@V32@H@Z", (void*)&msvcp_sb_seekpos},
+      {"?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEPAV12@PAD_J@Z", (void*)&msvcp_sb_setbuf},
+      {"?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z", (void*)&msvcp_setprecision},
+      {"?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QAEXH_N@Z", (void*)&msvcp_basic_ios_setstate},
+      {"?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHD@Z", (void*)&msvcp_sb_sputc},
+      {"?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAE_JPBD_J@Z", (void*)&msvcp_sb_sputn},
+      {"?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHXZ", (void*)&msvcp_sb_sync},
+      {"?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@U_Mbstatet@@@2@XZ", (void*)&msvcp_basic_istream_tellg},
+      {"?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@std@@XZ", (void*)&msvcp_basic_ios_tie},
+      {"?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHXZ", (void*)&msvcp_sb_uflow},
+      {"?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@PBD_J@Z", (void*)&msvcp_basic_ostream_write},
   };
   const int n = (int)(sizeof(k_msvcp140_fns) / sizeof(k_msvcp140_fns[0]));
   trt_module_register("msvcp140.dll", TRT_ROUTE_SYSTEM, k_msvcp140_fns, n);
