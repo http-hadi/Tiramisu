@@ -16,6 +16,7 @@
 #include "bridge_d3d.h"
 #include "bridge_d3d12.h"
 #include "bridge_esram.h"
+#include "tfx_policy.h"
 #include "input.h"
 #include "thunk.h"
 
@@ -37,6 +38,13 @@ extern "C" void** trt_enter_native_tls(void);
 extern "C" void trt_leave_native_tls(void** saved_guest);
 extern "C" void trt_telemetry_gfx_error(const char* err) __attribute__((weak));
 extern "C" void trt_telemetry_progress(const char* name) __attribute__((weak));
+#if defined(__clang__) || defined(__GNUC__)
+extern "C" int trt_settings_tfx_upscale_int(void) __attribute__((weak));
+extern "C" int trt_settings_tfx_mode_int(void) __attribute__((weak));
+extern "C" int trt_settings_tfx_internal_width_int(void) __attribute__((weak));
+extern "C" int trt_settings_tfx_internal_height_int(void) __attribute__((weak));
+extern "C" int trt_settings_tfx_sharpness_int(void) __attribute__((weak));
+#endif
 extern "C" {
 const void* volatile g_trt_inflight_shader_ptr = nullptr;
 size_t volatile g_trt_inflight_shader_len = 0;
@@ -158,6 +166,38 @@ std::atomic<u32> g_d3d11_width{0}, g_d3d11_height{0};
 void* g_d3d11_hwnd = nullptr;
 std::mutex g_resize_stats_mutex;
 trt_gpu_resize_stats g_resize_stats{};
+std::mutex g_tfx_mu;
+std::atomic<bool> g_tfx_override_set{false};
+trt_tfx_config g_tfx_override{};
+trt_tfx_stats g_tfx_stats{};
+std::atomic<u64> g_tfx_allocated_bytes{0};
+
+trt_tfx_config active_tfx_config() {
+  if (g_tfx_override_set.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(g_tfx_mu);
+    return g_tfx_override;
+  }
+  trt_tfx_config cfg{};
+#if defined(__clang__) || defined(__GNUC__)
+  if (trt_settings_tfx_upscale_int) cfg.enabled = trt_settings_tfx_upscale_int() != 0;
+  if (trt_settings_tfx_mode_int) cfg.mode = trt_settings_tfx_mode_int();
+  if (trt_settings_tfx_internal_width_int) {
+    const int w = trt_settings_tfx_internal_width_int();
+    if (w >= 0) cfg.internal_width = static_cast<u32>(w);
+  }
+  if (trt_settings_tfx_internal_height_int) {
+    const int h = trt_settings_tfx_internal_height_int();
+    if (h >= 0) cfg.internal_height = static_cast<u32>(h);
+  }
+  if (trt_settings_tfx_sharpness_int) {
+    int s = trt_settings_tfx_sharpness_int();
+    if (s < 0) s = 0;
+    if (s > 100) s = 100;
+    cfg.sharpness = s;
+  }
+#endif
+  return cfg;
+}
 
 void* desktop_swapchain_window(const u32* desc) {
   void* window = nullptr;
@@ -191,6 +231,16 @@ int configure_guest_swapchain(u32 width, u32 height, u32 fmt, u32 count,
         (creating ? g_hooks.height : g_d3d11_height.load());
     if (!height) height = g_hooks.height ? g_hooks.height : 720;
   }
+  const trt_tfx_config tfx_cfg = active_tfx_config();
+  const u32 disp_w = g_hooks.width ? g_hooks.width : width;
+  const u32 disp_h = g_hooks.height ? g_hooks.height : height;
+  if (tfx_cfg.enabled) {
+    const trt_tfx_render_size tfx_res =
+        trt_tfx_resolve_render_size(tfx_cfg, width, height, disp_w, disp_h);
+    width = tfx_res.width;
+    height = tfx_res.height;
+  }
+  const bool tfx_scaled = tfx_cfg.enabled && (width != disp_w || height != disp_h);
   const u32 effective_count = count ? count : (creating ? 2 : g_d3d11_buffer_count.load());
   const int hr = g_hooks.configure_d3d11_swapchain
       ? g_hooks.configure_d3d11_swapchain(width, height, fmt, effective_count, effect,
@@ -219,7 +269,7 @@ int configure_guest_swapchain(u32 width, u32 height, u32 fmt, u32 count,
   g_d3d11_swap_effect.store(effect);
   g_d3d11_buffer_count.store(effective_count);
   g_d3d11_stable_backbuffer.store(g_hooks.configure_d3d11_swapchain &&
-      trt_gpu_d3d11_uses_stable_backbuffer(effective_count, effect));
+      (trt_gpu_d3d11_uses_stable_backbuffer(effective_count, effect) || tfx_scaled));
   return 0;
 }
 
@@ -372,6 +422,67 @@ int TRT_GUEST_ABI fake_sc_GetDevice(void* self, const void* riid, void** dev) {
   *dev = g_sc_is_d3d12 ? g_hooks.d3d12_device : g_hooks.device;
   return *dev ? 0 : TRT_E_NOTIMPL;
 }
+void prepare_d3d11_or_tfx_present(void) {
+  const trt_tfx_config tfx_cfg = active_tfx_config();
+  bool tfx_ran = false;
+  if (tfx_cfg.enabled) {
+    const u32 d3d11_w = g_d3d11_width.load(std::memory_order_relaxed);
+    const u32 d3d11_h = g_d3d11_height.load(std::memory_order_relaxed);
+    const u32 src_w = d3d11_w ? d3d11_w : g_sc_width;
+    const u32 src_h = d3d11_h ? d3d11_h : g_sc_height;
+    const u32 dst_w = g_hooks.width ? g_hooks.width : src_w;
+    const u32 dst_h = g_hooks.height ? g_hooks.height : src_h;
+    const trt_tfx_pass_plan plan =
+        trt_tfx_select_pass(tfx_cfg, src_w, src_h, dst_w, dst_h);
+    trt_tfx_present_desc desc{};
+    desc.mode = static_cast<u32>(plan.pass);
+    desc.src_width = plan.src_width;
+    desc.src_height = plan.src_height;
+    desc.dst_width = plan.dst_width;
+    desc.dst_height = plan.dst_height;
+    desc.integer_scale = plan.integer_scale;
+    desc.viewport_x = plan.viewport_x;
+    desc.viewport_y = plan.viewport_y;
+    desc.viewport_width = plan.viewport_width;
+    desc.viewport_height = plan.viewport_height;
+    memcpy(desc.easu_const0, plan.easu_const0, sizeof(desc.easu_const0));
+    memcpy(desc.easu_const1, plan.easu_const1, sizeof(desc.easu_const1));
+    memcpy(desc.easu_const2, plan.easu_const2, sizeof(desc.easu_const2));
+    memcpy(desc.easu_const3, plan.easu_const3, sizeof(desc.easu_const3));
+    memcpy(desc.rcas_const0, plan.rcas_const0, sizeof(desc.rcas_const0));
+    desc.sharpness = static_cast<u32>(tfx_cfg.sharpness);
+    desc.requested_mode = static_cast<u32>(tfx_cfg.mode);
+    if (plan.pass != TRT_TFX_PASS_NONE && g_hooks.upscale_d3d11_present) {
+      tfx_ran = (g_hooks.upscale_d3d11_present(&desc) >= 0);
+    }
+    std::lock_guard<std::mutex> lock(g_tfx_mu);
+    g_tfx_stats.enabled = 1u;
+    g_tfx_stats.requested_mode = desc.requested_mode;
+    g_tfx_stats.sharpness = desc.sharpness;
+    g_tfx_stats.active_pass = tfx_ran ? desc.mode : TRT_TFX_PASS_NONE;
+    g_tfx_stats.src_width = desc.src_width;
+    g_tfx_stats.src_height = desc.src_height;
+    g_tfx_stats.dst_width = desc.dst_width;
+    g_tfx_stats.dst_height = desc.dst_height;
+    if (tfx_ran) {
+      ++g_tfx_stats.upscale_present_calls;
+      if (desc.mode == TRT_TFX_PASS_EASU_RCAS) ++g_tfx_stats.easu_rcas_calls;
+      else if (desc.mode == TRT_TFX_PASS_INTEGER) ++g_tfx_stats.integer_calls;
+      else if (desc.mode == TRT_TFX_PASS_RCAS_ONLY) ++g_tfx_stats.rcas_only_calls;
+    } else {
+      ++g_tfx_stats.fallback_calls;
+    }
+  }
+  if (!tfx_ran && g_hooks.prepare_d3d11_present)
+    g_hooks.prepare_d3d11_present();
+  // In-game overlay: composite the host menu into the backbuffer the
+  // prepare/upscale hook just filled — after the guest frame, before this
+  // Present flips it. The hook no-ops while the menu is closed, so the
+  // cost when closed is one pointer check per frame.
+  if (g_hooks.composite_overlay)
+    g_hooks.composite_overlay();
+}
+
 int TRT_GUEST_ABI fake_sc_Present(void* self, u32 sync, u32 flags) {
   (void)self;
   // DXGI_PRESENT_ALLOW_TEARING (0x200) fails on UWP FLIP_SEQUENTIAL swapchains
@@ -379,16 +490,8 @@ int TRT_GUEST_ABI fake_sc_Present(void* self, u32 sync, u32 flags) {
   void* sc = active_sc();
   void* slot = real_sc_slot(8);
   if (slot && sc) {
-    if (!g_sc_is_d3d12 && !(safe_flags & 1u /*DXGI_PRESENT_TEST*/) &&
-        g_hooks.prepare_d3d11_present)
-      g_hooks.prepare_d3d11_present();
-    // In-game overlay: composite the host menu into the backbuffer the
-    // prepare hook just filled — after the guest frame, before this Present
-    // flips it. The hook no-ops while the menu is closed, so the cost when
-    // closed is one pointer check per frame.
-    if (!g_sc_is_d3d12 && !(safe_flags & 1u /*DXGI_PRESENT_TEST*/) &&
-        g_hooks.composite_overlay)
-      g_hooks.composite_overlay();
+    if (!g_sc_is_d3d12 && !(safe_flags & 1u /*DXGI_PRESENT_TEST*/))
+      prepare_d3d11_or_tfx_present();
     using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32);
     const int hr = ((fn_t)slot)(sc, sync, safe_flags);
     record_present(safe_flags, hr);
@@ -632,12 +735,8 @@ int TRT_GUEST_ABI fake_sc_Present1(void* self, u32 sync, u32 flags, const void* 
   void* sc = active_sc();
   void* slot = real_sc_slot(22);
   if (slot && sc) {
-    if (!g_sc_is_d3d12 && !(flags & 1u /*DXGI_PRESENT_TEST*/) &&
-        g_hooks.prepare_d3d11_present)
-      g_hooks.prepare_d3d11_present();
-    if (!g_sc_is_d3d12 && !(flags & 1u /*DXGI_PRESENT_TEST*/) &&
-        g_hooks.composite_overlay)
-      g_hooks.composite_overlay();
+    if (!g_sc_is_d3d12 && !(flags & 1u /*DXGI_PRESENT_TEST*/))
+      prepare_d3d11_or_tfx_present();
     using fn_t = int (TRT_GUEST_ABI *)(void*, u32, u32, const void*);
     const int hr = ((fn_t)slot)(sc, sync, flags & ~0x200u, params);
     record_present(flags, hr);
@@ -2122,8 +2221,60 @@ void trt_gpu_reset_render_stats(void) {
   g_d3d11_width.store(0);
   g_d3d11_height.store(0);
   g_d3d11_hwnd = nullptr;
-  std::lock_guard<std::mutex> lock(g_resize_stats_mutex);
-  g_resize_stats = {};
+  {
+    std::lock_guard<std::mutex> lock(g_resize_stats_mutex);
+    g_resize_stats = {};
+  }
+  {
+    std::lock_guard<std::mutex> lock(g_tfx_mu);
+    g_tfx_stats = {};
+  }
+  g_tfx_allocated_bytes.store(0, std::memory_order_relaxed);
+}
+
+void trt_gpu_set_tfx_config(const trt_tfx_settings* cfg) {
+  std::lock_guard<std::mutex> lock(g_tfx_mu);
+  if (!cfg) {
+    g_tfx_override = {};
+    g_tfx_override_set.store(false, std::memory_order_release);
+    return;
+  }
+  g_tfx_override.enabled = cfg->enabled != 0;
+  g_tfx_override.mode = cfg->mode;
+  g_tfx_override.internal_width = cfg->internal_width;
+  g_tfx_override.internal_height = cfg->internal_height;
+  g_tfx_override.sharpness = cfg->sharpness < 0 ? 0 : (cfg->sharpness > 100 ? 100 : cfg->sharpness);
+  g_tfx_override_set.store(true, std::memory_order_release);
+}
+
+void trt_gpu_get_tfx_config(trt_tfx_settings* out) {
+  if (!out) return;
+  const trt_tfx_config cfg = active_tfx_config();
+  out->enabled = cfg.enabled ? 1 : 0;
+  out->mode = cfg.mode;
+  out->internal_width = cfg.internal_width;
+  out->internal_height = cfg.internal_height;
+  out->sharpness = cfg.sharpness;
+}
+
+int trt_gpu_tfx_is_enabled(void) {
+  return active_tfx_config().enabled ? 1 : 0;
+}
+
+void trt_gpu_set_tfx_allocated_bytes(u64 bytes) {
+  g_tfx_allocated_bytes.store(bytes, std::memory_order_relaxed);
+}
+
+void trt_gpu_get_tfx_stats(trt_tfx_stats* stats) {
+  if (!stats) return;
+  const trt_tfx_config cfg = active_tfx_config();
+  std::lock_guard<std::mutex> lock(g_tfx_mu);
+  *stats = g_tfx_stats;
+  stats->enabled = cfg.enabled ? 1u : 0u;
+  stats->requested_mode = static_cast<u32>(cfg.mode);
+  stats->sharpness = static_cast<u32>(cfg.sharpness);
+  if (!cfg.enabled) stats->active_pass = TRT_TFX_PASS_NONE;
+  stats->allocated_bytes = g_tfx_allocated_bytes.load(std::memory_order_relaxed);
 }
 
 void trt_gpu_get_resize_stats(trt_gpu_resize_stats* stats) {

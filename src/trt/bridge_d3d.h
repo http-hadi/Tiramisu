@@ -22,6 +22,44 @@
 extern "C" {
 #endif
 
+typedef struct trt_tfx_present_desc {
+  u32 mode;            // trt_tfx_pass_kind
+  u32 src_width, src_height;
+  u32 dst_width, dst_height;
+  u32 integer_scale;
+  u32 viewport_x, viewport_y, viewport_width, viewport_height;
+  u32 easu_const0[4];
+  u32 easu_const1[4];
+  u32 easu_const2[4];
+  u32 easu_const3[4];
+  u32 rcas_const0[4];
+  u32 sharpness;       // 0..100
+  u32 requested_mode;  // trt_tfx_mode_kind
+} trt_tfx_present_desc;
+
+typedef struct trt_tfx_stats {
+  u32 enabled;
+  u32 active_pass;       // trt_tfx_pass_kind
+  u32 requested_mode;    // trt_tfx_mode_kind
+  u32 src_width, src_height;
+  u32 dst_width, dst_height;
+  u32 sharpness;
+  u64 upscale_present_calls;
+  u64 easu_rcas_calls;
+  u64 integer_calls;
+  u64 rcas_only_calls;
+  u64 fallback_calls;
+  u64 allocated_bytes;
+} trt_tfx_stats;
+
+typedef struct trt_tfx_settings {
+  int enabled;
+  int mode;             // trt_tfx_mode_kind
+  u32 internal_width;   // default 1280
+  u32 internal_height;  // default 720
+  int sharpness;        // 0..100 (default 80)
+} trt_tfx_settings;
+
 // What the host provides (real COM pointers).
 typedef struct trt_gpu_hooks {
   void* device;      // ID3D11Device*
@@ -54,6 +92,10 @@ typedef struct trt_gpu_hooks {
   // has the guest frame in the backbuffer, before the real Present flips it.
   // The host hook no-ops unless the overlay menu is open.
   void (TRT_GUEST_ABI *composite_overlay)(void);
+  // TFX Phase 0 (FSR 1 EASU+RCAS / integer / RCAS-only) swapchain present
+  // hook. Returns 0 (S_OK) when handled; negative HRESULT falls back to
+  // prepare_d3d11_present. Never invoked while TFX is disabled.
+  int (TRT_GUEST_ABI *upscale_d3d11_present)(const trt_tfx_present_desc* desc);
 } trt_gpu_hooks;
 
 void trt_gpu_set_hooks(const trt_gpu_hooks* hooks);
@@ -100,6 +142,11 @@ u32 trt_gpu_count_lit_rgb32(const void* pixels, u32 width, u32 height, u32 row_p
 
 void trt_gpu_reset_render_stats(void);
 void trt_gpu_get_render_stats(trt_gpu_render_stats* stats);
+void trt_gpu_set_tfx_config(const trt_tfx_settings* cfg);
+void trt_gpu_get_tfx_config(trt_tfx_settings* out);
+int trt_gpu_tfx_is_enabled(void);
+void trt_gpu_set_tfx_allocated_bytes(u64 bytes);
+void trt_gpu_get_tfx_stats(trt_tfx_stats* stats);
 
 // Register d3d11.dll / dxgi.dll as BUILTIN with the bridge functions.
 int trt_bridge_register_d3d(void);

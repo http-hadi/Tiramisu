@@ -94,6 +94,17 @@ def main() -> int:
                 if pair and pair not in shims:
                     shims.append(pair)
         ac = r.get("anticheat") or "none"
+        tfx_upscale = r.get("tfx_upscale", False)
+        if type(tfx_upscale) is not bool:
+            raise ValueError(f"tfx_upscale for {r['game']} must be boolean")
+        tfx_mode = str(r.get("tfx_mode") or "auto").lower()
+        if tfx_mode not in ("auto", "fsr1", "integer", "rcas"):
+            raise ValueError(f"tfx_mode {tfx_mode!r} for {r['game']} is invalid")
+        tfx_w = r.get("tfx_internal_width", 0) or 0
+        tfx_h = r.get("tfx_internal_height", 0) or 0
+        if (type(tfx_w) is not int or tfx_w < 0 or tfx_w > 3840 or
+                type(tfx_h) is not int or tfx_h < 0 or tfx_h > 2160):
+            raise ValueError(f"tfx internal dimensions for {r['game']} are invalid")
         feed.append(
             {
                 "game": r["game"],
@@ -108,6 +119,10 @@ def main() -> int:
                 "sources": list(r.get("source_urls", [])),
                 "dll_overrides": [str(x) for x in r.get("dll_overrides", [])],
                 "env_flags": [str(x) for x in r.get("env_flags", [])],
+                "tfx_upscale": tfx_upscale,
+                "tfx_mode": tfx_mode,
+                "tfx_internal_width": tfx_w,
+                "tfx_internal_height": tfx_h,
             }
         )
         overrides = [str(x) for x in r.get("dll_overrides", [])]
@@ -119,7 +134,7 @@ def main() -> int:
             if "=" not in e:
                 raise ValueError(f"env_flags entry {e!r} for {r['game']} must be 'KEY=VALUE'")
         rows.append(
-            "  {%s, %s, %s, %s, %d, %s, %s, %s, %u, %s, %s, %s, %s},"
+            "  {%s, %s, %s, %s, %d, %s, %s, %s, %u, %s, %s, %s, %s, %d, %s, %u, %u},"
             % (
                 cstr(key),
                 cstr(r.get("engine_detail") or ""),
@@ -134,6 +149,10 @@ def main() -> int:
                 cstr(",".join(aliases)),
                 cstr(",".join(overrides)),
                 cstr(",".join(envflags)),
+                1 if tfx_upscale else 0,
+                cstr(tfx_mode),
+                tfx_w,
+                tfx_h,
             )
         )
     with open(out_path, "w") as f:
@@ -141,7 +160,8 @@ def main() -> int:
         f.write("// Do not edit by hand — edit the JSON and regenerate.\n")
         f.write("// Fields: key, engine_detail, scripting, name, anticheat,\n")
         f.write("//         runtimes, shims, notes, appid, sources, normalized aliases,\n")
-        f.write("//         dll_overrides ('module:bridge' csv), env_flags ('KEY=VALUE' csv).\n")
+        f.write("//         dll_overrides ('module:bridge' csv), env_flags ('KEY=VALUE' csv),\n")
+        f.write("//         tfx_upscale, tfx_mode, tfx_internal_width, tfx_internal_height.\n")
         f.write("static const trt_needs_row k_game_needs[] = {\n")
         f.write("\n".join(rows))
         f.write("\n};\n")

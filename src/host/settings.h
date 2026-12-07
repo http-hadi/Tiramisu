@@ -70,6 +70,13 @@ struct host_settings {
   int input_deadzone = 15;             // gamepad deadzone %, 0..50
   int texture_quality = 2;             // 0=low, 1=med, 2=high, 3=ultra
 
+  // ---- TFX (Tiramisu Flux) spatial upscaling (off by default) ----
+  bool tfx_upscale = false;            // FSR 1 / integer / RCAS per-game toggle
+  std::string tfx_mode = "auto";       // auto | fsr1 | integer | rcas
+  int tfx_internal_width = 1280;       // internal render width (0=native, 1280=720p)
+  int tfx_internal_height = 720;       // internal render height (0=native, 720=720p)
+  int tfx_sharpness = 80;              // RCAS sharpness 0..100 (80 = 0.2 stops)
+
   // ---- mod support ----
   std::string mod_profile;             // active mod profile name (e.g. "default")
   std::string mod_path;                // optional explicit host path for mods
@@ -139,6 +146,10 @@ bool apply_dashboard_settings(std::string_view input, host_settings& settings);
 bool settings_store(const host_settings& s, const std::string& local_state);
 host_settings settings_get_global();
 void settings_clear_profile();
+// Apply per-game TFX defaults mined from data/game-needs.json underneath user
+// profile overrides (tiramisu.profile.ini / title.json).
+void settings_set_game_needs_tfx(bool upscale, const std::string& mode,
+                                 int internal_width, int internal_height);
 std::string settings_title_profile_dir(const std::string& local_state,
                                       const std::string& source_path);
 std::string settings_read_user_profile(const std::string& profile_dir);
@@ -184,6 +195,18 @@ extern "C" const char* trt_settings_shader_cache_dir();
 // Texture quality tier (0=low .. 3=ultra) for the D3D12 sampler policy. C
 // linkage for the same weak-symbol reason as the cache directory above.
 extern "C" int trt_settings_texture_quality_int();
+// TFX (Tiramisu Flux) upscaling settings. C linkage so bridge_d3d can resolve
+// them weakly without breaking standalone offline tests that omit settings.cpp.
+bool trt_settings_tfx_upscale();
+std::string trt_settings_tfx_mode();
+int trt_settings_tfx_internal_width();
+int trt_settings_tfx_internal_height();
+int trt_settings_tfx_sharpness();
+extern "C" int trt_settings_tfx_upscale_int();
+extern "C" int trt_settings_tfx_mode_int();
+extern "C" int trt_settings_tfx_internal_width_int();
+extern "C" int trt_settings_tfx_internal_height_int();
+extern "C" int trt_settings_tfx_sharpness_int();
 
 } // namespace longan
 

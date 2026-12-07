@@ -393,6 +393,69 @@ int main() {
     longan::settings_clear_profile();
   }
 
+  // ---- 14. TFX upscaling settings, layering, and validation --------------
+  {
+    printf("14. TFX upscaling settings\n");
+    longan::host_settings def{};
+    CHECK(!def.tfx_upscale && def.tfx_mode == "auto" &&
+              def.tfx_internal_width == 1280 && def.tfx_internal_height == 720 &&
+              def.tfx_sharpness == 80,
+          "TFX defaults are off / auto / 1280x720 / sharpness 80");
+
+    longan::host_settings ds{};
+    CHECK(longan::apply_dashboard_settings(
+              R"({"tfx_upscale":true,"tfx_mode":"fsr1","tfx_internal_width":1600,"tfx_internal_height":900,"tfx_sharpness":65})",
+              ds) &&
+              ds.tfx_upscale && ds.tfx_mode == "fsr1" &&
+              ds.tfx_internal_width == 1600 && ds.tfx_internal_height == 900 &&
+              ds.tfx_sharpness == 65,
+          "dashboard JSON applies TFX settings");
+    const std::string json_out = longan::dashboard_settings_json(ds);
+    CHECK(json_out.find("\"tfx_upscale\":true") != std::string::npos &&
+              json_out.find("\"tfx_mode\":\"fsr1\"") != std::string::npos &&
+              json_out.find("\"tfx_sharpness\":65") != std::string::npos,
+          "dashboard JSON serializes TFX settings");
+
+    longan::host_settings clamped{};
+    clamped.apply_ini("tfx_upscale=1\ntfx_mode=invalid_mode\ntfx_internal_width=100\n"
+                      "tfx_internal_height=5000\ntfx_sharpness=250\n");
+    CHECK(clamped.tfx_upscale && clamped.tfx_mode == "auto" &&
+              clamped.tfx_internal_width == 320 && clamped.tfx_internal_height == 2160 &&
+              clamped.tfx_sharpness == 100,
+          "INI rejects unknown tfx_mode and clamps dimensions/sharpness");
+
+    longan::settings_load(root);
+    longan::settings_set_game_needs_tfx(true, "integer", 960, 540);
+    CHECK(longan::trt_settings_tfx_upscale_int() == 1 &&
+              longan::trt_settings_tfx_mode_int() == 2 &&
+              longan::trt_settings_tfx_internal_width_int() == 960 &&
+              longan::trt_settings_tfx_internal_height_int() == 540 &&
+              !longan::settings_get_global().tfx_upscale,
+          "game-needs TFX defaults apply to live launch without mutating global defaults");
+
+    std::string tfx_dir = root + "/TfxLayerGame";
+#ifdef _WIN32
+    CreateDirectoryA(tfx_dir.c_str(), nullptr);
+#else
+    mkdir(tfx_dir.c_str(), 0777);
+#endif
+    longan::settings_write_user_profile(
+        tfx_dir, "tfx_mode=rcas\ntfx_internal_width=0\ntfx_internal_height=0\ntfx_sharpness=95\n");
+    longan::settings_load_profile("", tfx_dir);
+    CHECK(longan::trt_settings_tfx_upscale_int() == 1 &&
+              longan::trt_settings_tfx_mode_int() == 3 &&
+              longan::trt_settings_tfx_internal_width_int() == 0 &&
+              longan::trt_settings_tfx_internal_height_int() == 0 &&
+              longan::trt_settings_tfx_sharpness_int() == 95,
+          "user profile overrides game-needs TFX defaults while inheriting tfx_upscale");
+    longan::settings_clear_profile();
+    CHECK(longan::trt_settings_tfx_upscale_int() == 0 &&
+              longan::trt_settings_tfx_mode_int() == 0 &&
+              longan::trt_settings_tfx_internal_width_int() == 1280 &&
+              longan::trt_settings_tfx_internal_height_int() == 720,
+          "settings_clear_profile clears game-needs and profile TFX overrides");
+  }
+
 #ifdef _WIN32
   RemoveDirectoryA(root.c_str());
 #else

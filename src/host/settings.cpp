@@ -24,6 +24,7 @@ namespace {
 std::mutex g_mu;
 host_settings g_base;
 host_settings g_live;
+std::string g_needs_ini;
 std::string g_profile_ini;
 std::string g_env_ini;
 // <LocalState>\cache\shaders, resolved in settings_load(). Read by the bridge
@@ -38,6 +39,18 @@ const char k_sep = '/';  // offline-test path (Linux)
 #endif
 
 int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+int clamp_tfx_dim(int v, int lo, int hi) {
+  if (v <= 0) return 0;
+  return clampi(v, lo, hi);
+}
+
+int tfx_mode_code(const std::string& mode) {
+  if (mode == "fsr1") return 1;
+  if (mode == "integer") return 2;
+  if (mode == "rcas") return 3;
+  return 0;  // auto
+}
 
 // One list drives both dashboard reads and writes, so a visible setting
 // cannot quietly disappear from one side of the HTTP API.
@@ -61,6 +74,7 @@ constexpr dashboard_setting<bool> dashboard_flags[] = {
     {"crash_report", &host_settings::crash_report},
     {"bg_motion", &host_settings::bg_motion},
     {"startup_animation", &host_settings::startup_animation},
+    {"tfx_upscale", &host_settings::tfx_upscale},
 };
 constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"mouse_speed", &host_settings::mouse_speed},
@@ -76,12 +90,16 @@ constexpr dashboard_setting<int> dashboard_numbers[] = {
     {"input_deadzone", &host_settings::input_deadzone},
     {"audio_buffer_ms", &host_settings::audio_buffer_ms},
     {"texture_quality", &host_settings::texture_quality},
+    {"tfx_internal_width", &host_settings::tfx_internal_width},
+    {"tfx_internal_height", &host_settings::tfx_internal_height},
+    {"tfx_sharpness", &host_settings::tfx_sharpness},
     {"theme_preset", &host_settings::theme_preset},
     {"bg_style", &host_settings::bg_style},
     {"bg_brightness", &host_settings::bg_brightness},
 };
 constexpr dashboard_setting<std::string> dashboard_text[] = {
     {"default_input", &host_settings::default_input},
+    {"tfx_mode", &host_settings::tfx_mode},
     {"network_games_root", &host_settings::network_games_root},
     {"update_feed_url", &host_settings::update_feed_url},
     {"needs_feed_url", &host_settings::needs_feed_url},
@@ -289,8 +307,9 @@ int make_dir(std::string dir) {
 // override or environment value never leaks into the next session's INI.
 int rebuild_live_settings() {
   g_live = g_base;
+  const int needs_keys = g_live.apply_ini(g_needs_ini);
   const int profile_keys = g_live.apply_ini(g_profile_ini);
-  return profile_keys + g_live.apply_ini(g_env_ini);
+  return needs_keys + profile_keys + g_live.apply_ini(g_env_ini);
 }
 
 bool write_ini_atomic(const std::string& path, const std::string& text) {
@@ -369,6 +388,11 @@ std::string host_settings::to_ini() const {
   snprintf(buf, sizeof(buf),
            "audio_buffer_ms=%d\ninput_deadzone=%d\ntexture_quality=%d\n",
            audio_buffer_ms, input_deadzone, texture_quality);
+  s += buf;
+  s += tfx_upscale ? "tfx_upscale=1\n" : "tfx_upscale=0\n";
+  snprintf(buf, sizeof(buf),
+           "tfx_mode=%s\ntfx_internal_width=%d\ntfx_internal_height=%d\ntfx_sharpness=%d\n",
+           tfx_mode.c_str(), tfx_internal_width, tfx_internal_height, tfx_sharpness);
   s += buf;
   if (!mod_profile.empty()) s += "mod_profile=" + mod_profile + "\n";
   if (!mod_path.empty()) s += "mod_path=" + mod_path + "\n";
@@ -473,6 +497,18 @@ int host_settings::apply_ini(const std::string& text) {
       input_deadzone = clampi(atoi(val.c_str()), 0, 50);
     } else if (key == "texture_quality") {
       texture_quality = clampi(atoi(val.c_str()), 0, 3);
+    } else if (key == "tfx_upscale") {
+      tfx_upscale = (val == "1" || val == "true");
+    } else if (key == "tfx_mode") {
+      if (val != "auto" && val != "fsr1" && val != "integer" && val != "rcas")
+        continue;
+      tfx_mode = val;
+    } else if (key == "tfx_internal_width") {
+      tfx_internal_width = clamp_tfx_dim(atoi(val.c_str()), 320, 3840);
+    } else if (key == "tfx_internal_height") {
+      tfx_internal_height = clamp_tfx_dim(atoi(val.c_str()), 180, 2160);
+    } else if (key == "tfx_sharpness") {
+      tfx_sharpness = clampi(atoi(val.c_str()), 0, 100);
     } else if (key == "mod_profile") {
       mod_profile = val.size() > 256 ? val.substr(0, 256) : val;
     } else if (key == "mod_path") {
@@ -521,6 +557,8 @@ static std::string settings_environment_ini() {
       "frame_rate_cap", "memory_budget_mb",   "deferred_vmem_threshold_mb", "vsync",
       "shader_cache",   "audio_buffer_ms",    "input_deadzone",
       "texture_quality", "log_lines",
+      "tfx_upscale",    "tfx_mode",           "tfx_internal_width",
+      "tfx_internal_height", "tfx_sharpness",
       "mod_profile",    "mod_path",           "mods_enabled",
       "theme_preset",   "bg_style",           "bg_brightness",
       "bg_motion", "startup_animation"};
@@ -576,8 +614,25 @@ int settings_apply_env() {
 
 void settings_clear_profile() {
   std::lock_guard<std::mutex> lock(g_mu);
-  if (g_profile_ini.empty()) return;
+  if (g_profile_ini.empty() && g_needs_ini.empty()) return;
+  g_needs_ini.clear();
   g_profile_ini.clear();
+  rebuild_live_settings();
+}
+
+void settings_set_game_needs_tfx(bool upscale, const std::string& mode,
+                                 int internal_width, int internal_height) {
+  std::string ini;
+  if (upscale) ini += "tfx_upscale=1\n";
+  if (mode == "fsr1" || mode == "integer" || mode == "rcas") {
+    ini += "tfx_mode=" + mode + "\n";
+  }
+  if (internal_width > 0 && internal_height > 0) {
+    ini += "tfx_internal_width=" + std::to_string(clamp_tfx_dim(internal_width, 320, 3840)) + "\n";
+    ini += "tfx_internal_height=" + std::to_string(clamp_tfx_dim(internal_height, 180, 2160)) + "\n";
+  }
+  std::lock_guard<std::mutex> lock(g_mu);
+  g_needs_ini = std::move(ini);
   rebuild_live_settings();
 }
 
@@ -961,6 +1016,11 @@ int settings_write_profile_stub(const std::string& dir,
     text += "\n# Any settings.ini key works here, for example:\n";
     text += "# resolution_scale=100\n";
     text += "# frame_rate_cap=60\n";
+    text += "# tfx_upscale=0\n";
+    text += "# tfx_mode=auto\n";
+    text += "# tfx_internal_width=1280\n";
+    text += "# tfx_internal_height=720\n";
+    text += "# tfx_sharpness=80\n";
     text += "# default_input=auto\n";
     text += "# input_deadzone=15\n";
     text += "# audio_buffer_ms=20\n";
@@ -1111,6 +1171,56 @@ extern "C" const char* trt_settings_shader_cache_dir() {
 extern "C" int trt_settings_texture_quality_int() {
   std::lock_guard<std::mutex> lk(g_mu);
   return g_live.texture_quality;
+}
+
+bool trt_settings_tfx_upscale() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_upscale;
+}
+
+std::string trt_settings_tfx_mode() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_mode;
+}
+
+int trt_settings_tfx_internal_width() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_internal_width;
+}
+
+int trt_settings_tfx_internal_height() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_internal_height;
+}
+
+int trt_settings_tfx_sharpness() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_sharpness;
+}
+
+extern "C" int trt_settings_tfx_upscale_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_upscale ? 1 : 0;
+}
+
+extern "C" int trt_settings_tfx_mode_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return tfx_mode_code(g_live.tfx_mode);
+}
+
+extern "C" int trt_settings_tfx_internal_width_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_internal_width;
+}
+
+extern "C" int trt_settings_tfx_internal_height_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_internal_height;
+}
+
+extern "C" int trt_settings_tfx_sharpness_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_sharpness;
 }
 
 int trt_settings_resolution_scale() {

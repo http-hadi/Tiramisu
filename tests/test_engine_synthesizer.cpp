@@ -1737,6 +1737,82 @@ int main() {
     trt_needs_live_reset_for_test();
   }
 
+  printf("== 26. Per-game TFX defaults in needs DB + live feed ==\n");
+  {
+    // (a) Default/legacy baked records leave TFX off while preserving per-game mode hints.
+    trt_game_needs n;
+    CHECK(trt_game_needs_lookup("Muck", nullptr, &n) && n.found &&
+              !n.tfx_upscale && n.tfx_mode && strcmp(n.tfx_mode, "auto") == 0 &&
+              n.tfx_internal_width == 0 && n.tfx_internal_height == 0,
+          "tfx-needs: legacy baked record defaults to tfx_upscale=false, mode=auto");
+    CHECK(trt_game_needs_lookup("Undertale", nullptr, &n) && n.found &&
+              !n.tfx_upscale && n.tfx_mode && strcmp(n.tfx_mode, "integer") == 0 &&
+              n.tfx_internal_width == 0 && n.tfx_internal_height == 0,
+          "tfx-needs: pixel-art baked record keeps tfx_upscale=false with integer mode hint");
+
+    // (b) TFX fixture row ("tfxtestgame"): lookup returns TFX fields and
+    // trt_synthesize_engine records them on the profile + profile.json.
+    CHECK(trt_game_needs_lookup("TFX Test Game", nullptr, &n) && n.found &&
+              n.tfx_upscale && n.tfx_mode && strcmp(n.tfx_mode, "fsr1") == 0 &&
+              n.tfx_internal_width == 1280 && n.tfx_internal_height == 720,
+          "tfx-needs: fixture lookup returns tfx_upscale=true, mode=fsr1, 1280x720");
+
+    const std::string root = "tests/out/needs_games/TFX Test Game";
+    mkdir(root.c_str(), 0755);
+    make_pe_with_imports(root + "/TfxTestGame.exe", 0x20b, {"d3d11.dll"});
+    trt_engine_profile prof;
+    CHECK(trt_synthesize_engine(root.c_str(), "TfxTestGame.exe", &prof),
+          "tfx-needs: fixture title synthesizes");
+    CHECK(prof.needs_tfx_upscale == true &&
+              prof.needs_tfx_mode == "fsr1" &&
+              prof.needs_tfx_internal_width == 1280 &&
+              prof.needs_tfx_internal_height == 720,
+          "tfx-needs: profile records TFX defaults from needs DB");
+    {
+      FILE* pj = fopen((root + "/.tiramisu/profile.json").c_str(), "r");
+      CHECK(pj != nullptr, "tfx-needs: profile.json is written for TFX fixture");
+      std::string text;
+      if (pj) {
+        char buf[1024];
+        size_t got;
+        while ((got = fread(buf, 1, sizeof(buf), pj)) > 0) text.append(buf, got);
+        fclose(pj);
+      }
+      CHECK(text.find("\"tfx\": { \"upscale\": true, \"mode\": \"fsr1\", "
+                      "\"internal_width\": 1280, \"internal_height\": 720 }") !=
+                std::string::npos,
+            "tfx-needs: profile.json records TFX fields");
+    }
+
+    // (c) Live-feed validation + override for TFX fields.
+    CHECK(!trt_needs_live_validate(R"([{"game":"BadMode","tfx_mode":"dlss"}])"),
+          "tfx-needs: live feed rejects invalid tfx_mode");
+    CHECK(!trt_needs_live_validate(R"([{"game":"BadWidth","tfx_internal_width":7680}])"),
+          "tfx-needs: live feed rejects out-of-range tfx_internal_width");
+    const std::string feed = "tests/out/needs_games/live-tfx-feed.json";
+    {
+      FILE* f = fopen(feed.c_str(), "w");
+      CHECK(f != nullptr, "tfx-needs: live TFX fixture opens for writing");
+      if (f) {
+        fputs("[{\"game\": \"TFX Live Game\", \"steam_appid\": 0, "
+              "\"engine_detail\": \"Live TFX\", \"anticheat\": \"none\", "
+              "\"runtimes\": [], \"shims\": [], \"notes\": \"live\", "
+              "\"sources\": [\"live-test\"], \"aliases\": [], "
+              "\"dll_overrides\": [], \"env_flags\": [], "
+              "\"tfx_upscale\": true, \"tfx_mode\": \"integer\", "
+              "\"tfx_internal_width\": 960, \"tfx_internal_height\": 540}]",
+              f);
+        fclose(f);
+      }
+    }
+    trt_needs_live_set_cache_path(feed.c_str());
+    CHECK(trt_game_needs_lookup("TFX Live Game", nullptr, &n) && n.found &&
+              n.tfx_upscale && n.tfx_mode && strcmp(n.tfx_mode, "integer") == 0 &&
+              n.tfx_internal_width == 960 && n.tfx_internal_height == 540,
+          "tfx-needs: live feed resolves TFX overrides");
+    trt_needs_live_reset_for_test();
+  }
+
   printf("ALL ENGINE SYNTHESIZER CHECKS PASSED CLEANLY.\n");
   return 0;
 }

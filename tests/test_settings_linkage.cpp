@@ -30,6 +30,11 @@ int trt_settings_input_deadzone(void);
 int trt_settings_memory_budget_mb(void);
 int trt_settings_deferred_vmem_threshold_mb(void);
 int trt_settings_audio_buffer_ms();
+int trt_settings_tfx_upscale_int(void);
+int trt_settings_tfx_mode_int(void);
+int trt_settings_tfx_internal_width_int(void);
+int trt_settings_tfx_internal_height_int(void);
+int trt_settings_tfx_sharpness_int(void);
 }
 
 static int g_pass = 0, g_fail = 0;
@@ -70,6 +75,16 @@ int main() {
         "trt_settings_deferred_vmem_threshold_mb is exported with C linkage");
   CHECK(&trt_settings_audio_buffer_ms != nullptr,
         "trt_settings_audio_buffer_ms is exported with C linkage");
+  CHECK(&trt_settings_tfx_upscale_int != nullptr,
+        "trt_settings_tfx_upscale_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_mode_int != nullptr,
+        "trt_settings_tfx_mode_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_internal_width_int != nullptr,
+        "trt_settings_tfx_internal_width_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_internal_height_int != nullptr,
+        "trt_settings_tfx_internal_height_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_sharpness_int != nullptr,
+        "trt_settings_tfx_sharpness_int is exported with C linkage");
 
   // Store values that differ from every built-in default, then read them
   // back through the bridge-side hooks.
@@ -84,6 +99,11 @@ int main() {
   s.memory_budget_mb = 3072;
   s.deferred_vmem_threshold_mb = 32;
   s.audio_buffer_ms = 30;
+  s.tfx_upscale = true;
+  s.tfx_mode = "fsr1";
+  s.tfx_internal_width = 1600;
+  s.tfx_internal_height = 900;
+  s.tfx_sharpness = 65;
   longan::settings_store(s, root);
 
   int mj = 0, mn = 0, bd = 0;
@@ -103,6 +123,15 @@ int main() {
         "deferred_vmem_threshold_mb=32 reaches the virtual memory pager");
   CHECK(trt_settings_audio_buffer_ms() == 30,
         "audio_buffer_ms=30 reaches the WASAPI bridge");
+  CHECK(trt_settings_tfx_upscale_int() == 1,
+        "tfx_upscale=true reaches the D3D bridge");
+  CHECK(trt_settings_tfx_mode_int() == 1,
+        "tfx_mode=fsr1 reaches the D3D bridge as code 1");
+  CHECK(trt_settings_tfx_internal_width_int() == 1600 &&
+            trt_settings_tfx_internal_height_int() == 900,
+        "tfx_internal_width/height reach the D3D bridge");
+  CHECK(trt_settings_tfx_sharpness_int() == 65,
+        "tfx_sharpness=65 reaches the D3D bridge");
 
   // win11_personality still floors the reported build at 22000 even when the
   // stored build is lower — the same rule the dashboard promises.

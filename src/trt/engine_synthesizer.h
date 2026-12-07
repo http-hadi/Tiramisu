@@ -139,6 +139,11 @@ struct trt_engine_profile {
   // pairs the host applies to the guest environment before entry.
   std::vector<std::string> needs_dll_overrides;
   std::vector<std::string> needs_env_flags;
+  // TFX (Tiramisu Flux) per-game defaults from data/game-needs.json (off by default).
+  bool needs_tfx_upscale = false;
+  std::string needs_tfx_mode = "auto";
+  int needs_tfx_internal_width = 0;   // 0 = use host/global default (1280x720)
+  int needs_tfx_internal_height = 0;
   // Writable per-title directory for launch evidence on read-only media.
   std::string report_dir;
   // Missing imports for which the loader may offer a fail-visible fallback.
@@ -166,6 +171,10 @@ struct trt_game_needs {
   const char* sources = nullptr;
   const char* dll_overrides = nullptr;  // comma-separated "module:bridge" pairs
   const char* env_flags = nullptr;      // comma-separated "KEY=VALUE" pairs
+  bool tfx_upscale = false;
+  const char* tfx_mode = nullptr;       // "auto" | "fsr1" | "integer" | "rcas"
+  uint32_t tfx_internal_width = 0;
+  uint32_t tfx_internal_height = 0;
 };
 
 struct trt_mounted_launch {

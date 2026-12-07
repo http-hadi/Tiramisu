@@ -248,6 +248,10 @@ struct trt_needs_row {
   const char* aliases;
   const char* dll_overrides;  // csv "module:bridge"
   const char* env_flags;      // csv "KEY=VALUE"
+  int tfx_upscale;
+  const char* tfx_mode;
+  uint32_t tfx_internal_width;
+  uint32_t tfx_internal_height;
 };
 struct trt_runtime_row {
   const char* runtime;
@@ -328,6 +332,10 @@ extern "C" bool trt_game_needs_lookup_for_app(uint32_t appid, const char* game_n
   out->sources = hit->sources;
   out->dll_overrides = hit->dll_overrides;
   out->env_flags = hit->env_flags;
+  out->tfx_upscale = hit->tfx_upscale != 0;
+  out->tfx_mode = (hit->tfx_mode && hit->tfx_mode[0]) ? hit->tfx_mode : "auto";
+  out->tfx_internal_width = hit->tfx_internal_width;
+  out->tfx_internal_height = hit->tfx_internal_height;
   return true;
 }
 
@@ -370,6 +378,12 @@ bool write_profile_json(const std::string& base_dir,
           json_escape(p->default_input_mode.empty() ? "auto" : p->default_input_mode).c_str());
   fprintf(pf, "  \"screen\": { \"width\": %d, \"height\": %d, \"fullscreen\": %s },\n",
           p->screen_width, p->screen_height, p->fullscreen ? "true" : "false");
+  fprintf(pf,
+          "  \"tfx\": { \"upscale\": %s, \"mode\": \"%s\", "
+          "\"internal_width\": %d, \"internal_height\": %d },\n",
+          p->needs_tfx_upscale ? "true" : "false",
+          json_escape(p->needs_tfx_mode.empty() ? "auto" : p->needs_tfx_mode).c_str(),
+          p->needs_tfx_internal_width, p->needs_tfx_internal_height);
   fprintf(pf, "  \"payload_complete\": %s,\n", p->payload_complete ? "true" : "false");
   fprintf(pf, "  \"missing_payload\": [");
   for (size_t i = 0; i < p->missing_payload.size(); ++i) {
@@ -448,7 +462,11 @@ bool write_profile_json(const std::string& base_dir,
   for (size_t i = 0; i < p->needs_env_flags.size(); ++i) {
     fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->needs_env_flags[i]).c_str());
   }
-  fprintf(pf, "]},\n");
+  fprintf(pf, "], \"tfx_upscale\": %s, \"tfx_mode\": \"%s\", "
+              "\"tfx_internal_width\": %d, \"tfx_internal_height\": %d},\n",
+          p->needs_tfx_upscale ? "true" : "false",
+          json_escape(p->needs_tfx_mode.empty() ? "auto" : p->needs_tfx_mode).c_str(),
+          p->needs_tfx_internal_width, p->needs_tfx_internal_height);
   fprintf(pf, "  \"synthesized_modules\": [");
   for (size_t i = 0; i < p->synthesized_modules.size(); ++i) {
     fprintf(pf, "%s\"%s\"", i ? ", " : "",
@@ -1544,7 +1562,26 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   //    Screen size is part of it: the console renders into a 1080p-class
   //    compositor inside a 5 GB Dev-Mode budget, so a title left on its
   //    4K/high-VRAM defaults spends that budget on buffers it cannot show.
+  //    Apply any per-game TFX internal resolution from data/game-needs.json
+  //    first (off by default); TRT_SCREEN still overrides when set.
   {
+    trt_game_needs early_needs;
+    if (trt_game_needs_lookup_for_app(aid, game_name.c_str(),
+                                      out_profile->main_exe_rel.c_str(),
+                                      &early_needs)) {
+      out_profile->needs_tfx_upscale = early_needs.tfx_upscale;
+      out_profile->needs_tfx_mode =
+          (early_needs.tfx_mode && early_needs.tfx_mode[0]) ? early_needs.tfx_mode : "auto";
+      out_profile->needs_tfx_internal_width = static_cast<int>(early_needs.tfx_internal_width);
+      out_profile->needs_tfx_internal_height = static_cast<int>(early_needs.tfx_internal_height);
+      if (early_needs.tfx_upscale && early_needs.tfx_internal_width >= 320u &&
+          early_needs.tfx_internal_height >= 240u &&
+          early_needs.tfx_internal_width <= 3840u &&
+          early_needs.tfx_internal_height <= 2160u) {
+        out_profile->screen_width = static_cast<int>(early_needs.tfx_internal_width);
+        out_profile->screen_height = static_cast<int>(early_needs.tfx_internal_height);
+      }
+    }
     const char* env_screen = getenv("TRT_SCREEN");
     int sw = 0, sh = 0;
     if (env_screen && sscanf(env_screen, "%dx%d", &sw, &sh) == 2 && sw >= 320 &&

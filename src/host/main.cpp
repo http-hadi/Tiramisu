@@ -2006,6 +2006,10 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
              "No supported Windows executable found for %s", exe.c_str());
     return r;
   }
+  longan::settings_set_game_needs_tfx(
+      synth_prof.needs_tfx_upscale, synth_prof.needs_tfx_mode,
+      synth_prof.needs_tfx_internal_width, synth_prof.needs_tfx_internal_height);
+  apply_bridge_launch_settings();
 
   struct launch_environment {
     struct entry {
@@ -2469,6 +2473,9 @@ const wchar_t* k_theme_choices[8] = {
 const wchar_t* k_bg_style_choices[8] = {
     L"Waves", L"Gradient", L"Solid", L"Aurora",
     L"Starfield", L"Particles", L"Plasma", L"Neon Grid"};
+const wchar_t* k_tfx_mode_choices[4] = {L"auto", L"fsr1", L"integer", L"rcas"};
+const wchar_t* k_tfx_res_choices[4] = {
+    L"720p (1280x720)", L"900p (1600x900)", L"540p (960x540)", L"Native (0x0)"};
 
 void sync_settings_rows() {
   const auto s = longan::settings_get_global();
@@ -2627,6 +2634,43 @@ void sync_settings_rows() {
   wcscpy(g_set_rows[i].label, L"Play startup animation");
   set_bool(g_set_rows[i], s.startup_animation);
   ++i;
+  // 29 TFX upscaling toggle
+  wcscpy(g_set_rows[i].label, L"TFX Upscaling (FSR 1)");
+  set_bool(g_set_rows[i], s.tfx_upscale);
+  ++i;
+  // 30 TFX mode
+  wcscpy(g_set_rows[i].label, L"TFX Upscale mode");
+  g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = true;
+  g_set_rows[i].is_int = false;
+  {
+    int mi = 0;
+    for (int k = 0; k < 4; ++k)
+      if (wcscmp(k_tfx_mode_choices[k], u82ws(s.tfx_mode).c_str()) == 0) mi = k;
+    wcscpy(g_set_rows[i].value, k_tfx_mode_choices[mi]);
+  }
+  ++i;
+  // 31 TFX internal resolution
+  wcscpy(g_set_rows[i].label, L"TFX internal resolution");
+  g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = true;
+  g_set_rows[i].is_int = false;
+  if (s.tfx_internal_width == 0 || s.tfx_internal_height == 0) {
+    wcscpy(g_set_rows[i].value, k_tfx_res_choices[3]);
+  } else if (s.tfx_internal_width == 1600 && s.tfx_internal_height == 900) {
+    wcscpy(g_set_rows[i].value, k_tfx_res_choices[1]);
+  } else if (s.tfx_internal_width == 960 && s.tfx_internal_height == 540) {
+    wcscpy(g_set_rows[i].value, k_tfx_res_choices[2]);
+  } else if (s.tfx_internal_width == 1280 && s.tfx_internal_height == 720) {
+    wcscpy(g_set_rows[i].value, k_tfx_res_choices[0]);
+  } else {
+    swprintf(g_set_rows[i].value, 64, L"%dx%d", s.tfx_internal_width, s.tfx_internal_height);
+  }
+  ++i;
+  // 32 TFX RCAS sharpness
+  wcscpy(g_set_rows[i].label, L"TFX RCAS sharpness (0-100)");
+  g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = false;
+  g_set_rows[i].is_int = true;
+  swprintf(g_set_rows[i].value, 64, L"%d", s.tfx_sharpness);
+  ++i;
   g_set_rows[longan::k_feedback_setting_row] = {};
   wcscpy(g_set_rows[i].label, L"Send feedback");
   wcscpy(g_set_rows[i].value, L"Open");
@@ -2689,6 +2733,20 @@ void apply_settings_rows() {
       s.check_for_updates = (wcscmp(r.value, L"1") == 0);
     } else if (i == 28) {
       s.startup_animation = (wcscmp(r.value, L"1") == 0);
+    } else if (i == 29) {
+      s.tfx_upscale = (wcscmp(r.value, L"1") == 0);
+    } else if (i == 30) {
+      if (wcscmp(r.value, L"fsr1") == 0) s.tfx_mode = "fsr1";
+      else if (wcscmp(r.value, L"integer") == 0) s.tfx_mode = "integer";
+      else if (wcscmp(r.value, L"rcas") == 0) s.tfx_mode = "rcas";
+      else s.tfx_mode = "auto";
+    } else if (i == 31) {
+      if (wcscmp(r.value, k_tfx_res_choices[0]) == 0) { s.tfx_internal_width = 1280; s.tfx_internal_height = 720; }
+      else if (wcscmp(r.value, k_tfx_res_choices[1]) == 0) { s.tfx_internal_width = 1600; s.tfx_internal_height = 900; }
+      else if (wcscmp(r.value, k_tfx_res_choices[2]) == 0) { s.tfx_internal_width = 960; s.tfx_internal_height = 540; }
+      else if (wcscmp(r.value, k_tfx_res_choices[3]) == 0) { s.tfx_internal_width = 0; s.tfx_internal_height = 0; }
+    } else if (i == 32) {
+      s.tfx_sharpness = _wtoi(r.value);
     }
   }
   if (!s.crash_report) longan::telemetry_purge_queue(g_local_state);
@@ -2757,6 +2815,8 @@ bool edit_setting_row(int dir) {
     else if (g_set_selected == 19) { list = k_tex_choices; count = 4; }
     else if (g_set_selected == 22) { list = k_theme_choices; count = 8; }
     else if (g_set_selected == 23) { list = k_bg_style_choices; count = 8; }
+    else if (g_set_selected == 30) { list = k_tfx_mode_choices; count = 4; }
+    else if (g_set_selected == 31) { list = k_tfx_res_choices; count = 4; }
     int cur = 0;
     for (int k = 0; k < count; ++k)
       if (wcscmp(r.value, list[k]) == 0) cur = k;
@@ -2772,6 +2832,7 @@ bool edit_setting_row(int dir) {
     else if (g_set_selected == 16) { step = 5; lo = 10; hi = 50; }
     else if (g_set_selected == 18) { step = 10; lo = 50; hi = 200; }
     else if (g_set_selected == 24) { step = 5; lo = 50; hi = 100; }
+    else if (g_set_selected == 32) { step = 5; lo = 0; hi = 100; }
     int v = _wtoi(r.value) + dir * step;
     if (v < lo) v = lo;
     if (v > hi) v = hi;

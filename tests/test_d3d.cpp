@@ -18,7 +18,9 @@
 #include "../src/trt/input.h"
 #include "../src/trt/bridge_user32.h"
 #include "../src/trt/bridge_d3d.h"
+#include "../src/trt/tfx_policy.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -164,6 +166,14 @@ static int TRT_GUEST_ABI get_alternate_backbuffer(u32 index, const void*, void**
 }
 static void TRT_GUEST_ABI prepare_present() {
   ++g_prepare_presents;
+}
+static unsigned g_tfx_upscale_calls = 0;
+static int g_tfx_upscale_result = 0;
+static trt_tfx_present_desc g_last_tfx_desc{};
+static int TRT_GUEST_ABI mock_upscale_present(const trt_tfx_present_desc* desc) {
+  ++g_tfx_upscale_calls;
+  if (desc) g_last_tfx_desc = *desc;
+  return g_tfx_upscale_result;
 }
 static int g_swapchain_format_result;
 static int TRT_GUEST_ABI set_swapchain_format(u32 width, u32 height, u32 format,
@@ -827,6 +837,253 @@ int main(int argc, char** argv) {
                                        &on12_dev, nullptr, nullptr) == 0x80004001u &&
             on12_dev == nullptr,
         "D3D11On12CreateDevice -> E_NOTIMPL fail-visible");
+
+  // ---- TFX (Tiramisu Flux) Phase 0 policy & bridge integration ----
+  printf("\nTFX (FSR 1 spatial upscaling) policy & bridge hooks:\n");
+  {
+    // Default-off no-op.
+    const trt_tfx_config off_cfg{};
+    CHECK(!off_cfg.enabled, "tfx_policy: config defaults to disabled");
+    const trt_tfx_render_size off_sz =
+        trt_tfx_resolve_render_size(off_cfg, 1920, 1080, 2560, 1440);
+    CHECK(off_sz.width == 1920 && off_sz.height == 1080 && !off_sz.overridden,
+          "tfx_policy: disabled config leaves render size unchanged");
+    const trt_tfx_pass_plan off_plan =
+        trt_tfx_select_pass(off_cfg, 1280, 720, 2560, 1440);
+    CHECK(off_plan.pass == TRT_TFX_PASS_NONE,
+          "tfx_policy: disabled config selects PASS_NONE");
+
+    // Mode selection: auto/fsr1 at 1:1 -> RCAS_ONLY; integer -> centered integer; upscale -> EASU_RCAS.
+    trt_tfx_config auto_cfg{};
+    auto_cfg.enabled = true;
+    auto_cfg.mode = TRT_TFX_MODE_AUTO;
+    const trt_tfx_pass_plan auto_1to1 =
+        trt_tfx_select_pass(auto_cfg, 1920, 1080, 1920, 1080);
+    CHECK(auto_1to1.pass == TRT_TFX_PASS_RCAS_ONLY &&
+              auto_1to1.viewport_width == 1920 && auto_1to1.viewport_height == 1080,
+          "tfx_policy: auto at 1:1 selects RCAS_ONLY");
+
+    trt_tfx_config fsr1_cfg{};
+    fsr1_cfg.enabled = true;
+    fsr1_cfg.mode = TRT_TFX_MODE_FSR1;
+    const trt_tfx_pass_plan fsr1_1to1 =
+        trt_tfx_select_pass(fsr1_cfg, 1280, 720, 1280, 720);
+    CHECK(fsr1_1to1.pass == TRT_TFX_PASS_RCAS_ONLY,
+          "tfx_policy: fsr1 at 1:1 selects RCAS_ONLY");
+
+    const trt_tfx_pass_plan fsr1_up =
+        trt_tfx_select_pass(fsr1_cfg, 1280, 720, 2560, 1440);
+    CHECK(fsr1_up.pass == TRT_TFX_PASS_EASU_RCAS &&
+              fsr1_up.viewport_width == 2560 && fsr1_up.viewport_height == 1440 &&
+              (fsr1_up.easu_const0[0] || fsr1_up.easu_const1[0] ||
+               fsr1_up.easu_const2[0] || fsr1_up.easu_const3[0]),
+          "tfx_policy: upscale selects EASU_RCAS with populated FSR 1 constants");
+
+    trt_tfx_config int_cfg{};
+    int_cfg.enabled = true;
+    int_cfg.mode = TRT_TFX_MODE_INTEGER;
+    const trt_tfx_pass_plan int_exact =
+        trt_tfx_select_pass(int_cfg, 1280, 720, 2560, 1440);
+    CHECK(int_exact.pass == TRT_TFX_PASS_INTEGER &&
+              int_exact.integer_scale == 2 &&
+              int_exact.viewport_x == 0 && int_exact.viewport_y == 0 &&
+              int_exact.viewport_width == 2560 && int_exact.viewport_height == 1440,
+          "tfx_policy: integer mode computes exact 2x scale for 1280x720 -> 2560x1440");
+
+    const trt_tfx_pass_plan int_centered =
+        trt_tfx_select_pass(int_cfg, 800, 600, 1920, 1080);
+    CHECK(int_centered.pass == TRT_TFX_PASS_INTEGER &&
+              int_centered.integer_scale == 1 &&
+              int_centered.viewport_width == 800 && int_centered.viewport_height == 600 &&
+              int_centered.viewport_x == 560 && int_centered.viewport_y == 240,
+          "tfx_policy: integer mode centers non-multiple viewport");
+
+    const trt_tfx_pass_plan int_letterbox =
+        trt_tfx_select_pass(int_cfg, 1280, 720, 2560, 1600);
+    CHECK(int_letterbox.pass == TRT_TFX_PASS_INTEGER &&
+              int_letterbox.integer_scale == 2 &&
+              int_letterbox.viewport_width == 2560 && int_letterbox.viewport_height == 1440 &&
+              int_letterbox.viewport_x == 0 && int_letterbox.viewport_y == 80,
+          "tfx_policy: integer mode centers 2x viewport vertically on 16:10 display");
+
+    // Render-size resolution: 720p cap, aspect ratio preservation, 0x0 native, RCAS, below-target.
+    const trt_tfx_render_size cap_720p =
+        trt_tfx_resolve_render_size(fsr1_cfg, 2560, 1440, 2560, 1440);
+    CHECK(cap_720p.width == 1280 && cap_720p.height == 720 && cap_720p.overridden,
+          "tfx_policy: 720p cap downsizes 1440p guest request to 1280x720");
+
+    const trt_tfx_render_size ar_wide =
+        trt_tfx_resolve_render_size(fsr1_cfg, 2560, 1080, 2560, 1080);
+    CHECK(ar_wide.width == 1280 && ar_wide.height == 540 && ar_wide.overridden,
+          "tfx_policy: 720p cap preserves 21:9 aspect ratio (1280x540)");
+
+    const trt_tfx_render_size ar_tall =
+        trt_tfx_resolve_render_size(fsr1_cfg, 1200, 1600, 2560, 1600);
+    CHECK(ar_tall.width == 540 && ar_tall.height == 720 && ar_tall.overridden,
+          "tfx_policy: 720p cap preserves 3:4 aspect ratio (540x720)");
+
+    trt_tfx_config native_cfg = fsr1_cfg;
+    native_cfg.internal_width = 0;
+    native_cfg.internal_height = 0;
+    const trt_tfx_render_size native_sz =
+        trt_tfx_resolve_render_size(native_cfg, 1920, 1080, 2560, 1440);
+    CHECK(native_sz.width == 1920 && native_sz.height == 1080 && !native_sz.overridden,
+          "tfx_policy: 0x0 internal size keeps guest size (native)");
+
+    trt_tfx_config rcas_cfg = fsr1_cfg;
+    rcas_cfg.mode = TRT_TFX_MODE_RCAS;
+    const trt_tfx_render_size rcas_sz =
+        trt_tfx_resolve_render_size(rcas_cfg, 2560, 1440, 2560, 1440);
+    CHECK(rcas_sz.width == 2560 && rcas_sz.height == 1440 && !rcas_sz.overridden,
+          "tfx_policy: RCAS mode leaves guest render size unchanged");
+
+    const trt_tfx_render_size small_sz =
+        trt_tfx_resolve_render_size(fsr1_cfg, 640, 360, 2560, 1440);
+    CHECK(small_sz.width == 640 && small_sz.height == 360 && !small_sz.overridden,
+          "tfx_policy: guest already below target internal size is preserved");
+
+    // Sharpness mapping: 80 -> 0.2, 100 -> 0.0, 0 -> 1.0 (and clamped bounds).
+    CHECK(fabsf(trt_tfx_sharpness_to_stops(80) - 0.2f) < 1e-5f,
+          "tfx_policy: sharpness 80 maps to 0.2 stops");
+    CHECK(fabsf(trt_tfx_sharpness_to_stops(100) - 0.0f) < 1e-5f,
+          "tfx_policy: sharpness 100 maps to 0.0 stops");
+    CHECK(fabsf(trt_tfx_sharpness_to_stops(0) - 1.0f) < 1e-5f,
+          "tfx_policy: sharpness 0 maps to 1.0 stops");
+    CHECK(fabsf(trt_tfx_sharpness_to_stops(-10) - 1.0f) < 1e-5f &&
+              fabsf(trt_tfx_sharpness_to_stops(150) - 0.0f) < 1e-5f,
+          "tfx_policy: sharpness clamps outside 0..100");
+
+    // Memory estimator.
+    const trt_tfx_memory_budget mem_none =
+        trt_tfx_estimate_memory(TRT_TFX_PASS_NONE, 1280, 720, 2560, 1440, 4, true, 4);
+    CHECK(mem_none.total_bytes == 0 && mem_none.easu_intermediate_bytes == 0 &&
+              mem_none.guest_resolve_bytes == 0 && mem_none.cbuffer_bytes == 0,
+          "tfx_policy: PASS_NONE estimates 0 bytes");
+
+    const trt_tfx_memory_budget mem_easu =
+        trt_tfx_estimate_memory(TRT_TFX_PASS_EASU_RCAS, 1280, 720, 2560, 1440, 4, true, 1);
+    CHECK(mem_easu.guest_backbuffer_bytes == 1280ULL * 720ULL * 4ULL &&
+              mem_easu.guest_resolve_bytes == 0 &&
+              mem_easu.easu_intermediate_bytes == 2560ULL * 1440ULL * 4ULL &&
+              mem_easu.rcas_src_copy_bytes == 0 &&
+              mem_easu.cbuffer_bytes == 80ULL &&
+              mem_easu.total_bytes == (1280ULL * 720ULL * 4ULL) +
+                                          (2560ULL * 1440ULL * 4ULL) + 80ULL,
+          "tfx_policy: EASU_RCAS memory budget sizes EASU target at display res + 80B cbuffer");
+
+    const trt_tfx_memory_budget mem_msaa =
+        trt_tfx_estimate_memory(TRT_TFX_PASS_EASU_RCAS, 1280, 720, 2560, 1440, 4, false, 4);
+    CHECK(mem_msaa.guest_backbuffer_bytes == 1280ULL * 720ULL * 4ULL * 4ULL &&
+              mem_msaa.guest_resolve_bytes == 1280ULL * 720ULL * 4ULL &&
+              mem_msaa.rcas_src_copy_bytes == 1280ULL * 720ULL * 4ULL &&
+              mem_msaa.cbuffer_bytes == 80ULL,
+          "tfx_policy: MSAA resolve counted only when sample_count > 1");
+
+    // String round-trips.
+    CHECK(trt_tfx_mode_from_string("fsr1") == TRT_TFX_MODE_FSR1 &&
+              trt_tfx_mode_from_string("integer") == TRT_TFX_MODE_INTEGER &&
+              trt_tfx_mode_from_string("rcas") == TRT_TFX_MODE_RCAS &&
+              trt_tfx_mode_from_string("auto") == TRT_TFX_MODE_AUTO &&
+              strcmp(trt_tfx_mode_name(TRT_TFX_MODE_FSR1), "fsr1") == 0 &&
+              strcmp(trt_tfx_pass_name(TRT_TFX_PASS_EASU_RCAS), "easu+rcas") == 0,
+          "tfx_policy: mode and pass string helpers match expected names");
+
+    // Bridge integration: D3D11 swapchain sizing + upscale_d3d11_present hook + fallback.
+    trt_gpu_set_tfx_config(nullptr);
+    CHECK(trt_gpu_tfx_is_enabled() == 0, "tfx bridge: disabled by default");
+
+    trt_tfx_settings tfx_on{};
+    tfx_on.enabled = 1;
+    tfx_on.mode = TRT_TFX_MODE_FSR1;
+    tfx_on.internal_width = 1280;
+    tfx_on.internal_height = 720;
+    tfx_on.sharpness = 80;
+    trt_gpu_set_tfx_config(&tfx_on);
+    trt_tfx_settings tfx_readback{};
+    trt_gpu_get_tfx_config(&tfx_readback);
+    CHECK(trt_gpu_tfx_is_enabled() == 1 && tfx_readback.enabled == 1 &&
+              tfx_readback.mode == TRT_TFX_MODE_FSR1 &&
+              tfx_readback.internal_width == 1280 &&
+              tfx_readback.internal_height == 720 &&
+              tfx_readback.sharpness == 80,
+          "tfx bridge: config override sets and reads back cleanly");
+
+    hooks.width = 2560;
+    hooks.height = 1440;
+    hooks.configure_d3d11_swapchain = &set_swapchain_format;
+    hooks.get_d3d11_backbuffer = &get_alternate_backbuffer;
+    hooks.prepare_d3d11_present = &prepare_present;
+    hooks.upscale_d3d11_present = &mock_upscale_present;
+    trt_gpu_set_hooks(&hooks);
+    trt_gpu_reset_render_stats();
+    g_prepare_presents = 0;
+    g_tfx_upscale_calls = 0;
+    g_tfx_upscale_result = 0;
+    g_last_tfx_desc = {};
+
+    u32 tfx_desc[18] = {};
+    tfx_desc[0] = 2560;
+    tfx_desc[1] = 1440;
+    tfx_desc[4] = 87;  // DXGI_FORMAT_B8G8R8A8_UNORM
+    tfx_desc[7] = 1;
+    tfx_desc[10] = 2;
+    tfx_desc[15] = 3;  // DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+    void* tfx_sc = nullptr;
+    void* tfx_dev = nullptr;
+    void* tfx_ctx = nullptr;
+    const u32 fl_11[] = {0xb000};
+    const int tfx_hr = trt_D3D11CreateDeviceAndSwapChain(
+        nullptr, 1, nullptr, 0, fl_11, 1, 7, tfx_desc, &tfx_sc, &tfx_dev,
+        nullptr, &tfx_ctx);
+    CHECK(tfx_hr == 0 && tfx_sc && g_requested_width == 1280 && g_requested_height == 720,
+          "tfx bridge: swapchain configures internal 1280x720 backbuffer for 1440p request");
+    if (tfx_sc) {
+      const void** tvt = *static_cast<const void***>(tfx_sc);
+      using pres_t = int (TRT_GUEST_ABI *)(void*, u32, u32);
+      using rb_t = int (TRT_GUEST_ABI *)(void*, u32, u32, u32, u32, u32);
+      CHECK(((pres_t)tvt[8])(tfx_sc, 0, 0) == 0 &&
+                g_tfx_upscale_calls == 1 && g_prepare_presents == 0 &&
+                g_last_tfx_desc.mode == TRT_TFX_PASS_EASU_RCAS &&
+                g_last_tfx_desc.src_width == 1280 && g_last_tfx_desc.src_height == 720 &&
+                g_last_tfx_desc.dst_width == 2560 && g_last_tfx_desc.dst_height == 1440 &&
+                g_last_tfx_desc.sharpness == 80,
+            "tfx bridge: Present routes through upscale_d3d11_present without fallback blit");
+
+      trt_tfx_stats tstats{};
+      trt_gpu_get_tfx_stats(&tstats);
+      CHECK(tstats.enabled == 1 && tstats.active_pass == TRT_TFX_PASS_EASU_RCAS &&
+                tstats.upscale_present_calls == 1 && tstats.easu_rcas_calls == 1 &&
+                tstats.fallback_calls == 0,
+            "tfx bridge: stats record active EASU_RCAS pass");
+
+      g_tfx_upscale_result = -1;
+      CHECK(((pres_t)tvt[8])(tfx_sc, 0, 0) == 0 &&
+                g_tfx_upscale_calls == 2 && g_prepare_presents == 1,
+            "tfx bridge: failed upscale_d3d11_present falls back to prepare_d3d11_present");
+      trt_gpu_get_tfx_stats(&tstats);
+      CHECK(tstats.fallback_calls == 1 && tstats.active_pass == TRT_TFX_PASS_NONE,
+            "tfx bridge: fallback increments fallback_calls");
+
+      trt_gpu_set_tfx_config(nullptr);
+      CHECK(trt_gpu_tfx_is_enabled() == 0, "tfx bridge: override clears back to disabled");
+      CHECK(((rb_t)tvt[13])(tfx_sc, 2, 2560, 1440, 87, 0) == 0 &&
+                g_requested_width == 2560 && g_requested_height == 1440,
+            "tfx bridge: ResizeBuffers restores native 2560x1440 once TFX is disabled");
+      CHECK(((pres_t)tvt[8])(tfx_sc, 0, 0) == 0 &&
+                g_tfx_upscale_calls == 2 && g_prepare_presents == 2,
+            "tfx bridge: Present skips upscale_d3d11_present while TFX is disabled");
+    }
+
+    trt_gpu_set_tfx_config(nullptr);
+    g_tfx_upscale_result = 0;
+    hooks.width = 1280;
+    hooks.height = 720;
+    hooks.configure_d3d11_swapchain = nullptr;
+    hooks.get_d3d11_backbuffer = nullptr;
+    hooks.prepare_d3d11_present = nullptr;
+    hooks.upscale_d3d11_present = nullptr;
+    trt_gpu_set_hooks(&hooks);
+  }
 
   printf("\nRESULT: %s\n", failures ? "FAILURES" : "ALL PASS");
   return failures ? 1 : 0;

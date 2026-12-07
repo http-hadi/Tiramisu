@@ -18,7 +18,8 @@
    "https://store.steampowered.com/api/appdetails?appids=945360",
    "https://lutris.net/api/installers/among-us",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "ATLYSS",
@@ -39,7 +40,8 @@
    "https://store.steampowered.com/api/appdetails?appids=2768430",
    "https://lutris.net/api/installers/atlyss",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Balatro",
@@ -57,7 +59,9 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=2379780",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false,
+  "tfx_mode": "integer"
  },
  {
   "game": "Bendy and the Ink Machine",
@@ -78,7 +82,8 @@
    "https://store.steampowered.com/api/appdetails?appids=622650",
    "https://lutris.net/api/installers/bendy-and-the-ink-machine",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Bloons TD Battles",
@@ -96,7 +101,8 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=444640",
    "https://lutris.net/api/installers/bloons-td-battles"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Brawlhalla",
@@ -115,7 +121,8 @@
    "https://store.steampowered.com/api/appdetails?appids=291550",
    "https://lutris.net/api/installers/brawlhalla",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Buckshot Roulette",
@@ -133,7 +140,8 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=2835570",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Celeste",
@@ -156,7 +164,9 @@
    "https://lutris.net/api/installers/celeste",
    "telemetry-2026-12-06",
    "https://www.pcgamingwiki.com/wiki/Celeste"
-  ]
+  ],
+  "tfx_upscale": false,
+  "tfx_mode": "integer"
  },
  {
   "game": "Content Warning",
@@ -176,7 +186,8 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=2881650",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Crab Game",
@@ -197,7 +208,8 @@
    "https://store.steampowered.com/api/appdetails?appids=1782210",
    "https://lutris.net/api/installers/crab-game",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Cuphead",
@@ -219,7 +231,8 @@
    "https://store.steampowered.com/api/appdetails?appids=268910",
    "https://lutris.net/api/installers/cuphead",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Dead Cells",
@@ -238,7 +251,9 @@
    "https://store.steampowered.com/api/appdetails?appids=588650",
    "https://lutris.net/api/installers/dead-cells",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false,
+  "tfx_mode": "integer"
  },
  {
   "game": "ELDEN RING",
@@ -258,7 +273,8 @@
    "https://github.com/Open-Wine-Components/umu-protonfixes/blob/main/gamefixes-steam/1245620.py",
    "https://lutris.net/api/installers/elden-ring",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Five Nights at Freddy's",
@@ -276,7 +292,8 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=319510",
    "https://lutris.net/api/installers/five-nights-at-freddys"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Geometry Dash",
@@ -295,7 +312,8 @@
    "https://store.steampowered.com/api/appdetails?appids=322170",
    "https://lutris.net/api/installers/geometry-dash",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "anticheat": "BattlEye",
@@ -314,7 +332,8 @@
   "source_urls": [
    "telemetry-2026-12-06"
   ],
-  "steam_appid": 271590
+  "steam_appid": 271590,
+  "tfx_upscale": false
  },
  {
   "game": "Grand Theft Auto V Enhanced",
@@ -337,7 +356,8 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=3240220",
    "https://lutris.net/api/installers/grand-theft-auto-v"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Hades",
@@ -365,7 +385,8 @@
    "https://store.steampowered.com/api/appdetails?appids=1145360",
    "https://lutris.net/api/installers/hades",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Hello Neighbor",
@@ -386,7 +407,8 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=521890",
    "https://lutris.net/api/installers/hello-neighbor"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Hollow Knight",
@@ -407,7 +429,8 @@
    "https://store.steampowered.com/api/appdetails?appids=367520",
    "https://lutris.net/api/installers/hollow-knight",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Hollow Knight: Silksong",
@@ -424,7 +447,8 @@
   "notes": "Sourced from Steam/PCGW/Lutris",
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=1030300"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "HoloCure - Save the Fans!",
@@ -442,7 +466,9 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=2420510",
    "https://lutris.net/api/installers/holocure"
-  ]
+  ],
+  "tfx_upscale": false,
+  "tfx_mode": "integer"
  },
  {
   "game": "Knight Squad",
@@ -462,7 +488,8 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=294000",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Lethal Company",
@@ -483,7 +510,8 @@
    "https://store.steampowered.com/api/appdetails?appids=1966720",
    "https://lutris.net/api/installers/lethal-company",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Muck",
@@ -504,7 +532,8 @@
    "https://store.steampowered.com/api/appdetails?appids=1625450",
    "https://lutris.net/api/installers/muck",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "PEAK",
@@ -524,7 +553,8 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=3527290",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Risk of Rain 2",
@@ -548,7 +578,8 @@
   ],
   "aliases": [
    "Risk of Rain ii"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Rivals of Aether 2",
@@ -569,7 +600,8 @@
   ],
   "aliases": [
    "Rivals of Aether II"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "SimCity™ 4 Deluxe",
@@ -589,7 +621,8 @@
   ],
   "aliases": [
    "SimCity™ 4 Deluxe Edition"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Slay the Spire",
@@ -608,7 +641,8 @@
    "https://store.steampowered.com/api/appdetails?appids=646570",
    "https://lutris.net/api/installers/slay-the-spire",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Sonic Mega Collection Plus",
@@ -625,7 +659,8 @@
   "notes": "Sourced from Steam/PCGW/Lutris",
   "source_urls": [
    "https://lutris.net/api/installers/sonic-mega-collection-plus"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Stardew Valley",
@@ -644,7 +679,9 @@
    "https://store.steampowered.com/api/appdetails?appids=413150",
    "https://lutris.net/api/installers/stardew-valley",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false,
+  "tfx_mode": "integer"
  },
  {
   "game": "Terraria",
@@ -665,7 +702,9 @@
    "https://store.steampowered.com/api/appdetails?appids=105600",
    "https://lutris.net/api/installers/terraria",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false,
+  "tfx_mode": "integer"
  },
  {
   "game": "Tony Hawk's™ Pro Skater™ 1 + 2",
@@ -685,7 +724,8 @@
   ],
   "aliases": [
    "Tony Hawk's™ Pro Skater™ 1 + ii"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "ULTRAKILL",
@@ -706,7 +746,8 @@
    "https://store.steampowered.com/api/appdetails?appids=1229490",
    "https://lutris.net/api/installers/ultrakill",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Undertale",
@@ -725,7 +766,9 @@
    "https://store.steampowered.com/api/appdetails?appids=391540",
    "https://lutris.net/api/installers/undertale",
    "telemetry-2026-12-06"
-  ]
+  ],
+  "tfx_upscale": false,
+  "tfx_mode": "integer"
  },
  {
   "game": "Vampire Survivors",
@@ -743,7 +786,9 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=1794680",
    "https://lutris.net/api/installers/vampire-survivors"
-  ]
+  ],
+  "tfx_upscale": false,
+  "tfx_mode": "integer"
  },
  {
   "game": "WEBFISHING",
@@ -762,7 +807,8 @@
    "https://store.steampowered.com/api/appdetails?appids=3146520",
    "telemetry-2026-12-06",
    "https://steamdb.info/app/3146520/info/"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Worms Crazy Golf",
@@ -780,7 +826,8 @@
   "source_urls": [
    "https://store.steampowered.com/api/appdetails?appids=70620",
    "https://lutris.net/api/installers/worms-crazy-golf"
-  ]
+  ],
+  "tfx_upscale": false
  },
  {
   "game": "Override Test Game",
@@ -799,6 +846,28 @@
   ],
   "anticheat": "none",
   "notes": "TEST FIXTURE — synthetic title used by tests/test_engine_synthesizer.cpp section 24, not a real game",
+  "source_urls": [
+   "test-fixture"
+  ],
+  "tfx_upscale": false
+ },
+ {
+  "game": "TFX Test Game",
+  "steam_appid": 0,
+  "engine": "Unknown",
+  "engine_detail": "TEST FIXTURE",
+  "scripting": null,
+  "graphics_api": [],
+  "middleware": [],
+  "runtimes": [],
+  "dll_overrides": [],
+  "env_flags": [],
+  "tfx_upscale": true,
+  "tfx_mode": "fsr1",
+  "tfx_internal_width": 1280,
+  "tfx_internal_height": 720,
+  "anticheat": "none",
+  "notes": "TEST FIXTURE — synthetic title used by tests/test_engine_synthesizer.cpp section 26, not a real game",
   "source_urls": [
    "test-fixture"
   ]

@@ -16,9 +16,12 @@
 #include "../trt/bridge_d3d.h"
 #include "../trt/bridge_d3d12.h"
 #include "../trt/bridge_d3dx.h"
+#include "../trt/tfx_policy.h"
+#include "../trt/fsr1/tfx_fsr1_embedded.h"
 #include "../trt/input.h"
 #include "../trt/bridge_img.h"
 #include <algorithm>
+#include <cstring>
 
 #include <d3d11on12.h>
 #include <d3d12.h>
@@ -627,6 +630,8 @@ HRESULT resize_d3d11_backbuffers(u32 width, u32 height, u32 format) {
   return hr;
 }
 
+void release_tfx_easu_target();
+
 void release_guest_backbuffer() {
   g_active_buffer_serial = 0;
   if (g_guest_backbuffer && trt_esram_is_active()) {
@@ -637,13 +642,17 @@ void release_guest_backbuffer() {
   g_guest_backbuffer = nullptr;
   g_guest_resolved = nullptr;
   g_guest_resolve_format = DXGI_FORMAT_UNKNOWN;
+  release_tfx_easu_target();
 }
 
 int TRT_GUEST_ABI configure_d3d11_swapchain(u32 width, u32 height, u32 format,
                                           u32 buffer_count, u32 swap_effect,
                                           u32 sample_count, u32 sample_quality) {
   if (!g_swap || !g_device || !width || !height) return E_INVALIDARG;
-  if (!trt_gpu_d3d11_uses_stable_backbuffer(buffer_count, swap_effect)) {
+  const bool tfx_scaled = trt_gpu_tfx_is_enabled() != 0 && (width != g_w || height != g_h);
+  const u32 swap_w = tfx_scaled ? g_w : width;
+  const u32 swap_h = tfx_scaled ? g_h : height;
+  if (!trt_gpu_d3d11_uses_stable_backbuffer(buffer_count, swap_effect) && !tfx_scaled) {
     const HRESULT hr = resize_d3d11_backbuffers(width, height, format);
     if (SUCCEEDED(hr)) release_guest_backbuffer();
     return hr;
@@ -666,7 +675,7 @@ int TRT_GUEST_ABI configure_d3d11_swapchain(u32 width, u32 height, u32 format,
     if (format == DXGI_FORMAT_UNKNOWN) guest_format = current.Format;
     if (current.Width == width && current.Height == height && current.Format == guest_format &&
         current.SampleDesc.Count == sample_count && current.SampleDesc.Quality == sample_quality)
-      return resize_d3d11_backbuffers(width, height, format);
+      return resize_d3d11_backbuffers(swap_w, swap_h, format);
   }
   D3D11_TEXTURE2D_DESC texture{};
   texture.Width = width;
@@ -695,7 +704,7 @@ int TRT_GUEST_ABI configure_d3d11_swapchain(u32 width, u32 height, u32 format,
         g_device->CreateTexture2D(&resolve_desc, nullptr, resolved.put());
     if (FAILED(resolve_created)) return resolve_created;
   }
-  const HRESULT resized = resize_d3d11_backbuffers(width, height, format);
+  const HRESULT resized = resize_d3d11_backbuffers(swap_w, swap_h, format);
   if (FAILED(resized)) return resized;
   release_guest_backbuffer();
   if (trt_esram_is_active()) {
@@ -1213,13 +1222,10 @@ bool ensure_d3d11_blit_pipe() {
   return true;
 }
 
-bool blit_texture_to_backbuffer(ID3D11Texture2D* src, ID3D11Texture2D* dst) {
-  if (!src || !dst || !g_device || !g_ctx || !ensure_d3d11_blit_pipe()) return false;
-  D3D11_TEXTURE2D_DESC sd{}, dd{};
-  src->GetDesc(&sd);
-  dst->GetDesc(&dd);
-
-  ID3D11Texture2D* sample_tex = src;
+bool ensure_srv_for_texture(ID3D11Texture2D* src, const D3D11_TEXTURE2D_DESC& sd,
+                            ID3D11Texture2D*& out_sample_tex,
+                            winrt::com_ptr<ID3D11ShaderResourceView>& out_srv) {
+  out_sample_tex = src;
   if (!(sd.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
     if (!g_blit_pipe.srv_copy || g_blit_pipe.srv_copy_w != sd.Width ||
         g_blit_pipe.srv_copy_h != sd.Height || g_blit_pipe.srv_copy_fmt != sd.Format) {
@@ -1237,16 +1243,48 @@ bool blit_texture_to_backbuffer(ID3D11Texture2D* src, ID3D11Texture2D* dst) {
       g_blit_pipe.srv_copy_h = sd.Height;
       g_blit_pipe.srv_copy_fmt = sd.Format;
     }
-    sample_tex = g_blit_pipe.srv_copy.get();
+    out_sample_tex = g_blit_pipe.srv_copy.get();
   }
-
   D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
   srvd.Format = srv_format_for(sd.Format);
   srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
   srvd.Texture2D.MipLevels = 1;
+  return SUCCEEDED(g_device->CreateShaderResourceView(out_sample_tex, &srvd, out_srv.put()));
+}
+
+void draw_fullscreen_quad(ID3D11RenderTargetView* rtv, float vp_x, float vp_y,
+                          float vp_w, float vp_h, ID3D11PixelShader* ps,
+                          ID3D11ShaderResourceView* srv, ID3D11Buffer* cbuf,
+                          bool bind_sampler) {
+  g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+  const float zero_bf[4] = {0, 0, 0, 0};
+  g_ctx->OMSetBlendState(g_blit_pipe.blend.get(), zero_bf, 0xFFFFFFFFu);
+  g_ctx->OMSetDepthStencilState(g_blit_pipe.dss.get(), 0);
+  g_ctx->RSSetState(g_blit_pipe.rs.get());
+  D3D11_VIEWPORT vp{vp_x, vp_y, vp_w, vp_h, 0.0f, 1.0f};
+  g_ctx->RSSetViewports(1, &vp);
+  g_ctx->IASetInputLayout(nullptr);
+  g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  g_ctx->VSSetShader(g_blit_pipe.vs.get(), nullptr, 0);
+  g_ctx->PSSetShader(ps, nullptr, 0);
+  g_ctx->PSSetShaderResources(0, 1, &srv);
+  if (bind_sampler) {
+    ID3D11SamplerState* new_samp = g_blit_pipe.samp.get();
+    g_ctx->PSSetSamplers(0, 1, &new_samp);
+  }
+  if (cbuf) g_ctx->PSSetConstantBuffers(0, 1, &cbuf);
+  g_ctx->Draw(3, 0);
+}
+
+bool blit_texture_to_backbuffer(ID3D11Texture2D* src, ID3D11Texture2D* dst) {
+  if (!src || !dst || !g_device || !g_ctx || !ensure_d3d11_blit_pipe()) return false;
+  D3D11_TEXTURE2D_DESC sd{}, dd{};
+  src->GetDesc(&sd);
+  dst->GetDesc(&dd);
+
+  ID3D11Texture2D* sample_tex = src;
   winrt::com_ptr<ID3D11ShaderResourceView> srv;
-  if (FAILED(g_device->CreateShaderResourceView(sample_tex, &srvd, srv.put())))
-    return false;
+  if (!ensure_srv_for_texture(src, sd, sample_tex, srv)) return false;
 
   winrt::com_ptr<ID3D11RenderTargetView> rtv;
   const bool src_is_srgb = (sd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
@@ -1269,24 +1307,8 @@ bool blit_texture_to_backbuffer(ID3D11Texture2D* src, ID3D11Texture2D* dst) {
   g_ctx->SwapDeviceContextState(g_blit_pipe.state.get(), guest_state.put());
   if (sample_tex != src) g_ctx->CopyResource(sample_tex, src);
 
-  // Execute fullscreen scaled / format-converting blit.
-  ID3D11RenderTargetView* new_rtv = rtv.get();
-  g_ctx->OMSetRenderTargets(1, &new_rtv, nullptr);
-  const float zero_bf[4] = {0, 0, 0, 0};
-  g_ctx->OMSetBlendState(g_blit_pipe.blend.get(), zero_bf, 0xFFFFFFFFu);
-  g_ctx->OMSetDepthStencilState(g_blit_pipe.dss.get(), 0);
-  g_ctx->RSSetState(g_blit_pipe.rs.get());
-  D3D11_VIEWPORT vp{0.0f, 0.0f, (float)dd.Width, (float)dd.Height, 0.0f, 1.0f};
-  g_ctx->RSSetViewports(1, &vp);
-  g_ctx->IASetInputLayout(nullptr);
-  g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  g_ctx->VSSetShader(g_blit_pipe.vs.get(), nullptr, 0);
-  g_ctx->PSSetShader(g_blit_pipe.ps.get(), nullptr, 0);
-  ID3D11ShaderResourceView* new_srv = srv.get();
-  ID3D11SamplerState* new_samp = g_blit_pipe.samp.get();
-  g_ctx->PSSetShaderResources(0, 1, &new_srv);
-  g_ctx->PSSetSamplers(0, 1, &new_samp);
-  g_ctx->Draw(3, 0);
+  draw_fullscreen_quad(rtv.get(), 0.0f, 0.0f, (float)dd.Width, (float)dd.Height,
+                       g_blit_pipe.ps.get(), srv.get(), nullptr, true);
 
   // Drop references to the swapchain buffer before preserving the blit state.
   g_ctx->ClearState();
@@ -1302,7 +1324,159 @@ bool blit_texture_to_backbuffer(ID3D11Texture2D* src, ID3D11Texture2D* dst) {
   }
   return true;
 }
+
+class tfx_shader_include final : public ID3DInclude {
+ public:
+  HRESULT __stdcall Open(D3D_INCLUDE_TYPE, LPCSTR pFileName, LPCVOID,
+                         LPCVOID* ppData, UINT* pBytes) noexcept override {
+    if (!pFileName || !ppData || !pBytes) return E_INVALIDARG;
+    const char* slash = strrchr(pFileName, '/');
+    const char* bslash = strrchr(pFileName, '\\');
+    const char* base = pFileName;
+    if (slash && slash + 1 > base) base = slash + 1;
+    if (bslash && bslash + 1 > base) base = bslash + 1;
+    if (_stricmp(base, "ffx_a.h") == 0) {
+      *ppData = k_ffx_a_h;
+      *pBytes = static_cast<UINT>(k_ffx_a_h_len);
+      return S_OK;
+    }
+    if (_stricmp(base, "ffx_fsr1.h") == 0) {
+      *ppData = k_ffx_fsr1_h;
+      *pBytes = static_cast<UINT>(k_ffx_fsr1_h_len);
+      return S_OK;
+    }
+    return E_FAIL;
+  }
+  HRESULT __stdcall Close(LPCVOID) noexcept override { return S_OK; }
+};
+
+struct tfx_cbuffer_data {
+  u32 const0[4];
+  u32 const1[4];
+  u32 const2[4];
+  u32 const3[4];
+  u32 params[4];
+};
+static_assert(sizeof(tfx_cbuffer_data) == 80, "TFX cbuffer must be 80 bytes");
+
+struct d3d11_tfx_pipe {
+  winrt::com_ptr<ID3D11PixelShader> ps_easu;
+  winrt::com_ptr<ID3D11PixelShader> ps_rcas;
+  winrt::com_ptr<ID3D11PixelShader> ps_integer;
+  winrt::com_ptr<ID3D11Buffer> cbuffer;
+  winrt::com_ptr<ID3D11Texture2D> easu_tex;
+  winrt::com_ptr<ID3D11RenderTargetView> easu_rtv;
+  winrt::com_ptr<ID3D11ShaderResourceView> easu_srv;
+  u32 easu_w = 0, easu_h = 0;
+  DXGI_FORMAT easu_fmt = DXGI_FORMAT_UNKNOWN;
+  bool init_attempted = false;
+  bool ready = false;
+  int logged_pass = -1;
+} g_tfx_pipe;
+
+bool compile_tfx_ps(const char* macro_name, winrt::com_ptr<ID3D11PixelShader>& out_ps) {
+  tfx_shader_include incl;
+  const D3D_SHADER_MACRO macros[] = {{macro_name, "1"}, {nullptr, nullptr}};
+  winrt::com_ptr<ID3DBlob> psb, err;
+  const HRESULT hr = D3DCompile(k_tfx_fsr1_hlsl, k_tfx_fsr1_hlsl_len, "tfx_fsr1.hlsl",
+                                macros, &incl, "main", "ps_5_0", 0, 0, psb.put(), err.put());
+  if (FAILED(hr)) {
+    char line[256];
+    const char* msg = err ? static_cast<const char*>(err->GetBufferPointer()) : "unknown";
+    snprintf(line, sizeof(line), "tfx: FSR1 compile %s failed (0x%08lx): %.160s",
+             macro_name, static_cast<unsigned long>(hr), msg);
+    longan::log_line(line);
+    return false;
+  }
+  return SUCCEEDED(g_device->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(),
+                                               nullptr, out_ps.put()));
+}
+
+bool ensure_d3d11_tfx_pipe() {
+  if (g_tfx_pipe.ready) return true;
+  if (g_tfx_pipe.init_attempted || !g_device) return false;
+  g_tfx_pipe.init_attempted = true;
+  if (g_device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) return false;
+  if (!ensure_d3d11_blit_pipe()) return false;
+  if (!compile_tfx_ps("TFX_PASS_EASU", g_tfx_pipe.ps_easu) ||
+      !compile_tfx_ps("TFX_PASS_RCAS", g_tfx_pipe.ps_rcas) ||
+      !compile_tfx_ps("TFX_PASS_INTEGER", g_tfx_pipe.ps_integer))
+    return false;
+  D3D11_BUFFER_DESC cbd{};
+  cbd.ByteWidth = sizeof(tfx_cbuffer_data);
+  cbd.Usage = D3D11_USAGE_DYNAMIC;
+  cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+  if (FAILED(g_device->CreateBuffer(&cbd, nullptr, g_tfx_pipe.cbuffer.put()))) return false;
+  g_tfx_pipe.ready = true;
+  longan::log_line("tfx: FSR 1 (EASU + RCAS + integer) shader pipeline ready");
+  return true;
+}
+
+bool ensure_tfx_easu_target(u32 w, u32 h, DXGI_FORMAT fmt) {
+  if (g_tfx_pipe.easu_tex && g_tfx_pipe.easu_w == w &&
+      g_tfx_pipe.easu_h == h && g_tfx_pipe.easu_fmt == fmt)
+    return true;
+  release_tfx_easu_target();
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = w;
+  td.Height = h;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = fmt;
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  if (FAILED(g_device->CreateTexture2D(&td, nullptr, g_tfx_pipe.easu_tex.put())) ||
+      FAILED(g_device->CreateRenderTargetView(g_tfx_pipe.easu_tex.get(), nullptr,
+                                              g_tfx_pipe.easu_rtv.put())) ||
+      FAILED(g_device->CreateShaderResourceView(g_tfx_pipe.easu_tex.get(), nullptr,
+                                                g_tfx_pipe.easu_srv.put()))) {
+    release_tfx_easu_target();
+    return false;
+  }
+  g_tfx_pipe.easu_w = w;
+  g_tfx_pipe.easu_h = h;
+  g_tfx_pipe.easu_fmt = fmt;
+  return true;
+}
+
+bool tfx_write_cbuffer(const tfx_cbuffer_data& data) {
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(g_ctx->Map(g_tfx_pipe.cbuffer.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+    return false;
+  memcpy(mapped.pData, &data, sizeof(data));
+  g_ctx->Unmap(g_tfx_pipe.cbuffer.get(), 0);
+  return true;
+}
+
+void resolve_guest_present_source(ID3D11Texture2D* back, ID3D11Texture2D*& out_src,
+                                  u32& out_samples) {
+  out_src = back;
+  out_samples = 1u;
+  if (g_guest_backbuffer) {
+    out_src = g_guest_backbuffer.get();
+    D3D11_TEXTURE2D_DESC gdesc{};
+    g_guest_backbuffer->GetDesc(&gdesc);
+    out_samples = gdesc.SampleDesc.Count > 1u ? gdesc.SampleDesc.Count : 1u;
+    if (g_guest_resolved) {
+      g_ctx->ResolveSubresource(g_guest_resolved.get(), 0, out_src, 0, g_guest_resolve_format);
+      out_src = g_guest_resolved.get();
+    }
+  }
+}
+
 }  // namespace
+
+void release_tfx_easu_target() {
+  g_tfx_pipe.easu_srv = nullptr;
+  g_tfx_pipe.easu_rtv = nullptr;
+  g_tfx_pipe.easu_tex = nullptr;
+  g_tfx_pipe.easu_w = 0;
+  g_tfx_pipe.easu_h = 0;
+  g_tfx_pipe.easu_fmt = DXGI_FORMAT_UNKNOWN;
+  trt_gpu_set_tfx_allocated_bytes(0);
+}
 
 // In-game overlay composite: ui.cpp draws the menu into the backbuffer the
 // prepare hook just filled. ui_overlay_composite() no-ops unless the menu
@@ -1329,14 +1503,10 @@ void TRT_GUEST_ABI prepare_d3d11_present() {
   end_guest_draw_sample();
   winrt::com_ptr<ID3D11Texture2D> back;
   if (SUCCEEDED(g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), back.put_void()))) {
-    auto* present_source = back.get();
+    ID3D11Texture2D* present_source = nullptr;
+    u32 sample_count = 1u;
+    resolve_guest_present_source(back.get(), present_source, sample_count);
     if (g_guest_backbuffer) {
-      present_source = g_guest_backbuffer.get();
-      if (g_guest_resolved) {
-        g_ctx->ResolveSubresource(g_guest_resolved.get(), 0, present_source, 0,
-                                  g_guest_resolve_format);
-        present_source = g_guest_resolved.get();
-      }
       D3D11_TEXTURE2D_DESC sd{}, dd{};
       present_source->GetDesc(&sd);
       back->GetDesc(&dd);
@@ -1359,6 +1529,187 @@ void TRT_GUEST_ABI prepare_d3d11_present() {
   }
   draw_guest_pointer();
   begin_guest_draw_sample();
+}
+
+int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
+  if (!desc || !g_swap || !g_ctx || !g_device) return (int)E_FAIL;
+  if (!ensure_d3d11_tfx_pipe()) return (int)E_FAIL;
+  end_guest_draw_sample();
+
+  winrt::com_ptr<ID3D11Texture2D> back;
+  if (FAILED(g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), back.put_void()))) {
+    draw_guest_pointer();
+    begin_guest_draw_sample();
+    return (int)E_FAIL;
+  }
+
+  ID3D11Texture2D* present_source = nullptr;
+  u32 sample_count = 1u;
+  resolve_guest_present_source(back.get(), present_source, sample_count);
+
+  D3D11_TEXTURE2D_DESC sd{}, dd{};
+  present_source->GetDesc(&sd);
+  back->GetDesc(&dd);
+
+  trt_tfx_pass_plan eff{};
+  if (sd.Width == desc->src_width && sd.Height == desc->src_height &&
+      dd.Width == desc->dst_width && dd.Height == desc->dst_height) {
+    eff.pass = static_cast<int>(desc->mode);
+    eff.src_width = desc->src_width;
+    eff.src_height = desc->src_height;
+    eff.dst_width = desc->dst_width;
+    eff.dst_height = desc->dst_height;
+    eff.integer_scale = desc->integer_scale;
+    eff.viewport_x = desc->viewport_x;
+    eff.viewport_y = desc->viewport_y;
+    eff.viewport_width = desc->viewport_width;
+    eff.viewport_height = desc->viewport_height;
+    memcpy(eff.easu_const0, desc->easu_const0, sizeof(eff.easu_const0));
+    memcpy(eff.easu_const1, desc->easu_const1, sizeof(eff.easu_const1));
+    memcpy(eff.easu_const2, desc->easu_const2, sizeof(eff.easu_const2));
+    memcpy(eff.easu_const3, desc->easu_const3, sizeof(eff.easu_const3));
+    memcpy(eff.rcas_const0, desc->rcas_const0, sizeof(eff.rcas_const0));
+  } else {
+    trt_tfx_config live_cfg{};
+    live_cfg.enabled = true;
+    live_cfg.mode = static_cast<int>(desc->requested_mode);
+    live_cfg.internal_width = sd.Width;
+    live_cfg.internal_height = sd.Height;
+    live_cfg.sharpness = static_cast<int>(desc->sharpness);
+    eff = trt_tfx_select_pass(live_cfg, sd.Width, sd.Height, dd.Width, dd.Height);
+  }
+  if (eff.pass == TRT_TFX_PASS_NONE) {
+    draw_guest_pointer();
+    begin_guest_draw_sample();
+    return (int)E_FAIL;
+  }
+
+  const bool is_fp16 = (sd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                        sd.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS);
+  const bool is_srgb = (sd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                        sd.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+  const u32 src_color_mode = is_fp16 ? 2u : (is_srgb ? 1u : 0u);
+  const u32 bpp = is_fp16 ? 8u : 4u;
+  const bool src_has_srv = (sd.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
+
+  ID3D11Texture2D* sample_tex = present_source;
+  winrt::com_ptr<ID3D11ShaderResourceView> src_srv;
+  winrt::com_ptr<ID3D11RenderTargetView> back_rtv;
+  if (!ensure_srv_for_texture(present_source, sd, sample_tex, src_srv) ||
+      FAILED(g_device->CreateRenderTargetView(back.get(), nullptr, back_rtv.put()))) {
+    draw_guest_pointer();
+    begin_guest_draw_sample();
+    return (int)E_FAIL;
+  }
+
+  if (eff.pass == TRT_TFX_PASS_EASU_RCAS) {
+    const DXGI_FORMAT inter_fmt =
+        is_fp16 ? DXGI_FORMAT_R16G16B16A16_FLOAT : sanitize_flip_fmt(dd.Format);
+    if (!ensure_tfx_easu_target(dd.Width, dd.Height, inter_fmt)) {
+      draw_guest_pointer();
+      begin_guest_draw_sample();
+      return (int)E_FAIL;
+    }
+  } else {
+    release_tfx_easu_target();
+  }
+
+  const auto budget = trt_tfx_estimate_memory(
+      eff.pass, sd.Width, sd.Height, dd.Width, dd.Height, bpp, src_has_srv, sample_count);
+  trt_gpu_set_tfx_allocated_bytes(budget.total_bytes);
+
+  winrt::com_ptr<ID3DDeviceContextState> guest_state;
+  g_ctx->SwapDeviceContextState(g_blit_pipe.state.get(), guest_state.put());
+  if (sample_tex != present_source) g_ctx->CopyResource(sample_tex, present_source);
+
+  bool ok = true;
+  if (eff.pass == TRT_TFX_PASS_EASU_RCAS) {
+    tfx_cbuffer_data easu_cb{};
+    memcpy(easu_cb.const0, eff.easu_const0, sizeof(easu_cb.const0));
+    memcpy(easu_cb.const1, eff.easu_const1, sizeof(easu_cb.const1));
+    memcpy(easu_cb.const2, eff.easu_const2, sizeof(easu_cb.const2));
+    memcpy(easu_cb.const3, eff.easu_const3, sizeof(easu_cb.const3));
+    easu_cb.params[0] = src_color_mode;
+    easu_cb.params[1] = sd.Width ? sd.Width - 1u : 0u;
+    easu_cb.params[2] = sd.Height ? sd.Height - 1u : 0u;
+    easu_cb.params[3] = 1u;
+    ok = tfx_write_cbuffer(easu_cb);
+    if (ok) {
+      draw_fullscreen_quad(g_tfx_pipe.easu_rtv.get(), 0.0f, 0.0f,
+                           (float)dd.Width, (float)dd.Height,
+                           g_tfx_pipe.ps_easu.get(), src_srv.get(),
+                           g_tfx_pipe.cbuffer.get(), true);
+      ID3D11ShaderResourceView* null_srv = nullptr;
+      ID3D11RenderTargetView* null_rtv = nullptr;
+      g_ctx->PSSetShaderResources(0, 1, &null_srv);
+      g_ctx->OMSetRenderTargets(1, &null_rtv, nullptr);
+
+      tfx_cbuffer_data rcas_cb{};
+      memcpy(rcas_cb.const0, eff.rcas_const0, sizeof(rcas_cb.const0));
+      rcas_cb.params[0] = is_fp16 ? 2u : 0u;  // EASU already emitted perceptual space
+      rcas_cb.params[1] = dd.Width ? dd.Width - 1u : 0u;
+      rcas_cb.params[2] = dd.Height ? dd.Height - 1u : 0u;
+      rcas_cb.params[3] = 1u;
+      ok = tfx_write_cbuffer(rcas_cb);
+      if (ok) {
+        draw_fullscreen_quad(back_rtv.get(), 0.0f, 0.0f,
+                             (float)dd.Width, (float)dd.Height,
+                             g_tfx_pipe.ps_rcas.get(), g_tfx_pipe.easu_srv.get(),
+                             g_tfx_pipe.cbuffer.get(), false);
+      }
+    }
+  } else if (eff.pass == TRT_TFX_PASS_INTEGER) {
+    if (eff.viewport_width < dd.Width || eff.viewport_height < dd.Height) {
+      const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+      g_ctx->ClearRenderTargetView(back_rtv.get(), black);
+    }
+    tfx_cbuffer_data int_cb{};
+    int_cb.const0[0] = eff.viewport_x;
+    int_cb.const0[1] = eff.viewport_y;
+    int_cb.params[0] = src_color_mode;
+    int_cb.params[1] = sd.Width ? sd.Width - 1u : 0u;
+    int_cb.params[2] = sd.Height ? sd.Height - 1u : 0u;
+    int_cb.params[3] = eff.integer_scale ? eff.integer_scale : 1u;
+    ok = tfx_write_cbuffer(int_cb);
+    if (ok) {
+      draw_fullscreen_quad(back_rtv.get(),
+                           (float)eff.viewport_x, (float)eff.viewport_y,
+                           (float)eff.viewport_width, (float)eff.viewport_height,
+                           g_tfx_pipe.ps_integer.get(), src_srv.get(),
+                           g_tfx_pipe.cbuffer.get(), false);
+    }
+  } else {
+    tfx_cbuffer_data rcas_cb{};
+    memcpy(rcas_cb.const0, eff.rcas_const0, sizeof(rcas_cb.const0));
+    rcas_cb.params[0] = src_color_mode;
+    rcas_cb.params[1] = sd.Width ? sd.Width - 1u : 0u;
+    rcas_cb.params[2] = sd.Height ? sd.Height - 1u : 0u;
+    rcas_cb.params[3] = 1u;
+    ok = tfx_write_cbuffer(rcas_cb);
+    if (ok) {
+      draw_fullscreen_quad(back_rtv.get(), 0.0f, 0.0f,
+                           (float)dd.Width, (float)dd.Height,
+                           g_tfx_pipe.ps_rcas.get(), src_srv.get(),
+                           g_tfx_pipe.cbuffer.get(), false);
+    }
+  }
+
+  g_ctx->ClearState();
+  g_ctx->SwapDeviceContextState(guest_state.get(), nullptr);
+
+  if (ok && g_tfx_pipe.logged_pass != eff.pass) {
+    g_tfx_pipe.logged_pass = eff.pass;
+    char line[192];
+    snprintf(line, sizeof(line),
+             "tfx: %s active (%ux%u -> %ux%u, est=%.1f MB)",
+             trt_tfx_pass_name(eff.pass), sd.Width, sd.Height, dd.Width, dd.Height,
+             static_cast<double>(budget.total_bytes) / (1024.0 * 1024.0));
+    longan::log_line(line);
+  }
+  if (ok) measure_surface_pair(present_source, back.get());
+  draw_guest_pointer();
+  begin_guest_draw_sample();
+  return ok ? (int)S_OK : (int)E_FAIL;
 }
 
 // Host GPU submission for replayed D3D12 command lists. This issues real
@@ -1425,6 +1776,7 @@ void publish_gpu_hooks() {
   hooks.get_d3d11_backbuffer = &get_d3d11_backbuffer;
   hooks.prepare_d3d11_present = &prepare_d3d11_present;
   hooks.composite_overlay = &composite_overlay;
+  hooks.upscale_d3d11_present = &upscale_d3d11_present;
   hooks.d3d11on12_create = [](void* dev, u32 flags, const void* levels,
                               u32 count, void* const* queues, u32 num_queues,
                               u32 node_mask, void** out_dev, void** out_ctx,
@@ -1822,6 +2174,7 @@ void swapchain_restore_d3d11() {
 void swapchain_restore_launcher_format() {
   if (!g_swap) return;
   if (g_guest_backbuffer) release_guest_backbuffer();
+  release_tfx_easu_target();
   if (g_rtv && g_backbuffer_width == g_w && g_backbuffer_height == g_h &&
       g_backbuffer_format == DXGI_FORMAT_B8G8R8A8_UNORM)
     return;
@@ -1904,6 +2257,8 @@ void swapchain_shutdown() {
   g_classic_background = {};
   motion::gpu.reset();
   g_blit_pipe = {};
+  g_tfx_pipe = {};
+  trt_gpu_set_tfx_allocated_bytes(0);
   d3d9_rt::shutdown();
   gl_rt::shutdown();
   vk_rt::shutdown();

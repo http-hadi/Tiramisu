@@ -17,6 +17,7 @@ Vendored, with licenses preserved in their directories:
 | stb_vorbis | `src/trt/vendor_stb_vorbis.c` | public domain | Ogg Vorbis decoder (v1.24) for FSB5 sample playback in the FMOD Studio bridge |
 | dr_mp3 | `src/trt/vendor_dr_mp3.h`, `vendor_dr_mp3.c` | public domain / MIT-0 | MP3 decoder (v0.7.5) for FMOD payloads; closes the last common legacy-FMOD container class |
 | TriMO-FSB5 Vorbis setup packets | `src/trt/fsb_vorbis_setups.h` | Apache-2.0 | FSB Vorbis setup-header packets for the 2 CRC32s Celeste banks need (fork of python-fsb5, MIT) |
+| AMD FidelityFX FSR 1 | `src/trt/fsr1/ffx_a.h`, `src/trt/fsr1/ffx_fsr1.h` | MIT | EASU spatial upscaling and RCAS contrast-adaptive sharpening shaders for TFX spatial upscaling (`GPUOpen-Effects/FidelityFX-FSR`) |
 
 Everything else in this repository is original code, MIT licensed — see
 `LICENSE`. D3D9/D3D8/DDraw bridges follow the published semantics of

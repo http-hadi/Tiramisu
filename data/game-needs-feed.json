@@ -21,7 +21,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "ATLYSS",
@@ -45,7 +49,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Balatro",
@@ -62,7 +70,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "integer",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Bendy and the Ink Machine",
@@ -86,7 +98,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Bloons TD Battles",
@@ -103,7 +119,11 @@
    "https://lutris.net/api/installers/bloons-td-battles"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Brawlhalla",
@@ -121,7 +141,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Buckshot Roulette",
@@ -138,7 +162,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Celeste",
@@ -160,7 +188,11 @@
    "https://www.pcgamingwiki.com/wiki/Celeste"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "integer",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Content Warning",
@@ -183,7 +215,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Crab Game",
@@ -207,7 +243,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Cuphead",
@@ -232,7 +272,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Dead Cells",
@@ -250,7 +294,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "integer",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "ELDEN RING",
@@ -269,7 +317,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Five Nights at Freddy's",
@@ -286,7 +338,11 @@
    "https://lutris.net/api/installers/five-nights-at-freddys"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Geometry Dash",
@@ -304,7 +360,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Grand Theft Auto V",
@@ -320,7 +380,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Grand Theft Auto V Enhanced",
@@ -346,7 +410,11 @@
    "https://lutris.net/api/installers/grand-theft-auto-v"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Hades",
@@ -379,7 +447,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Hello Neighbor",
@@ -403,7 +475,11 @@
    "https://lutris.net/api/installers/hello-neighbor"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Hollow Knight",
@@ -427,7 +503,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Hollow Knight: Silksong",
@@ -443,7 +523,11 @@
    "https://store.steampowered.com/api/appdetails?appids=1030300"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "HoloCure - Save the Fans!",
@@ -460,7 +544,11 @@
    "https://lutris.net/api/installers/holocure"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "integer",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Knight Squad",
@@ -483,7 +571,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Lethal Company",
@@ -507,7 +599,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Muck",
@@ -531,7 +627,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "PEAK",
@@ -554,7 +654,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Risk of Rain 2",
@@ -580,7 +684,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Rivals of Aether 2",
@@ -599,7 +707,11 @@
    "https://lutris.net/api/installers/rivals-of-aether-2"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "SimCity™ 4 Deluxe",
@@ -617,7 +729,11 @@
    "https://store.steampowered.com/api/appdetails?appids=24780"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Slay the Spire",
@@ -635,7 +751,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Sonic Mega Collection Plus",
@@ -651,7 +771,11 @@
    "https://lutris.net/api/installers/sonic-mega-collection-plus"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Stardew Valley",
@@ -669,7 +793,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "integer",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Terraria",
@@ -691,7 +819,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "integer",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Tony Hawk's™ Pro Skater™ 1 + 2",
@@ -709,7 +841,11 @@
    "https://store.steampowered.com/api/appdetails?appids=2395210"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "ULTRAKILL",
@@ -733,7 +869,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Undertale",
@@ -751,7 +891,11 @@
    "telemetry-2026-12-06"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "integer",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Vampire Survivors",
@@ -768,7 +912,11 @@
    "https://lutris.net/api/installers/vampire-survivors"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "integer",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "WEBFISHING",
@@ -786,7 +934,11 @@
    "https://steamdb.info/app/3146520/info/"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  },
  {
   "game": "Worms Crazy Golf",
@@ -803,6 +955,10 @@
    "https://lutris.net/api/installers/worms-crazy-golf"
   ],
   "dll_overrides": [],
-  "env_flags": []
+  "env_flags": [],
+  "tfx_upscale": false,
+  "tfx_mode": "auto",
+  "tfx_internal_width": 0,
+  "tfx_internal_height": 0
  }
 ]

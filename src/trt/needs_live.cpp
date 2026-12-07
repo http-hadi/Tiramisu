@@ -32,6 +32,10 @@ struct live_row {
   std::string dll_overrides;
   std::string env_flags;
   uint32_t appid = 0;
+  bool tfx_upscale = false;
+  std::string tfx_mode;
+  uint32_t tfx_internal_width = 0;
+  uint32_t tfx_internal_height = 0;
 };
 
 std::string g_cache_path;
@@ -78,11 +82,21 @@ bool parse_array(longan::detail::json_cursor& json, std::string& csv, bool alias
   return json.consume(']');
 }
 
+bool parse_uint32(longan::detail::json_cursor& json, uint32_t& out) {
+  std::string number;
+  if (!json.read_raw_number(&number) ||
+      (number.size() > 1 && number.front() == '0')) return false;
+  const auto end = number.data() + number.size();
+  const auto parsed = std::from_chars(number.data(), end, out);
+  return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
 bool parse_row(longan::detail::json_cursor& json, live_row& row) {
   using field = std::pair<std::string_view, std::string live_row::*>;
   static constexpr field strings[] = {
       {"game", &live_row::name}, {"engine_detail", &live_row::engine_detail},
-      {"scripting", &live_row::scripting}, {"notes", &live_row::notes}};
+      {"scripting", &live_row::scripting}, {"notes", &live_row::notes},
+      {"tfx_mode", &live_row::tfx_mode}};
   static constexpr field arrays[] = {
       {"runtimes", &live_row::runtimes}, {"shims", &live_row::shims},
       {"sources", &live_row::sources}, {"aliases", &live_row::aliases},
@@ -110,12 +124,15 @@ bool parse_row(longan::detail::json_cursor& json, live_row& row) {
     }
     if (handled) continue;
     if (key == "steam_appid") {
-      std::string number;
-      if (!json.read_raw_number(&number) ||
-          (number.size() > 1 && number.front() == '0')) return false;
-      const auto end = number.data() + number.size();
-      const auto parsed = std::from_chars(number.data(), end, row.appid);
-      if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+      if (!parse_uint32(json, row.appid)) return false;
+    } else if (key == "tfx_upscale") {
+      if (!json.read_bool(&row.tfx_upscale)) return false;
+    } else if (key == "tfx_internal_width") {
+      if (!parse_uint32(json, row.tfx_internal_width) ||
+          row.tfx_internal_width > 3840u) return false;
+    } else if (key == "tfx_internal_height") {
+      if (!parse_uint32(json, row.tfx_internal_height) ||
+          row.tfx_internal_height > 2160u) return false;
     } else if (key == "anticheat") {
       std::string value;
       if (!json.read_string(&value) || value.find('\0') != std::string::npos)
@@ -126,6 +143,10 @@ bool parse_row(longan::detail::json_cursor& json, live_row& row) {
       return false;
     }
   } while (json.consume(','));
+  if (!row.tfx_mode.empty() && row.tfx_mode != "auto" && row.tfx_mode != "fsr1" &&
+      row.tfx_mode != "integer" && row.tfx_mode != "rcas") {
+    return false;
+  }
   row.key = live_norm(row.name.c_str());
   return !row.key.empty() && json.consume('}');
 }
@@ -257,5 +278,9 @@ bool trt_needs_live_lookup(uint32_t appid, const char* game_name,
   out->sources = hit->sources.c_str();
   out->dll_overrides = hit->dll_overrides.c_str();
   out->env_flags = hit->env_flags.c_str();
+  out->tfx_upscale = hit->tfx_upscale;
+  out->tfx_mode = hit->tfx_mode.empty() ? "auto" : hit->tfx_mode.c_str();
+  out->tfx_internal_width = hit->tfx_internal_width;
+  out->tfx_internal_height = hit->tfx_internal_height;
   return true;
 }

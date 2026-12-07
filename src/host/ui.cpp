@@ -191,8 +191,8 @@ struct settings_section {
 const settings_section k_settings_sections[] = {
     {L"Input", L"Default controls, cursor speed and controller response.", {0, 1, 2, 3, 15}},
     {L"Display",
-     L"Frame pacing, render targets and on-screen indicators.",
-     {12, 13, 18, 19, 9, 10}},
+     L"Frame pacing, render targets, TFX upscaling and on-screen indicators.",
+     {12, 13, 18, 19, 29, 30, 31, 32, 9, 10}},
     {L"Appearance", L"Dashboard colors, backgrounds and animation settings.", {26, 22, 23, 24, 25}},
     {L"Audio", L"Audio latency and decoding options for compatible games.", {16, 20}},
     {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11, 27}},
@@ -240,6 +240,10 @@ constexpr const wchar_t* k_setting_help[] = {
     L"Preview backgrounds and interactions, edit motion, and save presets.",
     L"Checks GitHub for a newer Tiramisu release at startup and shows what changed.",
     L"Plays the startup animation when opening Tiramisu.",
+    L"Enables TFX spatial upscaling (FSR 1 EASU+RCAS, integer, or RCAS-only) on D3D11 guests.",
+    L"Selects TFX scaling path: auto, fsr1, integer (pixel-art), or rcas (native sharpen).",
+    L"Sets the internal render resolution override when TFX upscaling is active (720p default).",
+    L"Adjusts TFX RCAS sharpening intensity from 0 (soft) to 100 (maximum crispness).",
     L"Opens a form for feature requests and bug reports.",
 };
 
