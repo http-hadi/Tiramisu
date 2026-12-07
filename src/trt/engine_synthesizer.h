@@ -136,6 +136,8 @@ struct trt_engine_profile {
   bool needs_anticheat = false;
   // Writable per-title directory for launch evidence on read-only media.
   std::string report_dir;
+  // Missing imports for which the loader may offer a fail-visible fallback.
+  std::vector<std::string> synthesized_modules;
   // Lower-case imports from the executable and its reachable bundled DLLs.
   std::vector<std::string> imported_modules;
   // Ordinary imports reachable without following a delay-loaded dependency.
@@ -191,7 +193,8 @@ enum trt_preflight_blocker {
   TRT_PRE_GFX_NOT_EXECUTED = 1u << 4, // API recorded/trapped, never drawn
   TRT_PRE_NO_COMPOSITOR = 1u << 5,    // pixels cannot reach a window
   TRT_PRE_ANTI_CHEAT = 1u << 6,       // EAC / BattlEye imported
-  TRT_PRE_STUB_MODULES = 1u << 7      // graphics/audio imports serviced by stubs
+  TRT_PRE_STUB_MODULES = 1u << 7,     // graphics/audio imports serviced by stubs
+  TRT_PRE_UNMET_NEEDS = 1u << 8      // runtime hints with no candidate provider
 };
 
 struct trt_preflight_report {

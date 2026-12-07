@@ -246,6 +246,16 @@ struct trt_needs_row {
   const char* sources;
   const char* aliases;
 };
+struct trt_runtime_row {
+  const char* runtime;
+  const char* modules;  // comma-separated module names
+};
+struct trt_engine_needs_row {
+  int engine_type;
+  const char* runtimes;  // comma-separated runtime ids
+  const char* shims;     // comma-separated module:bridge pairs
+  const char* notes;
+};
 #include "gen_game_needs.inc"
 
 static std::string needs_normalize(const char* s) {
@@ -423,6 +433,12 @@ bool write_profile_json(const std::string& base_dir,
     fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->needs_sources[i]).c_str());
   }
   fprintf(pf, "]},\n");
+  fprintf(pf, "  \"synthesized_modules\": [");
+  for (size_t i = 0; i < p->synthesized_modules.size(); ++i) {
+    fprintf(pf, "%s\"%s\"", i ? ", " : "",
+            json_escape(p->synthesized_modules[i]).c_str());
+  }
+  fprintf(pf, "],\n");
   fprintf(pf, "  \"cmdline\": [");
   for (size_t i = 0; i < p->cmdline_args.size(); ++i) {
     fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->cmdline_args[i]).c_str());
@@ -1725,41 +1741,53 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     add_shim("tbs.dll", "bridge_sys_extras");
   }
 
-  // 9b. Knowledge layer: merge the game-needs record for this title
-  //     (required runtimes and their servicing shims, engine detail,
-  //     known anti-cheat) into the profile.
-  {
-    trt_game_needs needs;
-    if (trt_game_needs_lookup_for_app(aid, game_name.c_str(),
-                                      out_profile->main_exe_rel.c_str(), &needs)) {
-      out_profile->needs_engine_detail =
-          needs.engine_detail ? needs.engine_detail : "";
-      out_profile->needs_anticheat = needs.anticheat;
-      auto split_csv = [](const char* csv, std::vector<std::string>* dst) {
-        if (!csv) return;
-        std::string s = csv;
-        size_t pos = 0;
-        while (pos <= s.size()) {
-          size_t comma = s.find(',', pos);
-          std::string one =
-              s.substr(pos, comma == std::string::npos
-                                ? std::string::npos
-                                : comma - pos);
-          if (!one.empty()) dst->push_back(one);
-          if (comma == std::string::npos) break;
-          pos = comma + 1;
-        }
-      };
-      split_csv(needs.runtimes, &out_profile->needs_runtimes);
-      split_csv(needs.sources, &out_profile->needs_sources);
-      split_csv(needs.shims, &out_profile->needs_bridge_hints);
-      char line[640];
-      snprintf(line, sizeof(line),
-               "synthesizer: needs-db match for %s: %s (runtimes: %s)",
-               game_name.c_str(), out_profile->needs_engine_detail.c_str(),
-               needs.runtimes ? needs.runtimes : "");
-      trt_core_log(line);
+  // Layer engine defaults and the installed title's research record over
+  // the observed PE. Keep these hints separate from registered routes.
+  auto append_csv = [](const char* csv, std::vector<std::string>& values) {
+    if (!csv) return;
+    std::string_view remaining(csv);
+    while (!remaining.empty()) {
+      const auto comma = remaining.find(',');
+      const auto value = remaining.substr(0, comma);
+      if (!value.empty() && std::find(values.begin(), values.end(), value) == values.end())
+        values.emplace_back(value);
+      if (comma == std::string_view::npos) break;
+      remaining.remove_prefix(comma + 1);
     }
+  };
+  for (const auto& engine : k_engine_needs) {
+    if (engine.engine_type != static_cast<int>(out_profile->engine_type)) continue;
+    append_csv(engine.runtimes, out_profile->needs_runtimes);
+    append_csv(engine.shims, out_profile->needs_bridge_hints);
+    break;
+  }
+  trt_game_needs needs;
+  if (trt_game_needs_lookup_for_app(aid, game_name.c_str(),
+                                    out_profile->main_exe_rel.c_str(), &needs)) {
+    out_profile->needs_engine_detail = needs.engine_detail;
+    out_profile->needs_anticheat = needs.anticheat;
+    append_csv(needs.runtimes, out_profile->needs_runtimes);
+    append_csv(needs.sources, out_profile->needs_sources);
+    append_csv(needs.shims, out_profile->needs_bridge_hints);
+    char line[640];
+    snprintf(line, sizeof(line),
+             "synthesizer: needs-db match for %s: %s (runtimes: %s)",
+             game_name.c_str(), needs.engine_detail, needs.runtimes);
+    trt_core_log(line);
+  }
+
+  std::unordered_set<std::string> bundled_modules;
+  for (const auto& dependency : out_profile->dependencies) {
+    if (dependency.probe == trt_import_probe::bundled)
+      bundled_modules.insert(dependency.module);
+  }
+  for (const auto& module : out_profile->imported_modules) {
+    const char* api_target = trt_apiset_target(module.c_str());
+    const char* target = api_target ? api_target : module.c_str();
+    if (trt_module_serviceable(target) || trt_runtime_depot_has_source(target) ||
+        bundled_modules.contains(module)) continue;
+    add_shim(module.c_str(), "synth_stub");
+    out_profile->synthesized_modules.push_back(module);
   }
 
   // 10. Persist .tiramisu/profile.json (valid JSON: every string escaped) and
@@ -2032,6 +2060,7 @@ extern "C" const char* trt_preflight_blocker_name(unsigned flag) {
     case TRT_PRE_GFX_NOT_EXECUTED: return "gfx_not_executed";
     case TRT_PRE_NO_COMPOSITOR: return "no_compositor";
     case TRT_PRE_ANTI_CHEAT: return "anti_cheat";
+    case TRT_PRE_UNMET_NEEDS: return "unmet_needs";
     case TRT_PRE_STUB_MODULES: return "stub_modules";
     default: return "unknown";
   }
@@ -2162,6 +2191,12 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
     }
     return false;
   };
+  auto bundled_modules_present = [&](const std::string& module) {
+    return std::any_of(prof->dependencies.begin(), prof->dependencies.end(),
+                       [&](const trt_import_dependency& dependency) {
+      return dependency.module == module && dependency.probe == trt_import_probe::bundled;
+    });
+  };
   size_t reported = 0;
   for (const auto& edge : prof->dependencies) {
     if (edge.probe != trt_import_probe::invalid_image &&
@@ -2217,11 +2252,60 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
           "the title refuses to start");
   }
   if (!prof->needs_runtimes.empty()) {
-    note("game-needs database: requires runtimes " +
+    note("game-needs database: runtime hints " +
          join(prof->needs_runtimes, 4) +
          (prof->needs_engine_detail.empty()
               ? ""
               : " (" + prof->needs_engine_detail + ")"));
+  }
+  if (!prof->needs_runtimes.empty()) {
+    // Report runtime families with no visible provider candidates. A
+    // candidate says nothing about which exports a particular game needs.
+    std::vector<std::string> unmet;
+    for (const auto& rt : prof->needs_runtimes) {
+      if (rt == "xna" || rt.rfind("dotnet", 0) == 0) {
+        if (!c->mono_host) unmet.push_back(rt + " (no Mono host)");
+        continue;
+      }
+      const char* mods = nullptr;
+      for (int i = 0; i < k_runtime_modules_count; ++i) {
+        if (rt == k_runtime_modules[i].runtime) {
+          mods = k_runtime_modules[i].modules;
+          break;
+        }
+      }
+      if (!mods) continue;  // fonts / OS-version verbs: no module surface
+      bool any = false;
+      std::string missing;
+      std::string ms = mods;
+      size_t pos = 0;
+      while (pos <= ms.size()) {
+        size_t comma = ms.find(',', pos);
+        std::string one =
+            ms.substr(pos, comma == std::string::npos ? std::string::npos
+                                                      : comma - pos);
+        if (!one.empty()) {
+          const auto route = trt_module_catalog_route(one.c_str());
+          char depot_path[1024];
+          const bool from_depot =
+              trt_runtime_find_depot_dll(one.c_str(), depot_path, sizeof(depot_path)) == 0 &&
+              trt_runtime_verify_depot_file(one.c_str(), depot_path);
+          if (route == TRT_ROUTE_BUILTIN || route == TRT_ROUTE_SYSTEM ||
+              bundled_modules_present(one) || trt_has_system_runtime(one.c_str(), false) || from_depot)
+            any = true;
+          else
+            missing += (missing.empty() ? "" : ", ") + one;
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+      }
+      if (!any) unmet.push_back(rt + " (" + missing + ")");
+    }
+    if (!unmet.empty()) {
+      block(TRT_PRE_UNMET_NEEDS,
+            "game-needs database: no provider candidates for runtime hints (" +
+                join(unmet, 3) + ")");
+    }
   }
   if (!stub_core.empty()) {
     block(TRT_PRE_STUB_MODULES,
@@ -2234,6 +2318,12 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
   // Non-graphics modules registered as stubs are deliberately not listed: the
   // OS surface (advapi32/user32/ws2_32) is registered by the host's own bridge
   // pass, and naming it here would blame a stub for a module that is served.
+
+  if (!prof->synthesized_modules.empty()) {
+    note("fallback candidates (" +
+         join(prof->synthesized_modules, 4) +
+         "): unresolved imports can reach fail-visible placeholders");
+  }
 
   // 6. Advisory facts that change online behaviour, not launches.
   if (prof->has_steam && !prof->steam_appid) {

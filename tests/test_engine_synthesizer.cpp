@@ -1120,6 +1120,9 @@ int main() {
     trt_engine_profile profile;
     CHECK(trt_synthesize_engine(game.c_str(), "Game.exe", &profile),
           "the synthesizer accepts the cataloged runtime dependency");
+    CHECK(std::find(profile.synthesized_modules.begin(), profile.synthesized_modules.end(),
+                    "d3dx10_42.dll") == profile.synthesized_modules.end(),
+          "a cataloged downloadable DLL is never planned as a placeholder");
     std::ifstream plan(game + "/.tiramisu/profile.json");
     const std::string json((std::istreambuf_iterator<char>(plan)), {});
     CHECK(json.find("\"provider\":\"directx_june_2010\"") != std::string::npos,
@@ -1495,6 +1498,80 @@ int main() {
     trt_engine_launch_preflight(&er_prof, &none, &rep);
     CHECK((rep.blockers & TRT_PRE_ANTI_CHEAT) != 0,
           "needs-db: preflight blocks on database-known anti-cheat");
+  }
+
+  printf("== 22. Game-needs enforcement (preflight) ==\n");
+  {
+    trt_game_needs n;
+    CHECK(trt_game_needs_lookup("Hades", nullptr, &n) &&
+              std::string(n.runtimes).find("d3dcompiler_47") !=
+                  std::string::npos,
+          "needs-db: mined record merged in (Hades carries d3dcompiler_47)");
+    CHECK(trt_game_needs_lookup("Rivals of Aether 2", nullptr, &n),
+          "needs-db: digit alias finds the roman-numeral record");
+
+    const std::string root = "tests/out/needs_games/Terraria";
+    mkdir(root.c_str(), 0755);
+    make_pe_with_imports(root + "/Terraria.exe", 0x20b,
+                         {"Microsoft.Xna.Framework.dll", "d3d9.dll"});
+    trt_engine_profile prof;
+    CHECK(trt_synthesize_engine(root.c_str(), "Terraria.exe", &prof) &&
+              std::find(prof.needs_runtimes.begin(), prof.needs_runtimes.end(),
+                        "xna") != prof.needs_runtimes.end(),
+          "needs-db: Terraria profile carries the xna runtime");
+    trt_host_caps none{};
+    trt_preflight_report rep;
+    trt_engine_launch_preflight(&prof, &none, &rep);
+    CHECK((rep.blockers & TRT_PRE_UNMET_NEEDS) != 0,
+          "needs-db: xna is unmet without a Mono host");
+    trt_host_caps with_mono{};
+    with_mono.mono_host = 1;
+    trt_preflight_report rep2;
+    trt_engine_launch_preflight(&prof, &with_mono, &rep2);
+    CHECK((rep2.blockers & TRT_PRE_UNMET_NEEDS) == 0,
+          "needs-db: the Mono host satisfies the xna need");
+
+    trt_engine_profile muck;
+    CHECK(trt_synthesize_engine("tests/out/needs_games/Muck", "Muck.exe",
+                                &muck),
+          "needs-db: Muck re-synthesizes");
+    trt_preflight_report rep3;
+    trt_engine_launch_preflight(&muck, &none, &rep3);
+    CHECK((rep3.blockers & TRT_PRE_UNMET_NEEDS) == 0,
+          "needs-db: vcrun2022 is met by the module catalog");
+  }
+
+  printf("== 23. Mount composition (general, not per-game) ==\n");
+  {
+    const std::string root = "tests/out/needs_games/Some Unity Game";
+    mkdir(root.c_str(), 0755);
+    make_pe_with_imports(root + "/SomeUnityGame.exe", 0x20b,
+                         {"UnityPlayer.dll", "d3d11.dll"});
+    trt_engine_profile prof;
+    CHECK(trt_synthesize_engine(root.c_str(), "SomeUnityGame.exe", &prof),
+          "compose: unknown Unity title synthesizes");
+    CHECK(std::find(prof.needs_runtimes.begin(), prof.needs_runtimes.end(),
+                    "vcrun2022") != prof.needs_runtimes.end(),
+          "compose: engine profile supplies vcrun2022 without a game record");
+
+    const std::string root2 = "tests/out/needs_games/Unknown Quest";
+    mkdir(root2.c_str(), 0755);
+    make_pe_with_imports(root2 + "/UnknownQuest.exe", 0x20b,
+                         {"d3d11.dll", "zlib99.dll"});
+    trt_engine_profile prof2;
+    CHECK(trt_synthesize_engine(root2.c_str(), "UnknownQuest.exe", &prof2),
+          "compose: unknown title synthesizes");
+    CHECK(std::find(prof2.synthesized_modules.begin(),
+                    prof2.synthesized_modules.end(), "zlib99.dll") !=
+              prof2.synthesized_modules.end(),
+          "compose: unserviceable import is mounted on a synthesized shim");
+    CHECK(std::find(prof2.synthetic_shims.begin(), prof2.synthetic_shims.end(),
+                    "zlib99.dll:synth_stub") != prof2.synthetic_shims.end(),
+          "compose: shim list carries the synthesized mount for the loader");
+    CHECK(std::find(prof2.synthesized_modules.begin(),
+                    prof2.synthesized_modules.end(), "d3d11.dll") ==
+              prof2.synthesized_modules.end(),
+          "compose: serviced modules are not shimmed");
   }
 
   printf("ALL ENGINE SYNTHESIZER CHECKS PASSED CLEANLY.\n");

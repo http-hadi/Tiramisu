@@ -45,3 +45,44 @@ static const trt_needs_row k_game_needs[] = {
 };
 static const int k_game_needs_count =
     (int)(sizeof(k_game_needs) / sizeof(k_game_needs[0]));
+
+// Runtime id -> the bridge-serviced modules that satisfy it
+// (module names only; routes are checked live against the
+// module catalog by the launch preflight).
+static const trt_runtime_row k_runtime_modules[] = {
+  {"d3dcompiler_43", "d3dcompiler_43.dll"},
+  {"d3dcompiler_47", "d3dcompiler_47.dll"},
+  {"openal", "openal32.dll"},
+  {"physx", "physxloader.dll"},
+  {"vcrun2010", "msvcp100.dll,msvcr100.dll"},
+  {"vcrun2012", "msvcp110.dll,msvcr110.dll"},
+  {"vcrun2013", "msvcp120.dll,msvcr120.dll"},
+  {"vcrun2015", "concrt140.dll,msvcp140.dll,vcruntime140.dll"},
+  {"vcrun2017", "concrt140.dll,msvcp140.dll,vcruntime140.dll"},
+  {"vcrun2019", "concrt140.dll,msvcp140.dll,vcruntime140.dll"},
+  {"vcrun2022", "concrt140.dll,msvcp140.dll,vcruntime140.dll"},
+  {"xact", "xactengine3_7.dll"},
+  {"xaudio", "xaudio2_7.dll"},
+  {"xna", "microsoft.xna.framework.dll"},
+};
+static const int k_runtime_modules_count =
+    (int)(sizeof(k_runtime_modules) / sizeof(k_runtime_modules[0]));
+
+// General engine requirement profiles, keyed by
+// trt_engine_type. Fields: engine_type, runtimes (csv),
+// shims (csv of module:bridge), notes.
+static const trt_engine_needs_row k_engine_needs[] = {
+  {2, "vcrun2022", "msvcp140.dll:bridge_msvcrt,vcruntime140.dll:bridge_msvcrt,concrt140.dll:bridge_msvcrt", "Unity Mono: UnityPlayer + mono pull the VC140 CRT family (telemetry: every Unity Mono title shows the msvcp140 cluster)"},
+  {1, "vcrun2022", "msvcp140.dll:bridge_msvcrt,vcruntime140.dll:bridge_msvcrt,concrt140.dll:bridge_msvcrt", "Unity IL2CPP: GameAssembly + UnityPlayer pull the VC140 CRT family"},
+  {3, "vcrun2022,d3dcompiler_47", "msvcp140.dll:bridge_msvcrt,vcruntime140.dll:bridge_msvcrt,concrt140.dll:bridge_msvcrt,d3dcompiler_47.dll:bridge_d3dcompiler", "Unreal: the UE prerequisites bundle is VC++ redist + d3dcompiler_47"},
+  {4, "", "", "Godot exports are self-contained; graphics route via the gfx switch"},
+  {5, "", "", "GameMaker runtime bundles its dependencies; d3d9 via the gfx switch"},
+  {6, "xna", "microsoft.xna.framework.dll:bridge_fna", "XNA/FNA titles are served by the Mono host, not a PE module"},
+  {7, "", "", "Source titles bundle tier0/vstdlib; their modules are walked as imports"},
+  {8, "", "", "No engine-level needs; composition is import-driven"},
+  {9, "dotnet48", "", "Managed titles are served by the Mono host"},
+  {10, "", "", "Universal path: composition is entirely import-driven"},
+  {11, "", "", "AIR captive runtime is bundled by the game itself"},
+};
+static const int k_engine_needs_count =
+    (int)(sizeof(k_engine_needs) / sizeof(k_engine_needs[0]));

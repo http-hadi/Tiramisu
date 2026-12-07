@@ -18,8 +18,8 @@ AppID keeps the observed PE profile without inheriting a different game’s note
 
 The catalog incorporates the Steam and Lutris research snapshot on Mineplex,
 with reviewed PCGamingWiki and SteamDB references. The generated table retains
-the links and presents recipe-derived runtime names and bridge hints alongside
-the detected imports. A Windows or Wine recipe can describe a different game
+the links and combines engine defaults with title-specific runtime and bridge
+hints alongside the detected imports. A Windows or Wine recipe can describe a different game
 build, and its runtime names alone do not establish a requirement for this
 install. The console consumes these records as data. It provisions only files
 listed in the hash-pinned runtime depot catalog.

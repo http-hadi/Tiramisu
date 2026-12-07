@@ -2164,6 +2164,21 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     set_guest_status(pl);
   }
 
+  if (!synth_prof.needs_engine_detail.empty() ||
+      !synth_prof.needs_runtimes.empty()) {
+    std::string rt;
+    for (const auto& r : synth_prof.needs_runtimes)
+      rt += (rt.empty() ? "" : ", ") + r;
+    char nl[768];
+    snprintf(nl, sizeof(nl), "Needs-db: %s | runtimes: %s%s",
+             synth_prof.needs_engine_detail.empty()
+                 ? "(no engine detail)"
+                 : synth_prof.needs_engine_detail.c_str(),
+             rt.empty() ? "(none)" : rt.c_str(),
+             synth_prof.needs_anticheat ? " | anti-cheat: yes" : "");
+    longan::log_line(nl);
+  }
+
   bool is_managed = synth_prof.is_managed;
   if (!is_managed) {
     // Fast header-only probe: read the first 64KB to check for CLR COM descriptor

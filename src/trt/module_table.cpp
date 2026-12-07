@@ -845,6 +845,13 @@ trt_route trt_module_catalog_route(const char* name) {
   return mi < 0 ? TRT_ROUTE_MISSING : g_modules[mi].route;
 }
 
+int trt_module_serviceable(const char* name) {
+  if (!name) return 0;
+  if (dll_alias_lookup(name)) return 1;
+  trt_route r = trt_module_catalog_route(name);
+  return (r == TRT_ROUTE_BUILTIN || r == TRT_ROUTE_SYSTEM) ? 1 : 0;
+}
+
 // ---- offline bind-simulation query (corpus dry-run) -----------------------
 // Same lookup discipline as resolve_through_table: apiset redirect first,
 // then the registered table. Returns nonzero iff a BUILTIN route can bind
