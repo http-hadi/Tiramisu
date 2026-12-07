@@ -47,6 +47,7 @@
 #include "../trt/bridge_openal.h"
 #include "../trt/bridge_reg.h"
 #include "../trt/engine_synthesizer.h"
+#include "../trt/needs_live.h"
 #include "../trt/bridge_opengl32.h"
 #include "../trt/steam_library.h"
 #include "../trt/pc2xb_translator.h"
@@ -2020,6 +2021,28 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     longan::log_line("host: Unity Mono guest env MONO_GC_PARAMS=nursery-size=64m,major=marksweep");
   }
 
+  // Per-game env flags from the needs database (0.2.42.0): applied to the
+  // guest environment before entry, same two channels as the MONO block
+  // above (gap bridge for the guest getenv, Win32 env for the process).
+  for (const auto& flag : synth_prof.needs_env_flags) {
+    size_t eq = flag.find('=');
+    if (eq == std::string::npos || eq == 0) continue;
+    std::string key = flag.substr(0, eq);
+    std::string value = flag.substr(eq + 1);
+    trt_gap_env_set(key.c_str(), value.c_str());
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, key.c_str(), -1, nullptr, 0);
+    int vlen = MultiByteToWideChar(CP_UTF8, 0, value.c_str(), -1, nullptr, 0);
+    if (wlen > 0 && vlen > 0) {
+      std::wstring wkey((size_t)wlen, L'\0'), wval((size_t)vlen, L'\0');
+      MultiByteToWideChar(CP_UTF8, 0, key.c_str(), -1, wkey.data(), wlen);
+      MultiByteToWideChar(CP_UTF8, 0, value.c_str(), -1, wval.data(), vlen);
+      SetEnvironmentVariableW(wkey.c_str(), wval.c_str());
+    }
+    char env_msg[256];
+    snprintf(env_msg, sizeof(env_msg), "host: needs-db env %s=%s", key.c_str(), value.c_str());
+    longan::log_line(env_msg);
+  }
+
   std::string effective_exe = exe;
   // If the synthesizer selected an optimal executable in a subfolder (e.g. Binaries\Win64),
   // update exe_path and guest working paths so the real game binary and its sibling DLLs run.
@@ -3742,6 +3765,12 @@ struct tiramisu_host
     longan::motion::read_config(0, longan::motion::session.applied);
     update_system_motion_setting();
     const int applied = longan::settings_load(g_local_state);
+    // Live needs feed: the synthesizer reads the cached feed (if any)
+    // before the baked table; the update-check thread refreshes it.
+    trt_needs_live_set_cache_path((g_local_state + "\\needs-feed.json").c_str());
+    // Live needs feed: the synthesizer reads the cached feed (if any)
+    // before the baked table; the update-check thread refreshes it.
+    trt_needs_live_set_cache_path((g_local_state + "\\needs-feed.json").c_str());
     g_network_games_dir = longan::settings_get().network_games_root;
     longan::webxfer_set_network_games_dir(g_network_games_dir);
     if (!g_network_games_dir.empty()) {

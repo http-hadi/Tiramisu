@@ -8,6 +8,7 @@
 //   4. Data markers on disk (data.win, .pck, .pak, .vpk)
 // Nothing is classified from a bare filename guess like "options.ini".
 #include "engine_synthesizer.h"
+#include "needs_live.h"
 #include "pe.h"
 #include "trt.h"
 #include "thunk.h"
@@ -245,6 +246,8 @@ struct trt_needs_row {
   uint32_t appid;
   const char* sources;
   const char* aliases;
+  const char* dll_overrides;  // csv "module:bridge"
+  const char* env_flags;      // csv "KEY=VALUE"
 };
 struct trt_runtime_row {
   const char* runtime;
@@ -285,6 +288,12 @@ extern "C" bool trt_game_needs_lookup_for_app(uint32_t appid, const char* game_n
                                               const char* exe_name, trt_game_needs* out) {
   if (!out) return false;
   *out = trt_game_needs{};
+  // Live feed first (0.2.42.0): a fetched record wins over the baked table
+  // for the same title, and titles only in the feed resolve at all.
+  if (trt_needs_live_lookup(appid, game_name, exe_name, out)) return true;
+  // Live feed first (0.2.42.0): a fetched record wins over the baked table
+  // for the same title, and titles only in the feed resolve at all.
+  if (trt_needs_live_lookup(appid, game_name, exe_name, out)) return true;
   const trt_needs_row* hit = nullptr;
   if (appid) {
     for (const auto& row : k_game_needs) {
@@ -320,6 +329,8 @@ extern "C" bool trt_game_needs_lookup_for_app(uint32_t appid, const char* game_n
   out->shims = hit->shims;
   out->notes = hit->notes;
   out->sources = hit->sources;
+  out->dll_overrides = hit->dll_overrides;
+  out->env_flags = hit->env_flags;
   return true;
 }
 
@@ -431,6 +442,14 @@ bool write_profile_json(const std::string& base_dir,
   fprintf(pf, "], \"sources\": [");
   for (size_t i = 0; i < p->needs_sources.size(); ++i) {
     fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->needs_sources[i]).c_str());
+  }
+  fprintf(pf, "], \"dll_overrides\": [");
+  for (size_t i = 0; i < p->needs_dll_overrides.size(); ++i) {
+    fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->needs_dll_overrides[i]).c_str());
+  }
+  fprintf(pf, "], \"env_flags\": [");
+  for (size_t i = 0; i < p->needs_env_flags.size(); ++i) {
+    fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->needs_env_flags[i]).c_str());
   }
   fprintf(pf, "]},\n");
   fprintf(pf, "  \"synthesized_modules\": [");
@@ -1769,6 +1788,17 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     append_csv(needs.runtimes, out_profile->needs_runtimes);
     append_csv(needs.sources, out_profile->needs_sources);
     append_csv(needs.shims, out_profile->needs_bridge_hints);
+    append_csv(needs.dll_overrides, out_profile->needs_dll_overrides);
+    append_csv(needs.env_flags, out_profile->needs_env_flags);
+    // Per-game DLL overrides reach the mount as shims: "module:bridge".
+    // A module with a real bridge already registered is left alone by
+    // load_shims_if_needed (never overrides a real bridge); a module
+    // with no bridge gets a fail-visible STUB instead of dying at load.
+    for (const auto& ov : out_profile->needs_dll_overrides) {
+      size_t colon = ov.find(':');
+      if (colon == std::string::npos || colon == 0 || colon + 1 >= ov.size()) continue;
+      add_shim(ov.substr(0, colon).c_str(), ov.substr(colon + 1).c_str());
+    }
     char line[640];
     snprintf(line, sizeof(line),
              "synthesizer: needs-db match for %s: %s (runtimes: %s)",
@@ -2260,8 +2290,12 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
   }
   if (!prof->needs_runtimes.empty()) {
     // Research hints can name redistributables the selected image never calls.
-    // An unavailable member is a blocker only when the startup graph needs it.
-    std::vector<std::string> unmet, unverified;
+    // Managed runtimes (xna/dotnet) with no Mono host still block: managed
+    // code cannot run at all without a host. Module runtimes no longer block
+    // (0.2.42.0): the mount already carries synthesized shims for every
+    // unserviceable imported module, so the launch proceeds and a missing
+    // module fails visibly at the call site instead of refusing to start.
+    std::vector<std::string> unmet, unmet_soft, unverified;
     for (const auto& rt : prof->needs_runtimes) {
       if (rt == "xna" || rt.rfind("dotnet", 0) == 0) {
         if (!c->mono_host) unmet.push_back(rt + " (no Mono host)");
@@ -2284,12 +2318,14 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
             ms.substr(pos, comma == std::string::npos ? std::string::npos
                                                       : comma - pos);
         if (!one.empty()) {
-          const auto route = trt_module_catalog_route(one.c_str());
+          // The static catalog misses runtime registrations and dll_alias
+          // entries (e.g. msvcp140.dll -> msvcp140_app.dll): judge by the
+          // loader's own resolve discipline, not the catalog alone.
           char depot_path[1024];
           const bool from_depot =
               trt_runtime_find_depot_dll(one.c_str(), depot_path, sizeof(depot_path)) == 0 &&
               trt_runtime_verify_depot_file(one.c_str(), depot_path);
-          if (route != TRT_ROUTE_BUILTIN && route != TRT_ROUTE_SYSTEM &&
+          if (!trt_module_serviceable(one.c_str()) &&
               !bundled_modules_present(one) &&
               !trt_has_system_runtime(one.c_str(), false) && !from_depot) {
             if (std::binary_search(prof->startup_modules.begin(),
@@ -2302,7 +2338,7 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
         if (comma == std::string::npos) break;
         pos = comma + 1;
       }
-      if (!missing_startup.empty()) unmet.push_back(rt + " (" + join(missing_startup, 4) + ")");
+      if (!missing_startup.empty()) unmet_soft.push_back(rt + " (" + join(missing_startup, 4) + ")");
       if (!missing_optional.empty()) unverified.push_back(rt + " (" + join(missing_optional, 4) + ")");
     }
     if (!unmet.empty()) {
@@ -2310,6 +2346,10 @@ extern "C" int trt_engine_launch_preflight(const trt_engine_profile* prof,
             "game-needs database: no provider candidates for required runtimes (" +
                 join(unmet, 3) + ")");
     }
+    if (!unmet_soft.empty())
+      note("Launching on synthesized shims for runtimes without a provider (" +
+           join(unmet_soft, 3) +
+           "): calls into them fail visibly instead of refusing to start");
     if (!unverified.empty())
       note("Runtime hints outside the startup graph without a visible provider (" +
            join(unverified, 3) + ")");

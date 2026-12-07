@@ -439,6 +439,28 @@ void update_check_start_async() {
       g_update_pending_valid = true;
     }
     log_update_line(current, latest, d);
+
+    // Live needs feed (0.2.42.0): best-effort refresh of the game-needs
+    // database. A stale or missing cache is fine — the synthesizer falls
+    // back to the baked table, so this never blocks a launch.
+    if (!s.needs_feed_url.empty()) {
+      std::string feed;
+      if (http_get(s.needs_feed_url, feed) && feed.size() > 2 &&
+          feed[0] == '[' && feed.size() < 2 * 1024 * 1024) {
+        const std::string dir = settings_local_state();
+        if (!dir.empty()) {
+          const std::string tmp = dir + "\\needs-feed.json.tmp";
+          const std::string dst = dir + "\\needs-feed.json";
+          std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+          if (out) {
+            out << feed;
+            out.close();
+            std::error_code ec;
+            std::filesystem::rename(tmp, dst, ec);
+          }
+        }
+      }
+    }
   }).detach();
 #endif
 }

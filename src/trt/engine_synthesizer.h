@@ -134,6 +134,11 @@ struct trt_engine_profile {
   std::string needs_engine_detail;
   std::vector<std::string> needs_sources;
   bool needs_anticheat = false;
+  // Per-game record overrides, wired end to end (0.2.42.0): dll_overrides
+  // are "module:bridge" pairs mounted as shims; env_flags are "KEY=VALUE"
+  // pairs the host applies to the guest environment before entry.
+  std::vector<std::string> needs_dll_overrides;
+  std::vector<std::string> needs_env_flags;
   // Writable per-title directory for launch evidence on read-only media.
   std::string report_dir;
   // Missing imports for which the loader may offer a fail-visible fallback.
@@ -159,6 +164,8 @@ struct trt_game_needs {
   const char* shims = nullptr;          // candidate module:bridge pairs, independent of availability
   const char* notes = nullptr;
   const char* sources = nullptr;
+  const char* dll_overrides = nullptr;  // comma-separated "module:bridge" pairs
+  const char* env_flags = nullptr;      // comma-separated "KEY=VALUE" pairs
 };
 
 struct trt_mounted_launch {

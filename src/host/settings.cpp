@@ -84,6 +84,7 @@ constexpr dashboard_setting<std::string> dashboard_text[] = {
     {"default_input", &host_settings::default_input},
     {"network_games_root", &host_settings::network_games_root},
     {"update_feed_url", &host_settings::update_feed_url},
+    {"needs_feed_url", &host_settings::needs_feed_url},
     {"update_seen_version", &host_settings::update_seen_version},
 };
 
@@ -339,6 +340,9 @@ std::string host_settings::to_ini() const {
   s += "update_feed_url=";
   s += update_feed_url;
   s += "\n";
+  s += "needs_feed_url=";
+  s += needs_feed_url;
+  s += "\n";
   s += telemetry_prompt_done ? "telemetry_prompt_done=1\n"
                              : "telemetry_prompt_done=0\n";
   s += show_qr ? "show_qr=1\n" : "show_qr=0\n";
@@ -437,6 +441,8 @@ int host_settings::apply_ini(const std::string& text) {
       update_seen_version = val.size() > 64 ? val.substr(0, 64) : val;
     } else if (key == "update_feed_url") {
       update_feed_url = val.size() > 512 ? val.substr(0, 512) : val;
+    } else if (key == "needs_feed_url") {
+      needs_feed_url = val.size() > 512 ? val.substr(0, 512) : val;
     } else if (key == "telemetry_prompt_done") {
       telemetry_prompt_done = (val == "1" || val == "true");
     } else if (key == "show_qr") {
@@ -533,11 +539,19 @@ static std::string settings_environment_ini() {
   return text;
 }
 
+static std::string g_local_state_dir;
+std::string settings_local_state() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  return g_local_state_dir;
+}
+
 int settings_load(const std::string& local_state) {
   std::lock_guard<std::mutex> lock(g_mu);
   g_base = {};
-  if (!local_state.empty())
+  if (!local_state.empty()) {
     g_shader_cache_dir = local_state + k_sep + "cache" + k_sep + "shaders";
+    g_local_state_dir = local_state;
+  }
   int applied = 0;
   if (FILE* f = fopen((local_state + k_sep + "settings.ini").c_str(), "rb")) {
     std::string text;

@@ -1,6 +1,7 @@
 // tiramisu/tests/test_engine_synthesizer.cpp
 // Verification of the Autonomous Engine Synthesizer & Dynamic API Synthesizer.
 #include "../src/trt/engine_synthesizer.h"
+#include "../src/trt/needs_live.h"
 #include "../src/host/steam_install.h"
 #include "../src/trt/bridge_opengl32.h"
 #include "../src/trt/dynamic_api.h"
@@ -798,8 +799,16 @@ int main() {
           "synthesized payload with an actual VC runtime import");
     trt_preflight_report crt_pre;
     trt_engine_launch_preflight(&crt_prof, &full, &crt_pre);
-    CHECK((crt_pre.blockers & TRT_PRE_UNMET_NEEDS) != 0,
-          "preflight flags a startup VC runtime import without a provider");
+    // 0.2.42.0: msvcp140.dll is provider-serviced (dll_alias table), so the
+    // launch is not flagged at all — the old assertion recorded the
+    // false-unmet bug the serviceability fix removes.
+    CHECK((crt_pre.blockers & TRT_PRE_UNMET_NEEDS) == 0 &&
+              !std::any_of(crt_pre.notes.begin(), crt_pre.notes.end(),
+                           [](const std::string& s) {
+                             return s.find("synthesized shims") != std::string::npos &&
+                                    s.find("vcrun2022") != std::string::npos;
+                           }),
+          "preflight does not flag an alias-serviced VC runtime import as unmet");
 #endif
 
     auto gl_prof = ok_prof;
@@ -1583,6 +1592,131 @@ int main() {
                     prof2.synthesized_modules.end(), "d3d11.dll") ==
               prof2.synthesized_modules.end(),
           "compose: serviced modules are not shimmed");
+  }
+
+  printf("== 24. Per-game overrides wired + unmet runtimes launch on shims ==\n");
+  {
+    // (a) Old records parse with the new columns (empty, no behavior change).
+    trt_game_needs n;
+    CHECK(trt_game_needs_lookup("Muck", nullptr, &n) && n.found &&
+              (!n.dll_overrides || !n.dll_overrides[0]) &&
+              (!n.env_flags || !n.env_flags[0]),
+          "overrides: old records parse with empty dll_overrides/env_flags");
+
+    // (b) Fixture record merges end to end: overrides reach the mount and
+    // the profile; env flags reach the profile for the host to apply.
+    const std::string root = "tests/out/needs_games/Override Test Game";
+    mkdir(root.c_str(), 0755);
+    make_pe_with_imports(root + "/OverrideTestGame.exe", 0x20b, {"d3d11.dll"});
+    trt_engine_profile prof;
+    CHECK(trt_synthesize_engine(root.c_str(), "OverrideTestGame.exe", &prof),
+          "overrides: fixture title synthesizes");
+    CHECK(std::find(prof.needs_dll_overrides.begin(), prof.needs_dll_overrides.end(),
+                    "zlib99.dll:bridge_zlib") != prof.needs_dll_overrides.end(),
+          "overrides: profile carries the record's dll_overrides");
+    CHECK(std::find(prof.needs_env_flags.begin(), prof.needs_env_flags.end(),
+                    "TIRAMISU_TEST_FLAG=override-24") != prof.needs_env_flags.end(),
+          "overrides: profile carries the record's env_flags");
+    CHECK(std::find(prof.synthetic_shims.begin(), prof.synthetic_shims.end(),
+                    "zlib99.dll:bridge_zlib") != prof.synthetic_shims.end(),
+          "overrides: dll_override reaches the mount as a shim");
+    {
+      FILE* pj = fopen((root + "/.tiramisu/profile.json").c_str(), "r");
+      CHECK(pj != nullptr, "overrides: profile.json is written for the fixture");
+      std::string text;
+      if (pj) {
+        char buf[1024];
+        size_t got;
+        while ((got = fread(buf, 1, sizeof(buf), pj)) > 0) text.append(buf, got);
+        fclose(pj);
+      }
+      CHECK(text.find("zlib99.dll:bridge_zlib") != std::string::npos &&
+                text.find("TIRAMISU_TEST_FLAG=override-24") != std::string::npos,
+            "overrides: profile.json records dll_overrides and env_flags");
+    }
+
+    // (c) Module-runtime unmet no longer blocks: physx has no bridge, so a
+    // title needing it launches on synthesized shims with a note.
+    trt_engine_profile phys;
+    CHECK(trt_synthesize_engine("tests/out/needs_games/Unknown Quest",
+                                "UnknownQuest.exe", &phys),
+          "unmet-soft: unknown title re-synthesizes");
+    phys.needs_runtimes.push_back("physx");
+    phys.startup_modules.push_back("physxloader.dll");
+    std::sort(phys.startup_modules.begin(), phys.startup_modules.end());
+    trt_host_caps caps{};
+    trt_preflight_report rep;
+    trt_engine_launch_preflight(&phys, &caps, &rep);
+    CHECK((rep.blockers & TRT_PRE_UNMET_NEEDS) == 0,
+          "unmet-soft: unserviceable module runtime no longer blocks the launch");
+    CHECK(std::any_of(rep.notes.begin(), rep.notes.end(),
+                      [](const std::string& s) {
+                        return s.find("synthesized shims") != std::string::npos;
+                      }),
+          "unmet-soft: the launch notes it runs on synthesized shims");
+
+    // (d) The serviceable fix: a Unity game importing msvcp140.dll (serviced
+    // via the dll_alias table) must not count vcrun2022 as unmet at all.
+    const std::string root2 = "tests/out/needs_games/Unity CRT Game";
+    mkdir(root2.c_str(), 0755);
+    make_pe_with_imports(root2 + "/UnityCrtGame.exe", 0x20b,
+                         {"UnityPlayer.dll", "d3d11.dll", "msvcp140.dll"});
+    trt_engine_profile crt;
+    CHECK(trt_synthesize_engine(root2.c_str(), "UnityCrtGame.exe", &crt),
+          "serviceable: Unity game importing msvcp140 synthesizes");
+    trt_preflight_report rep2;
+    trt_engine_launch_preflight(&crt, &caps, &rep2);
+    CHECK((rep2.blockers & TRT_PRE_UNMET_NEEDS) == 0 &&
+              !std::any_of(rep2.notes.begin(), rep2.notes.end(),
+                           [](const std::string& s) {
+                             return s.find("synthesized shims") != std::string::npos &&
+                                    s.find("vcrun2022") != std::string::npos;
+                           }),
+          "serviceable: alias-serviced CRT modules do not count as unmet");
+  }
+
+  printf("== 25. Live needs feed (fetched, overrides baked table) ==\n");
+  {
+    const std::string feed = "tests/out/needs_games/live-feed.json";
+    {
+      FILE* f = fopen(feed.c_str(), "w");
+      CHECK(f != nullptr, "live-feed: fixture file opens for writing");
+      fputs("[{\"game\": \"Muck\", \"steam_appid\": 3146520, "
+            "\"engine_detail\": \"Unity Mono (live)\", \"scripting\": \"Mono\", "
+            "\"anticheat\": \"none\", \"runtimes\": [\"physx\"], "
+            "\"shims\": [\"physxloader.dll:bridge_physx\"], \"notes\": \"live\", "
+            "\"sources\": [\"live-test\"], \"aliases\": [], "
+            "\"dll_overrides\": [], \"env_flags\": []}, "
+            "{\"game\": \"Live Test Game\", \"steam_appid\": 0, "
+            "\"engine_detail\": \"Live only\", \"anticheat\": \"none\", "
+            "\"runtimes\": [], \"shims\": [], \"notes\": \"live\", "
+            "\"sources\": [\"live-test\"], \"aliases\": [], "
+            "\"dll_overrides\": [\"zlib99.dll:bridge_zlib\"], "
+            "\"env_flags\": [\"TIRAMISU_TEST_FLAG=live-25\"]}]",
+            f);
+      fclose(f);
+    }
+    trt_needs_live_set_cache_path(feed.c_str());
+    trt_game_needs n;
+    CHECK(trt_game_needs_lookup("Muck", nullptr, &n) && n.found &&
+              std::string(n.runtimes).find("physx") != std::string::npos,
+          "live-feed: live record wins over the baked table for the same title");
+    CHECK(trt_game_needs_lookup("Live Test Game", nullptr, &n) && n.found &&
+              std::string(n.dll_overrides).find("zlib99.dll:bridge_zlib") !=
+                  std::string::npos &&
+              std::string(n.env_flags).find("TIRAMISU_TEST_FLAG=live-25") !=
+                  std::string::npos,
+          "live-feed: a title only in the live feed resolves with overrides");
+    {
+      FILE* bad = fopen(feed.c_str(), "w");
+      CHECK(bad != nullptr, "live-feed: fixture file reopens for the corrupt case");
+      fputs("this is not json", bad);
+      fclose(bad);
+    }
+    CHECK(trt_game_needs_lookup("Muck", nullptr, &n) && n.found &&
+              std::string(n.runtimes).find("vcrun2022") != std::string::npos,
+          "live-feed: a corrupt live file falls back to the baked table");
+    trt_needs_live_reset_for_test();
   }
 
   printf("ALL ENGINE SYNTHESIZER CHECKS PASSED CLEANLY.\n");

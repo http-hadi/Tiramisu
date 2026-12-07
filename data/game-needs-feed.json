@@ -1,0 +1,808 @@
+[
+ {
+  "game": "Among Us",
+  "aliases": [],
+  "steam_appid": 945360,
+  "engine_detail": "Unity IL2CPP",
+  "scripting": "IL2CPP",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=945360",
+   "https://lutris.net/api/installers/among-us",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "ATLYSS",
+  "aliases": [],
+  "steam_appid": 2768430,
+  "engine_detail": "Unity",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: Unity exit-127 cluster, invalid-handle pattern",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=2768430",
+   "https://lutris.net/api/installers/atlyss",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Balatro",
+  "aliases": [],
+  "steam_appid": 2379780,
+  "engine_detail": "LOVE (Lua)",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=2379780",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Bendy and the Ink Machine",
+  "aliases": [],
+  "steam_appid": 622650,
+  "engine_detail": "Unity IL2CPP",
+  "scripting": "IL2CPP",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: invalid-handle pattern",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=622650",
+   "https://lutris.net/api/installers/bendy-and-the-ink-machine",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Bloons TD Battles",
+  "aliases": [],
+  "steam_appid": 444640,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=444640",
+   "https://lutris.net/api/installers/bloons-td-battles"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Brawlhalla",
+  "aliases": [],
+  "steam_appid": 291550,
+  "engine_detail": "Adobe AIR",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: AIR.dll guest fault x5",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=291550",
+   "https://lutris.net/api/installers/brawlhalla",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Buckshot Roulette",
+  "aliases": [],
+  "steam_appid": 2835570,
+  "engine_detail": "Godot 4",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: d3d11on12 host fault pattern",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=2835570",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Celeste",
+  "aliases": [],
+  "steam_appid": 504230,
+  "engine_detail": "FNA / MonoGame",
+  "scripting": "Mono",
+  "anticheat": "none",
+  "runtimes": [
+   "arial",
+   "dotnet48"
+  ],
+  "shims": [],
+  "notes": "Lutris winetricks verbs found | console-verified playable",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=504230",
+   "https://lutris.net/api/installers/celeste",
+   "telemetry-2026-12-06",
+   "https://www.pcgamingwiki.com/wiki/Celeste"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Content Warning",
+  "aliases": [],
+  "steam_appid": 2881650,
+  "engine_detail": "Unity",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=2881650",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Crab Game",
+  "aliases": [],
+  "steam_appid": 1782210,
+  "engine_detail": "Unity IL2CPP",
+  "scripting": "IL2CPP",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=1782210",
+   "https://lutris.net/api/installers/crab-game",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Cuphead",
+  "aliases": [],
+  "steam_appid": 268910,
+  "engine_detail": "Unity Mono",
+  "scripting": "Mono",
+  "anticheat": "none",
+  "runtimes": [
+   "corefonts",
+   "vcrun2019"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Lutris winetricks verbs found | console-verified playable",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=268910",
+   "https://lutris.net/api/installers/cuphead",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Dead Cells",
+  "aliases": [],
+  "steam_appid": 588650,
+  "engine_detail": "Haxe / Heaps",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=588650",
+   "https://lutris.net/api/installers/dead-cells",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "ELDEN RING",
+  "aliases": [],
+  "steam_appid": 1245620,
+  "engine_detail": "FromSoftware engine",
+  "scripting": "",
+  "anticheat": "EAC",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris | Easy Anti-Cheat: kernel-level, cannot run in the UWP sandbox",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=1245620",
+   "https://github.com/Open-Wine-Components/umu-protonfixes/blob/main/gamefixes-steam/1245620.py",
+   "https://lutris.net/api/installers/elden-ring",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Five Nights at Freddy's",
+  "aliases": [],
+  "steam_appid": 319510,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=319510",
+   "https://lutris.net/api/installers/five-nights-at-freddys"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Geometry Dash",
+  "aliases": [],
+  "steam_appid": 322170,
+  "engine_detail": "Cocos2d-x",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: clean returns",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=322170",
+   "https://lutris.net/api/installers/geometry-dash",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Grand Theft Auto V",
+  "aliases": [],
+  "steam_appid": 271590,
+  "engine_detail": "RAGE",
+  "scripting": "",
+  "anticheat": "BattlEye",
+  "runtimes": [],
+  "shims": [],
+  "notes": "BattlEye covers GTA Online; story mode has none",
+  "sources": [
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Grand Theft Auto V Enhanced",
+  "aliases": [],
+  "steam_appid": 3240220,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [
+   "corefonts",
+   "arial",
+   "vcrun2019",
+   "win10"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Lutris winetricks verbs found",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=3240220",
+   "https://lutris.net/api/installers/grand-theft-auto-v"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Hades",
+  "aliases": [],
+  "steam_appid": 1145360,
+  "engine_detail": "Supergiant engine",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [
+   "arial",
+   "cjkfonts",
+   "vcrun2019",
+   "dotnet40",
+   "dotnet48",
+   "d3dcompiler_43",
+   "d3dcompiler_47",
+   "d3dx9"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt",
+   "d3dcompiler_43.dll:bridge_d3dcompiler",
+   "d3dcompiler_47.dll:bridge_d3dcompiler"
+  ],
+  "notes": "Lutris winetricks verbs found",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=1145360",
+   "https://lutris.net/api/installers/hades",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Hello Neighbor",
+  "aliases": [],
+  "steam_appid": 521890,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2015",
+   "win7"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Lutris winetricks verbs found",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=521890",
+   "https://lutris.net/api/installers/hello-neighbor"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Hollow Knight",
+  "aliases": [],
+  "steam_appid": 367520,
+  "engine_detail": "Unity Mono",
+  "scripting": "Mono",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2019"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=367520",
+   "https://lutris.net/api/installers/hollow-knight",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Hollow Knight: Silksong",
+  "aliases": [],
+  "steam_appid": 1030300,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=1030300"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "HoloCure - Save the Fans!",
+  "aliases": [],
+  "steam_appid": 2420510,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=2420510",
+   "https://lutris.net/api/installers/holocure"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Knight Squad",
+  "aliases": [],
+  "steam_appid": 294000,
+  "engine_detail": "Unity Mono",
+  "scripting": "Mono",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: host fault on 0.2.30.0",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=294000",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Lethal Company",
+  "aliases": [],
+  "steam_appid": 1966720,
+  "engine_detail": "Unity Mono",
+  "scripting": "Mono",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=1966720",
+   "https://lutris.net/api/installers/lethal-company",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Muck",
+  "aliases": [],
+  "steam_appid": 1625450,
+  "engine_detail": "Unity Mono",
+  "scripting": "Mono",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: msvcp140 import cluster + ADVAPI32 crypto calls before exit",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=1625450",
+   "https://lutris.net/api/installers/muck",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "PEAK",
+  "aliases": [],
+  "steam_appid": 3527290,
+  "engine_detail": "Unity",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: Unity exit-127 cluster",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=3527290",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Risk of Rain 2",
+  "aliases": [
+   "riskofrainii"
+  ],
+  "steam_appid": 632360,
+  "engine_detail": "Unity Mono",
+  "scripting": "Mono",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=632360",
+   "https://lutris.net/api/installers/risk-of-rain-2",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Rivals of Aether 2",
+  "aliases": [
+   "rivalsofaetherii"
+  ],
+  "steam_appid": 2217000,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=2217000",
+   "https://lutris.net/api/installers/rivals-of-aether-2"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "SimCity™ 4 Deluxe",
+  "aliases": [
+   "simcity4deluxeedition"
+  ],
+  "steam_appid": 24780,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=24780"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Slay the Spire",
+  "aliases": [],
+  "steam_appid": 646570,
+  "engine_detail": "Java (bundled JVM, libgdx)",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: jvm.dll fault x3",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=646570",
+   "https://lutris.net/api/installers/slay-the-spire",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Sonic Mega Collection Plus",
+  "aliases": [],
+  "steam_appid": 0,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://lutris.net/api/installers/sonic-mega-collection-plus"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Stardew Valley",
+  "aliases": [],
+  "steam_appid": 413150,
+  "engine_detail": "MonoGame",
+  "scripting": "Mono",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: clean returns on 0.2.3x",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=413150",
+   "https://lutris.net/api/installers/stardew-valley",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Terraria",
+  "aliases": [],
+  "steam_appid": 105600,
+  "engine_detail": "XNA / FNA",
+  "scripting": "Mono",
+  "anticheat": "none",
+  "runtimes": [
+   "xna"
+  ],
+  "shims": [
+   "microsoft.xna.framework.dll:bridge_fna"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=105600",
+   "https://lutris.net/api/installers/terraria",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Tony Hawk's™ Pro Skater™ 1 + 2",
+  "aliases": [
+   "tonyhawksproskater1ii"
+  ],
+  "steam_appid": 2395210,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=2395210"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "ULTRAKILL",
+  "aliases": [],
+  "steam_appid": 1229490,
+  "engine_detail": "Unity Mono",
+  "scripting": "Mono",
+  "anticheat": "none",
+  "runtimes": [
+   "vcrun2022"
+  ],
+  "shims": [
+   "msvcp140.dll:bridge_msvcrt",
+   "vcruntime140.dll:bridge_msvcrt",
+   "concrt140.dll:bridge_msvcrt"
+  ],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: ADVAPI32 crypto calls before exit; invalid-handle pattern",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=1229490",
+   "https://lutris.net/api/installers/ultrakill",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Undertale",
+  "aliases": [],
+  "steam_appid": 391540,
+  "engine_detail": "GameMaker Studio",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: winmm mciGetErrorString stopper fixed 0.2.37.0; host-fault pattern remains",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=391540",
+   "https://lutris.net/api/installers/undertale",
+   "telemetry-2026-12-06"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Vampire Survivors",
+  "aliases": [],
+  "steam_appid": 1794680,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=1794680",
+   "https://lutris.net/api/installers/vampire-survivors"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "WEBFISHING",
+  "aliases": [],
+  "steam_appid": 3146520,
+  "engine_detail": "Godot 4",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris | telemetry: legacy GL 1.x import cluster",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=3146520",
+   "telemetry-2026-12-06",
+   "https://steamdb.info/app/3146520/info/"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ },
+ {
+  "game": "Worms Crazy Golf",
+  "aliases": [],
+  "steam_appid": 70620,
+  "engine_detail": "",
+  "scripting": "",
+  "anticheat": "none",
+  "runtimes": [],
+  "shims": [],
+  "notes": "Sourced from Steam/PCGW/Lutris",
+  "sources": [
+   "https://store.steampowered.com/api/appdetails?appids=70620",
+   "https://lutris.net/api/installers/worms-crazy-golf"
+  ],
+  "dll_overrides": [],
+  "env_flags": []
+ }
+]

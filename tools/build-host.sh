@@ -86,7 +86,7 @@ UWP_OBJ_DIR="$out/obj" "$CB/scripts/build.sh" --uwp \
   src/host/crash_report.cpp src/host/telemetry.cpp src/host/runtime_depot_source.cpp src/host/update_check.cpp src/host/steam_client.cpp src/host/steam_dashboard.cpp src/host/steam_install.cpp src/host/cover_art.cpp \
   src/host/boot_anim.cpp src/host/console_detect.cpp \
   src/trt/pe_loader.cpp src/trt/module_table.cpp src/trt/vfs.cpp src/trt/vfs_remote.cpp src/trt/iso.cpp \
-  src/trt/dynamic_api.cpp src/trt/engine_synthesizer.cpp \
+  src/trt/dynamic_api.cpp src/trt/engine_synthesizer.cpp src/trt/needs_live.cpp \
   src/trt/bridge_res.cpp \
   src/trt/apiset.cpp src/trt/thunk.cpp src/trt/images.cpp \
   src/trt/x86_32.cpp src/trt/x86_image.cpp \

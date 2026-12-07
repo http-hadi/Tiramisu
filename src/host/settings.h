@@ -48,6 +48,8 @@ struct host_settings {
   std::string update_seen_version;      // newest release version already notified about
   std::string update_feed_url =
       "https://api.github.com/repos/xanstomper/Tiramisu/releases/latest";
+  std::string needs_feed_url =
+      "https://raw.githubusercontent.com/xanstomper/Tiramisu/master/data/game-needs-feed.json";
   bool telemetry_prompt_done = false;   // first-run welcome opt-in prompt shown
   bool show_qr = true;                 // QR overlay on the TV dashboard
   int log_lines = 14;                  // dashboard log tail lines, 4..40
@@ -102,6 +104,7 @@ int trt_theme_count();
 // Load from <local_state>\settings.ini (missing file = defaults) and store
 // as the live settings. Returns the applied-key count.
 int settings_load(const std::string& local_state);
+std::string settings_local_state();
 // Apply TIRAMISU_<KEY> environment overrides on top of whatever is loaded
 // (for a launcher that needs one knob changed for a single run). Returns the
 // number of overrides applied. Values go through the same validation as the

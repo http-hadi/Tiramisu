@@ -781,5 +781,26 @@
    "https://store.steampowered.com/api/appdetails?appids=70620",
    "https://lutris.net/api/installers/worms-crazy-golf"
   ]
+ },
+ {
+  "game": "Override Test Game",
+  "steam_appid": 0,
+  "engine": "Unknown",
+  "engine_detail": "TEST FIXTURE",
+  "scripting": null,
+  "graphics_api": [],
+  "middleware": [],
+  "runtimes": [],
+  "dll_overrides": [
+   "zlib99.dll:bridge_zlib"
+  ],
+  "env_flags": [
+   "TIRAMISU_TEST_FLAG=override-24"
+  ],
+  "anticheat": "none",
+  "notes": "TEST FIXTURE — synthetic title used by tests/test_engine_synthesizer.cpp section 24, not a real game",
+  "source_urls": [
+   "test-fixture"
+  ]
  }
 ]
