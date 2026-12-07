@@ -1835,3 +1835,167 @@ extern "C" i32 trt_msvcp120_codecvt_wchar_out(const trt_msvcp140_env* env, u64 s
   return trt_msvcp120_codecvt_wchar_do_out(env, self_va, state_va, from_va, from_end_va,
                                            from_next_va, to_va, to_end_va, to_next_va);
 }
+
+// ---- Wine-port module 5: msvcp140 condition variables & xtime helpers ----
+// Wine source: dlls/msvcp90/misc.c:628-693, 832-906 and msvcp_main.c:151-203,
+// compiled for _MSVCP_VER >= 140 @ pinned commit 42c95e676ec8 (Release 12.0-rc1).
+//
+// POSIX->Host/UWP adapter mapping (wine-port-design.md section 3):
+// - Wine's _MSVCP_VER >= 140 condvar (msvcp_main.c:151-203) already delegates
+//   directly to Windows CONDITION_VARIABLE + SRWLOCK. On the Tiramisu host side,
+//   _Mtx_* uses host std::recursive_mutex keyed by guest _Mtx_t VA
+//   (g_pe64_msvcp_mtx on PE64, x86_crt_state::guest_mtx on PE32), so _Cnd_*
+//   maps CONDITION_VARIABLE -> std::condition_variable_any keyed by guest _Cnd_t
+//   VA (trt_msvcp_cnd_table). Wait pairs via std::unique_lock<std::recursive_mutex>
+//   (std::adopt_lock) -> wait / wait_for -> release(). No pthread_* in ported
+//   code; no host pointer is ever written into guest memory.
+// - Mutex lock-depth contract: Wine's _Mtx_t tracks thread_id + recursion count
+//   and drops/re-acquires one level (_Mtx_clear_owner / _Mtx_reset_owner,
+//   misc.c:716-725, 818-830). Tiramisu's _Mtx_* host map holds plain
+//   std::recursive_mutex with no owner/count tracking, so single-level adopt+
+//   release matches the count == 1 contract (std::condition_variable requires
+//   the mutex held once by the calling thread); recursive count > 1 before wait
+//   is out of contract.
+// - Return-code resolution: MSVC STL __msvc_threads_core.hpp:28 defines
+//   `enum class _Thrd_result : int { _Success, _Nomem, _Timedout, _Busy, _Error };`
+//   (_Success = 0, _Timedout = 2, _Error = 4), matching Wine misc.c:832, 875,
+//   887, 893, 899 (`#define CND_TIMEDOUT 2`). Note on conflict: Wine misc.c:715
+//   uses MTX_LOCKED = 3 (_Busy) for _Mtx_trylock whereas pre-existing
+//   x86_bridge.cpp:4830 returns 1 on busy; _Mtx_trylock is left unchanged, and
+//   _Cnd_* uses the exact MSVC/Wine codes (0 = success, 2 = timeout, 4 = error).
+
+namespace {
+
+constexpr i32 kCndSuccess = 0;
+constexpr i32 kCndTimedout = 2;  // MSVC _Thrd_result::_Timedout / Wine CND_TIMEDOUT
+constexpr i32 kCndError = 4;     // MSVC _Thrd_result::_Error
+constexpr i64 kCndNanosecPerSec = 1000000000LL;
+constexpr i64 kCndNanosecPerMillisec = 1000000LL;
+constexpr i64 kCndMillisecPerSec = 1000LL;
+
+std::shared_ptr<std::condition_variable_any> cnd_lookup(trt_msvcp_cnd_table* tbl, u64 cnd_va) {
+  if (!tbl || !cnd_va) return nullptr;
+  std::lock_guard<std::mutex> lk(tbl->guard);
+  auto it = tbl->map.find(cnd_va);
+  return it == tbl->map.end() ? nullptr : it->second;
+}
+
+}  // namespace
+
+// Wine dlls/msvcp90/misc.c:662-682 @ 42c95e676ec8 (_Xtime_diff_to_millis2)
+extern "C" i32 trt_msvcp140_xtime_diff_to_millis2(i64 t1_sec, i32 t1_nsec,
+                                                  i64 t2_sec, i32 t2_nsec) {
+  i64 diff_nsec = static_cast<i64>(t1_nsec) - static_cast<i64>(t2_nsec);
+  i64 nsec_carry = diff_nsec / kCndNanosecPerSec;
+  diff_nsec %= kCndNanosecPerSec;
+  if (diff_nsec < 0) {
+    --nsec_carry;
+    diff_nsec += kCndNanosecPerSec;
+  }
+  // nsec_carry is in [-5, +4], so wide second differences resolve without overflow.
+  constexpr i64 kMaxWaitSec = static_cast<i64>(INT32_MAX) / kCndMillisecPerSec;
+  if (t2_sec > INT64_MIN + 10 && t1_sec < t2_sec - 10) return 0;
+  if (t2_sec < INT64_MAX - (kMaxWaitSec + 10) && t1_sec > t2_sec + kMaxWaitSec + 10) {
+    return INT32_MAX;
+  }
+  const i64 diff_sec = (t1_sec - t2_sec) + nsec_carry;
+  if (diff_sec < 0) return 0;
+  if (diff_sec > kMaxWaitSec) return INT32_MAX;
+  const i64 ms = diff_sec * kCndMillisecPerSec +
+                 (diff_nsec + kCndNanosecPerMillisec - 1) / kCndNanosecPerMillisec;
+  return ms > INT32_MAX ? INT32_MAX : static_cast<i32>(ms);
+}
+
+// Wine dlls/msvcp90/misc.c:628-659, 685-693 @ 42c95e676ec8 (_Xtime_diff_to_millis)
+// xtime layout (misc.c:629-632): __time64_t sec (+0, 8B), MSVCRT_long nsec (+8, 4B),
+// 1970-01-01 Unix epoch (matching _Xtime_get_ticks misc.c:642). Returns -1 on invalid xt_va.
+extern "C" i32 trt_msvcp140_xtime_diff_to_millis(const trt_msvcp140_env* env, u64 xt_va) {
+  if (!env || !xt_va || !env->host_ptr || !env->read_i64 || !env->read_i32) return -1;
+  if (!env->host_ptr(env->user, xt_va, 12u)) return -1;
+  const i64 t_sec = env->read_i64(env->user, xt_va);
+  const i32 t_nsec = env->read_i32(env->user, xt_va + 8u);
+  const i64 ns_now = static_cast<i64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+  i64 now_sec = ns_now / kCndNanosecPerSec;
+  i32 now_nsec = static_cast<i32>(ns_now % kCndNanosecPerSec);
+  if (now_nsec < 0) {
+    --now_sec;
+    now_nsec += static_cast<i32>(kCndNanosecPerSec);
+  }
+  return trt_msvcp140_xtime_diff_to_millis2(t_sec, t_nsec, now_sec, now_nsec);
+}
+
+// Wine dlls/msvcp90/misc.c:852-858, msvcp_main.c:175-178 @ 42c95e676ec8 (_Cnd_init_in_situ)
+void trt_msvcp140_cnd_init_in_situ(const trt_msvcp140_env* env,
+                                   trt_msvcp_cnd_table* tbl, u64 cnd_va) {
+  if (!env || !tbl || !cnd_va) return;
+  if (env->write_ptr) env->write_ptr(env->user, cnd_va, 0);
+  auto cv = std::make_shared<std::condition_variable_any>();
+  std::lock_guard<std::mutex> lk(tbl->guard);
+  tbl->map[cnd_va] = std::move(cv);
+}
+
+// Wine dlls/msvcp90/misc.c:902-906, msvcp_main.c:180-182 @ 42c95e676ec8 (_Cnd_destroy_in_situ)
+void trt_msvcp140_cnd_destroy_in_situ(trt_msvcp_cnd_table* tbl, u64 cnd_va) {
+  if (!tbl || !cnd_va) return;
+  std::shared_ptr<std::condition_variable_any> cv;
+  {
+    std::lock_guard<std::mutex> lk(tbl->guard);
+    auto it = tbl->map.find(cnd_va);
+    if (it != tbl->map.end()) {
+      cv = std::move(it->second);
+      tbl->map.erase(it);
+    }
+  }
+  if (cv) cv->notify_all();
+}
+
+// Wine dlls/msvcp90/misc.c:867-876, msvcp_main.c:184-187 @ 42c95e676ec8 (_Cnd_wait)
+i32 trt_msvcp140_cnd_wait(const trt_msvcp140_env* env,
+                          trt_msvcp_cnd_table* tbl,
+                          trt_msvcp_mtx_finder find_mtx,
+                          u64 cnd_va, u64 mtx_va) {
+  if (!env || !tbl || !find_mtx || !cnd_va || !mtx_va) return kCndError;
+  auto cv = cnd_lookup(tbl, cnd_va);
+  if (!cv) return kCndError;
+  auto mtx = find_mtx(env->user, mtx_va);
+  if (!mtx) return kCndError;
+  std::unique_lock<std::recursive_mutex> lk(*mtx, std::adopt_lock);
+  cv->wait(lk);
+  lk.release();
+  return kCndSuccess;
+}
+
+// Wine dlls/msvcp90/misc.c:878-888, msvcp_main.c:189-192 @ 42c95e676ec8 (_Cnd_timedwait)
+i32 trt_msvcp140_cnd_timedwait(const trt_msvcp140_env* env,
+                               trt_msvcp_cnd_table* tbl,
+                               trt_msvcp_mtx_finder find_mtx,
+                               u64 cnd_va, u64 mtx_va, u64 xt_va) {
+  if (!env || !tbl || !find_mtx || !cnd_va || !mtx_va || !xt_va) return kCndError;
+  const i32 ms = trt_msvcp140_xtime_diff_to_millis(env, xt_va);
+  if (ms < 0) return kCndError;
+  auto cv = cnd_lookup(tbl, cnd_va);
+  if (!cv) return kCndError;
+  auto mtx = find_mtx(env->user, mtx_va);
+  if (!mtx) return kCndError;
+  std::unique_lock<std::recursive_mutex> lk(*mtx, std::adopt_lock);
+  const std::cv_status st = cv->wait_for(lk, std::chrono::milliseconds(ms));
+  lk.release();
+  return (st == std::cv_status::timeout) ? kCndTimedout : kCndSuccess;
+}
+
+// Wine dlls/msvcp90/misc.c:896-900, msvcp_main.c:194-197 @ 42c95e676ec8 (_Cnd_signal)
+i32 trt_msvcp140_cnd_signal(trt_msvcp_cnd_table* tbl, u64 cnd_va) {
+  auto cv = cnd_lookup(tbl, cnd_va);
+  if (!cv) return kCndError;
+  cv->notify_one();
+  return kCndSuccess;
+}
+
+// Wine dlls/msvcp90/misc.c:890-894, msvcp_main.c:199-202 @ 42c95e676ec8 (_Cnd_broadcast)
+i32 trt_msvcp140_cnd_broadcast(trt_msvcp_cnd_table* tbl, u64 cnd_va) {
+  auto cv = cnd_lookup(tbl, cnd_va);
+  if (!cv) return kCndError;
+  cv->notify_all();
+  return kCndSuccess;
+}

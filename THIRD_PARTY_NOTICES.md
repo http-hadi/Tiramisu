@@ -121,9 +121,9 @@ Portions of the C-runtime implementation in `src/trt/trt_crt_core.inc` and
 filter, `__p__*` accessors), the x86 SSE2 libm / SEH contract helpers in
 `src/trt/x86_bridge.cpp` (`dlls/msvcrt/math.c` `__libm_sse2_*`,
 `dlls/msvcrt/except_i386.c` `_EH_prolog` / `_except_handler3` disposition),
-and the MSVCP120 / MSVCP140 iostream/locale/exception core in
-`src/trt/trt_msvcp140_core.inc` and `src/trt/x86_msvcp140.inc`
-(`dlls/msvcp90/{ios.c,locale.c,string.c,exception.c,msvcp90.h}` built with
+and the MSVCP120 / MSVCP140 iostream/locale/exception/condition-variable core in
+`src/trt/trt_msvcp140_core.inc`, `src/trt/bridge_msvcrt.cpp`, and `src/trt/x86_msvcp140.inc`
+(`dlls/msvcp90/{ios.c,locale.c,string.c,exception.c,misc.c,msvcp_main.c,msvcp90.h}` built with
 `_MSVCP_VER=120` and `_MSVCP_VER=140`) are adapted from Wine's implementation,
 pinned to wine-mirror commit `42c95e676ec8`.
 

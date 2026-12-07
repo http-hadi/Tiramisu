@@ -291,8 +291,46 @@ i32  trt_msvcp120_codecvt_wchar_out(const trt_msvcp140_env* env, u64 self_va, u6
                                     u64 from_va, u64 from_end_va, u64 from_next_va,
                                     u64 to_va, u64 to_end_va, u64 to_next_va);
 
+// ---- Wine-port module 5: msvcp140 _Cnd_* & _Xtime_diff_to_millis* --------
+i32  trt_msvcp140_xtime_diff_to_millis2(i64 t1_sec, i32 t1_nsec, i64 t2_sec, i32 t2_nsec);
+i32  trt_msvcp140_xtime_diff_to_millis(const trt_msvcp140_env* env, u64 xt_va);
+void trt_msvcp140_pe64_mtx_lock(u64 key_va);
+void trt_msvcp140_pe64_mtx_unlock(u64 key_va);
+void trt_msvcp140_pe64_mtx_destroy(u64 key_va);
+
 #ifdef __cplusplus
 }
+#endif
+
+#ifdef __cplusplus
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+
+// Host-side condvar table keyed by guest _Cnd_t VA (PE64: g_pe64_msvcp_cnd;
+// PE32: x86_crt_state::guest_msvcp_cnd). Never writes host pointers into guest memory.
+struct trt_msvcp_cnd_table {
+  std::mutex guard;
+  std::unordered_map<u64, std::shared_ptr<std::condition_variable_any>> map;
+};
+
+using trt_msvcp_mtx_finder =
+    std::shared_ptr<std::recursive_mutex> (*)(void* user, u64 mtx_va);
+
+void trt_msvcp140_cnd_init_in_situ(const trt_msvcp140_env* env,
+                                   trt_msvcp_cnd_table* tbl, u64 cnd_va);
+void trt_msvcp140_cnd_destroy_in_situ(trt_msvcp_cnd_table* tbl, u64 cnd_va);
+i32 trt_msvcp140_cnd_wait(const trt_msvcp140_env* env,
+                          trt_msvcp_cnd_table* tbl,
+                          trt_msvcp_mtx_finder find_mtx,
+                          u64 cnd_va, u64 mtx_va);
+i32 trt_msvcp140_cnd_timedwait(const trt_msvcp140_env* env,
+                               trt_msvcp_cnd_table* tbl,
+                               trt_msvcp_mtx_finder find_mtx,
+                               u64 cnd_va, u64 mtx_va, u64 xt_va);
+i32 trt_msvcp140_cnd_signal(trt_msvcp_cnd_table* tbl, u64 cnd_va);
+i32 trt_msvcp140_cnd_broadcast(trt_msvcp_cnd_table* tbl, u64 cnd_va);
 #endif
 
 #endif

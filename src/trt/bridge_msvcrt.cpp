@@ -58,7 +58,9 @@ extern "C" void* TRT_STDCALL trt_EncodePointer(void* p);
 #  include <emmintrin.h>
 #endif
 #include <algorithm>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -3442,10 +3444,11 @@ void pe64_free(void*, u64 va) {
   if (va) crt_free(reinterpret_cast<void*>(static_cast<uintptr_t>(va)));
 }
 
-// Host recursive mutex table keyed by guest streambuf VA (PE64 has no _Mtx_* in
-// k_msvcp140_fns; PE32 shares x86_crt_state::guest_mtx used by _Mtx_*).
+// Host recursive mutex & condvar tables keyed by guest VA (PE64 has no _Mtx_* in
+// k_msvcp140_fns; PE32 shares x86_crt_state::guest_mtx / guest_msvcp_cnd).
 std::mutex g_pe64_msvcp_mtx_guard;
 std::unordered_map<u64, std::shared_ptr<std::recursive_mutex>> g_pe64_msvcp_mtx;
+trt_msvcp_cnd_table g_pe64_msvcp_cnd;
 
 void pe64_mtx_lock(void*, u64 key_va) {
   if (!key_va) return;
@@ -3473,6 +3476,12 @@ void pe64_mtx_destroy(void*, u64 key_va) {
   if (!key_va) return;
   std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
   g_pe64_msvcp_mtx.erase(key_va);
+}
+std::shared_ptr<std::recursive_mutex> pe64_mtx_find(void*, u64 key_va) {
+  if (!key_va) return nullptr;
+  std::lock_guard<std::mutex> lk(g_pe64_msvcp_mtx_guard);
+  auto it = g_pe64_msvcp_mtx.find(key_va);
+  return it == g_pe64_msvcp_mtx.end() ? nullptr : it->second;
 }
 
 // Minimal MSVC std::exception-compatible payload + ThrowInfo for _CxxThrowException.
@@ -4499,8 +4508,39 @@ static void pe64_vcall_facet_dtor(void*, u64 facet_va) {
 
 }  // namespace
 
-static int TRT_GUEST_ABI msvcp_cnd_zero(void) {
-  return 0;
+extern "C" void trt_msvcp140_pe64_mtx_lock(u64 key_va) {
+  pe64_mtx_lock(nullptr, key_va);
+}
+extern "C" void trt_msvcp140_pe64_mtx_unlock(u64 key_va) {
+  pe64_mtx_unlock(nullptr, key_va);
+}
+extern "C" void trt_msvcp140_pe64_mtx_destroy(u64 key_va) {
+  pe64_mtx_destroy(nullptr, key_va);
+}
+
+// Wine dlls/msvcp90/misc.c:852-906 + msvcp_main.c:175-202 @ 42c95e676ec8
+static void TRT_GUEST_ABI msvcp_cnd_init_in_situ(void* cnd) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_cnd_init_in_situ(&env, &g_pe64_msvcp_cnd, as_va(cnd));
+}
+static void TRT_GUEST_ABI msvcp_cnd_destroy_in_situ(void* cnd) {
+  trt_msvcp140_cnd_destroy_in_situ(&g_pe64_msvcp_cnd, as_va(cnd));
+}
+static int TRT_GUEST_ABI msvcp_cnd_wait(void* cnd, void* mtx) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_cnd_wait(&env, &g_pe64_msvcp_cnd, &pe64_mtx_find,
+                               as_va(cnd), as_va(mtx));
+}
+static int TRT_GUEST_ABI msvcp_cnd_timedwait(void* cnd, void* mtx, const void* xt) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_cnd_timedwait(&env, &g_pe64_msvcp_cnd, &pe64_mtx_find,
+                                    as_va(cnd), as_va(mtx), as_va(xt));
+}
+static int TRT_GUEST_ABI msvcp_cnd_signal(void* cnd) {
+  return trt_msvcp140_cnd_signal(&g_pe64_msvcp_cnd, as_va(cnd));
+}
+static int TRT_GUEST_ABI msvcp_cnd_broadcast(void* cnd) {
+  return trt_msvcp140_cnd_broadcast(&g_pe64_msvcp_cnd, as_va(cnd));
 }
 
 static void* TRT_GUEST_ABI msvcp__Fiopen(const char* filename, i32 mode,
@@ -4549,7 +4589,7 @@ static void TRT_GUEST_ABI msvcp__Xbad_function_call(void) {
 
 extern "C" int trt_bridge_register_msvcp140_fallback(void) {
   static const trt_named_fn k_msvcp140_fns[] = {
-      // Upgraded iostream entries (43 stub -> real upgrades; _Fiopen, _Xbad_function_call, _Cnd_* kept)
+      // Upgraded iostream + _Cnd_* entries (_Fiopen, _Xbad_function_call kept)
       {"??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", (void*)&msvcp_basic_ios_ctor},
       {"??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_basic_iostream_ctor},
       {"??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_basic_istream_ctor_simple},
@@ -4595,12 +4635,12 @@ extern "C" int trt_bridge_register_msvcp140_fallback(void) {
       {"?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@std@@XZ", (void*)&msvcp_basic_ios_tie},
       {"?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", (void*)&msvcp_sb_xsgetn},
       {"?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z", (void*)&msvcp_sb_xsputn},
-      {"_Cnd_broadcast", (void*)&msvcp_cnd_zero},
-      {"_Cnd_signal", (void*)&msvcp_cnd_zero},
-      {"_Cnd_wait", (void*)&msvcp_cnd_zero},
-      {"_Cnd_init_in_situ", (void*)&msvcp_cnd_zero},
-      {"_Cnd_destroy_in_situ", (void*)&msvcp_cnd_zero},
-      {"_Cnd_timedwait", (void*)&msvcp_cnd_zero},
+      {"_Cnd_broadcast", (void*)&msvcp_cnd_broadcast},
+      {"_Cnd_signal", (void*)&msvcp_cnd_signal},
+      {"_Cnd_wait", (void*)&msvcp_cnd_wait},
+      {"_Cnd_init_in_situ", (void*)&msvcp_cnd_init_in_situ},
+      {"_Cnd_destroy_in_situ", (void*)&msvcp_cnd_destroy_in_situ},
+      {"_Cnd_timedwait", (void*)&msvcp_cnd_timedwait},
 
       // Core basic_streambuf<char> ctor/dtor + additional Wine/MSVC x64 forms
       {"??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ", (void*)&msvcp_sb_ctor},

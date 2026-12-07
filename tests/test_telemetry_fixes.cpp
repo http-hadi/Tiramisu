@@ -9,6 +9,7 @@
 
 #include "../src/trt/trt.h"
 #include "../src/trt/apiset.h"
+#include "../src/trt/bridge_msvcrt.h"
 #include "../src/trt/bridge_opengl32.h"
 #include "../src/trt/pe.h"
 #include "../src/trt/pe_exports.h"
@@ -18,17 +19,21 @@
 #include "../src/trt/bridge_crypt32.h"
 #include "../src/trt/images.h"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
 #include <string>
 #include <sys/mman.h>
 #include <sys/statvfs.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1771,15 +1776,28 @@ static void test_geometry_dash_crt() {
   if (ios_dtor) ios_dtor(gd_os + 16);
   if (sb_dtor) sb_dtor(gd_sb);
 
+  auto cnd_init = resolve_fn<void(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "_Cnd_init_in_situ");
+  auto cnd_destroy = resolve_fn<void(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "_Cnd_destroy_in_situ");
   auto cnd_b = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
       "MSVCP140.dll", "_Cnd_broadcast");
   auto cnd_s = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
       "MSVCP140.dll", "_Cnd_signal");
   auto cnd_w = resolve_fn<int(TRT_GUEST_ABI*)(void*, void*)>(
       "MSVCP140.dll", "_Cnd_wait");
-  check(cnd_b && cnd_b(nullptr) == 0, "gd_cnd_broadcast");
-  check(cnd_s && cnd_s(nullptr) == 0, "gd_cnd_signal");
-  check(cnd_w && cnd_w(nullptr, nullptr) == 0, "gd_cnd_wait");
+  alignas(8) u8 gd_cnd[80]{};
+  check(cnd_b && cnd_b(nullptr) != 0, "gd_cnd_broadcast_null_err");
+  check(cnd_s && cnd_s(nullptr) != 0, "gd_cnd_signal_null_err");
+  check(cnd_w && cnd_w(nullptr, nullptr) != 0, "gd_cnd_wait_null_err");
+  if (cnd_init && cnd_destroy && cnd_s && cnd_b) {
+    cnd_init(gd_cnd);
+    check(cnd_s(gd_cnd) == 0, "gd_cnd_signal");
+    check(cnd_b(gd_cnd) == 0, "gd_cnd_broadcast");
+    cnd_destroy(gd_cnd);
+  } else {
+    check(false, "gd_cnd_init_destroy_present");
+  }
 
   auto fiopen = resolve_fn<void*(TRT_GUEST_ABI*)(const char*, i32, i32)>(
       "MSVCP140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z");
@@ -3606,6 +3624,456 @@ static void test_unknown_handle_proc_and_ldr_logs(const trt_backend* be) {
   g_capture_logs = nullptr;
 }
 
+// Wine-port module 5 regression: msvcp140 _Cnd_* condition variables
+// (PE64 bridge table + PE32 trap lane, Wine dlls/msvcp90/misc.c @ 42c95e676ec8).
+struct cnd_test_thread_guard {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;
+  std::thread thr;
+  template <class Fn>
+  explicit cnd_test_thread_guard(Fn&& fn) {
+    thr = std::thread([this, f = std::forward<Fn>(fn)]() mutable {
+      f();
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+      }
+      cv.notify_all();
+    });
+  }
+  bool join_within(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(mu);
+    const bool ok = cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                [&] { return done; });
+    lk.unlock();
+    if (ok && thr.joinable()) thr.join();
+    else if (!ok && thr.joinable()) thr.detach();
+    return ok;
+  }
+};
+
+static void test_wineport_msvcp_cnd() {
+  using thread_guard = cnd_test_thread_guard;
+
+  auto wait_until_true = [](const std::atomic<bool>& flag, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    while (!flag.load()) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  };
+  auto wait_until_eq = [](const std::atomic<int>& cnt, int target, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    while (cnt.load() != target) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+  };
+
+  // ---- 1. PE64 resolution & real threading behavior (a)-(g) ----
+  auto cnd_init = resolve_fn<void(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "_Cnd_init_in_situ");
+  auto cnd_destroy = resolve_fn<void(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "_Cnd_destroy_in_situ");
+  auto cnd_wait = resolve_fn<int(TRT_GUEST_ABI*)(void*, void*)>(
+      "msvcp140.dll", "_Cnd_wait");
+  auto cnd_timedwait = resolve_fn<int(TRT_GUEST_ABI*)(void*, void*, const void*)>(
+      "msvcp140.dll", "_Cnd_timedwait");
+  auto cnd_signal = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "_Cnd_signal");
+  auto cnd_broadcast = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "_Cnd_broadcast");
+  check(cnd_init && cnd_destroy && cnd_wait && cnd_timedwait &&
+            cnd_signal && cnd_broadcast,
+        "msvcp_cnd PE64 all 6 symbols resolve");
+  check(resolve_fn<void*>("msvcp140_app.dll", "_Cnd_timedwait") != nullptr &&
+            resolve_fn<void*>("msvcp140_app.dll", "_Cnd_init_in_situ") != nullptr,
+        "msvcp_cnd PE64 msvcp140_app alias resolves");
+  if (!cnd_init || !cnd_destroy || !cnd_wait || !cnd_timedwait ||
+      !cnd_signal || !cnd_broadcast) {
+    return;
+  }
+
+  struct pe64_cnd_mem { u64 unknown; u8 cv[72]; };
+  struct pe64_mtx_mem { u64 dummy[10]; };
+  struct guest_xtime { i64 sec; i32 nsec; i32 pad; };
+  auto now_xtime = [](int add_ms) {
+    const auto tp = std::chrono::system_clock::now() +
+                    std::chrono::milliseconds(add_ms);
+    const i64 ns = static_cast<i64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        tp.time_since_epoch()).count());
+    guest_xtime xt{};
+    xt.sec = ns / 1000000000LL;
+    xt.nsec = static_cast<i32>(ns % 1000000000LL);
+    if (xt.nsec < 0) {
+      --xt.sec;
+      xt.nsec += 1000000000;
+    }
+    return xt;
+  };
+
+  pe64_cnd_mem cnd{};
+  pe64_mtx_mem mtx{};
+  const u64 mtx_va = static_cast<u64>(reinterpret_cast<uintptr_t>(&mtx));
+
+  // (f) signal/broadcast/wait/timedwait on uninitialized cnd return error (4), no crash, no insert
+  pe64_cnd_mem uninit_cnd{};
+  uninit_cnd.unknown = 0xCAFEBABE12345678ULL;
+  const guest_xtime xt_uninit = now_xtime(10);
+  check(cnd_signal(&uninit_cnd) == 4 && cnd_broadcast(&uninit_cnd) == 4 &&
+            cnd_signal(&uninit_cnd) == 4 &&
+            cnd_signal(nullptr) == 4 && cnd_broadcast(nullptr) == 4 &&
+            cnd_wait(&uninit_cnd, &mtx) == 4 &&
+            cnd_timedwait(&uninit_cnd, &mtx, &xt_uninit) == 4,
+        "msvcp_cnd PE64 (f) uninitialized/null cnd returns _Thrd_result::_Error (4) without creating entry");
+  cnd_destroy(&uninit_cnd);
+  cnd_destroy(nullptr);
+  check(uninit_cnd.unknown == 0xCAFEBABE12345678ULL,
+        "msvcp_cnd PE64 uninitialized cnd guest memory untouched");
+
+  cnd.unknown = 0xDEADBEEFCAFEBABEULL;
+  cnd_init(&cnd);
+  check(cnd.unknown == 0, "msvcp_cnd PE64 _Cnd_init_in_situ clears unknown=0");
+
+  // (a) wait blocks until signal
+  {
+    std::atomic<bool> entered{false}, woke{false};
+    std::atomic<int> rc{-1};
+    thread_guard w([&] {
+      trt_msvcp140_pe64_mtx_lock(mtx_va);
+      entered.store(true);
+      rc.store(cnd_wait(&cnd, &mtx));
+      woke.store(true);
+      trt_msvcp140_pe64_mtx_unlock(mtx_va);
+    });
+    const bool ready = wait_until_true(entered, 2000);
+    trt_msvcp140_pe64_mtx_lock(mtx_va);
+    trt_msvcp140_pe64_mtx_unlock(mtx_va);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const bool still_blocked = !woke.load();
+    const int sig_rc = cnd_signal(&cnd);
+    const bool joined = w.join_within(2000);
+    check(ready && still_blocked && sig_rc == 0 && joined &&
+              woke.load() && rc.load() == 0,
+          "msvcp_cnd PE64 (a) wait blocks >=100ms until signal, then returns 0");
+  }
+
+  // (b) broadcast wakes N=3 waiters
+  {
+    constexpr int kN = 3;
+    std::atomic<int> entered{0}, woke{0}, ok_rc{0};
+    std::vector<std::unique_ptr<thread_guard>> workers;
+    for (int i = 0; i < kN; ++i) {
+      workers.push_back(std::make_unique<thread_guard>([&] {
+        trt_msvcp140_pe64_mtx_lock(mtx_va);
+        entered.fetch_add(1);
+        if (cnd_wait(&cnd, &mtx) == 0) ok_rc.fetch_add(1);
+        woke.fetch_add(1);
+        trt_msvcp140_pe64_mtx_unlock(mtx_va);
+      }));
+    }
+    const bool all_entered = wait_until_eq(entered, kN, 2000);
+    trt_msvcp140_pe64_mtx_lock(mtx_va);
+    trt_msvcp140_pe64_mtx_unlock(mtx_va);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const bool none_early = (woke.load() == 0);
+    const int brc = cnd_broadcast(&cnd);
+    bool all_joined = true;
+    for (auto& wg : workers) {
+      if (!wg->join_within(2000)) all_joined = false;
+    }
+    check(all_entered && none_early && brc == 0 && all_joined &&
+              woke.load() == kN && ok_rc.load() == kN,
+          "msvcp_cnd PE64 (b) broadcast wakes all 3 waiters with rc=0");
+  }
+
+  // (c) timedwait returns CND_TIMEDOUT / _Thrd_timedout (2) when unsignaled
+  {
+    trt_msvcp140_pe64_mtx_lock(mtx_va);
+    const auto t0 = std::chrono::steady_clock::now();
+    const guest_xtime xt = now_xtime(50);
+    const int rc = cnd_timedwait(&cnd, &mtx, &xt);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    const guest_xtime xt_past = now_xtime(-50);
+    const int rc_past = cnd_timedwait(&cnd, &mtx, &xt_past);
+    const int rc_null_xt = cnd_timedwait(&cnd, &mtx, nullptr);
+    trt_msvcp140_pe64_mtx_unlock(mtx_va);
+    check(rc == 2 && elapsed_ms >= 30 && elapsed_ms < 2000 &&
+              rc_past == 2 && rc_null_xt == 4,
+          "msvcp_cnd PE64 (c) timedwait returns _Thrd_timedout (2) after ~50ms and 4 on null xt");
+  }
+
+  // (d) timedwait returns 0 when signaled before timeout
+  {
+    std::atomic<bool> entered{false}, woke{false};
+    std::atomic<int> rc{-1};
+    thread_guard w([&] {
+      trt_msvcp140_pe64_mtx_lock(mtx_va);
+      entered.store(true);
+      const guest_xtime xt = now_xtime(2000);
+      rc.store(cnd_timedwait(&cnd, &mtx, &xt));
+      woke.store(true);
+      trt_msvcp140_pe64_mtx_unlock(mtx_va);
+    });
+    const bool ready = wait_until_true(entered, 2000);
+    trt_msvcp140_pe64_mtx_lock(mtx_va);
+    trt_msvcp140_pe64_mtx_unlock(mtx_va);
+    const int sig_rc = cnd_signal(&cnd);
+    const bool joined = w.join_within(2000);
+    check(ready && sig_rc == 0 && joined && woke.load() && rc.load() == 0,
+          "msvcp_cnd PE64 (d) timedwait returns 0 when signaled before timeout");
+  }
+
+  // (e) destroy_in_situ broadcasts first and wakes waiter with rc=0
+  {
+    std::atomic<bool> entered{false}, woke{false};
+    std::atomic<int> rc{-1};
+    thread_guard w([&] {
+      trt_msvcp140_pe64_mtx_lock(mtx_va);
+      entered.store(true);
+      rc.store(cnd_wait(&cnd, &mtx));
+      woke.store(true);
+      trt_msvcp140_pe64_mtx_unlock(mtx_va);
+    });
+    const bool ready = wait_until_true(entered, 2000);
+    trt_msvcp140_pe64_mtx_lock(mtx_va);
+    trt_msvcp140_pe64_mtx_unlock(mtx_va);
+    cnd_destroy(&cnd);
+    const bool joined = w.join_within(2000);
+    check(ready && joined && woke.load() && rc.load() == 0,
+          "msvcp_cnd PE64 (e) destroy_in_situ wakes blocked waiter with rc=0");
+  }
+
+  // (g) post-destroy map is clean and re-init at same VA works
+  {
+    check(cnd_signal(&cnd) == 4 && cnd_broadcast(&cnd) == 4,
+          "msvcp_cnd PE64 (g) post-destroy signal/broadcast fails cleanly (no stale entry)");
+    cnd_init(&cnd);
+    std::atomic<bool> entered{false}, woke{false};
+    std::atomic<int> rc{-1};
+    thread_guard w([&] {
+      trt_msvcp140_pe64_mtx_lock(mtx_va);
+      entered.store(true);
+      rc.store(cnd_wait(&cnd, &mtx));
+      woke.store(true);
+      trt_msvcp140_pe64_mtx_unlock(mtx_va);
+    });
+    const bool ready = wait_until_true(entered, 2000);
+    trt_msvcp140_pe64_mtx_lock(mtx_va);
+    trt_msvcp140_pe64_mtx_unlock(mtx_va);
+    const int sig_rc = cnd_signal(&cnd);
+    const bool joined = w.join_within(2000);
+    check(ready && sig_rc == 0 && joined && woke.load() && rc.load() == 0,
+          "msvcp_cnd PE64 (g) re-init at same VA works");
+    cnd_destroy(&cnd);
+    trt_msvcp140_pe64_mtx_destroy(mtx_va);
+  }
+
+  // ---- 2. PE32 trap lane verification (a)-(g) + ABI + guest memory safety ----
+  check(trt_abi_arg_count("msvcp140.dll", "_Cnd_init_in_situ") == 1 &&
+            trt_abi_arg_count("msvcp140.dll", "_Cnd_destroy_in_situ") == 1 &&
+            trt_abi_arg_count("msvcp140.dll", "_Cnd_wait") == 2 &&
+            trt_abi_arg_count("msvcp140.dll", "_Cnd_timedwait") == 3 &&
+            trt_abi_arg_count("msvcp140.dll", "_Cnd_signal") == 1 &&
+            trt_abi_arg_count("msvcp140.dll", "_Cnd_broadcast") == 1 &&
+            x86_is_cdecl("msvcp140.dll", "_Cnd_wait") == 1 &&
+            x86_is_cdecl("msvcp140.dll", "_Cnd_timedwait") == 1,
+        "msvcp_cnd PE32 ABI arg counts and cdecl convention");
+
+  x86_context ctx{};
+  check(x86_mem_commit(&ctx, 0x00010000u, 0x00090000u) == 0,
+        "msvcp_cnd PE32 commit guest memory");
+  const u32 cnd_va = 0x00020000u;
+  const u32 mtx_32_va = 0x00020100u;
+  const u32 uninit_cnd_va = 0x00020200u;
+  const u32 xt_va = 0x00020300u;
+  const u32 stacks[4] = {0x00040000u, 0x00050000u, 0x00060000u, 0x00070000u};
+
+  auto call32 = [](x86_context& c, const char* sym, std::initializer_list<u32> args) -> u32 {
+    u32 idx = 0;
+    for (u32 a : args) {
+      x86_mem_write32(&c, c.regs.esp + 4u + idx * 4u, a);
+      ++idx;
+    }
+    int on = 0, oc = 0;
+    return x86_dispatch_import(&c, -1, "msvcp140.dll", sym, &on, &oc);
+  };
+  auto write_xtime32 = [&](u32 va, int add_ms) {
+    const auto xt = now_xtime(add_ms);
+    const u64 sec_bits = static_cast<u64>(xt.sec);
+    x86_mem_write32(&ctx, va + 0u, static_cast<u32>(sec_bits & 0xffffffffu));
+    x86_mem_write32(&ctx, va + 4u, static_cast<u32>(sec_bits >> 32));
+    x86_mem_write32(&ctx, va + 8u, static_cast<u32>(xt.nsec));
+  };
+
+  x86_context main_ctx = ctx;
+  main_ctx.regs.esp = stacks[0];
+
+  // Check _Xtime_get_ticks returns 1970-epoch 100ns ticks (not 1601 epoch)
+  {
+    const u32 lo = call32(main_ctx, "_Xtime_get_ticks", {});
+    const u64 ticks = static_cast<u64>(lo) | (static_cast<u64>(main_ctx.regs.edx) << 32);
+    const u64 sys_ticks = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count() / 100LL);
+    const u64 diff = ticks > sys_ticks ? (ticks - sys_ticks) : (sys_ticks - ticks);
+    check(diff < 50000000ULL, "msvcp_cnd PE32 _Xtime_get_ticks uses 1970 Unix epoch");
+  }
+
+  call32(main_ctx, "_Mtx_init_in_situ", {mtx_32_va, 1u});
+  // (f) uninitialized cnd returns 4 on PE32
+  write_xtime32(xt_va, 10);
+  check(call32(main_ctx, "_Cnd_signal", {uninit_cnd_va}) == 4u &&
+            call32(main_ctx, "_Cnd_broadcast", {uninit_cnd_va}) == 4u &&
+            call32(main_ctx, "_Cnd_wait", {uninit_cnd_va, mtx_32_va}) == 4u &&
+            call32(main_ctx, "_Cnd_timedwait", {uninit_cnd_va, mtx_32_va, xt_va}) == 4u,
+        "msvcp_cnd PE32 (f) uninitialized cnd returns 4");
+
+  x86_mem_write32(&ctx, cnd_va, 0xCAFEBABEu);
+  call32(main_ctx, "_Cnd_init_in_situ", {cnd_va});
+  check(x86_mem_read32(&ctx, cnd_va) == 0u,
+        "msvcp_cnd PE32 _Cnd_init_in_situ writes unknown=0 to guest memory");
+
+  // (a) PE32 wait blocks until signal
+  {
+    std::atomic<bool> entered{false}, woke{false};
+    std::atomic<u32> rc{0xffffffffu};
+    thread_guard w([&] {
+      x86_context tctx = ctx;
+      tctx.regs.esp = stacks[1];
+      call32(tctx, "_Mtx_lock", {mtx_32_va});
+      entered.store(true);
+      rc.store(call32(tctx, "_Cnd_wait", {cnd_va, mtx_32_va}));
+      woke.store(true);
+      call32(tctx, "_Mtx_unlock", {mtx_32_va});
+    });
+    const bool ready = wait_until_true(entered, 2000);
+    call32(main_ctx, "_Mtx_lock", {mtx_32_va});
+    call32(main_ctx, "_Mtx_unlock", {mtx_32_va});
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const bool still_blocked = !woke.load();
+    const u32 sig_rc = call32(main_ctx, "_Cnd_signal", {cnd_va});
+    const bool joined = w.join_within(2000);
+    check(ready && still_blocked && sig_rc == 0u && joined &&
+              woke.load() && rc.load() == 0u,
+          "msvcp_cnd PE32 (a) wait blocks >=100ms until signal");
+  }
+
+  // (b) PE32 broadcast wakes 3 waiters
+  {
+    constexpr int kN = 3;
+    std::atomic<int> entered{0}, woke{0}, ok_rc{0};
+    std::vector<std::unique_ptr<thread_guard>> workers;
+    for (int i = 0; i < kN; ++i) {
+      workers.push_back(std::make_unique<thread_guard>([&, i] {
+        x86_context tctx = ctx;
+        tctx.regs.esp = stacks[i + 1];
+        call32(tctx, "_Mtx_lock", {mtx_32_va});
+        entered.fetch_add(1);
+        if (call32(tctx, "_Cnd_wait", {cnd_va, mtx_32_va}) == 0u) ok_rc.fetch_add(1);
+        woke.fetch_add(1);
+        call32(tctx, "_Mtx_unlock", {mtx_32_va});
+      }));
+    }
+    const bool all_entered = wait_until_eq(entered, kN, 2000);
+    call32(main_ctx, "_Mtx_lock", {mtx_32_va});
+    call32(main_ctx, "_Mtx_unlock", {mtx_32_va});
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const bool none_early = (woke.load() == 0);
+    const u32 brc = call32(main_ctx, "_Cnd_broadcast", {cnd_va});
+    bool all_joined = true;
+    for (auto& wg : workers) {
+      if (!wg->join_within(2000)) all_joined = false;
+    }
+    check(all_entered && none_early && brc == 0u && all_joined &&
+              woke.load() == kN && ok_rc.load() == kN,
+          "msvcp_cnd PE32 (b) broadcast wakes all 3 waiters");
+  }
+
+  // (c) PE32 timedwait timeout + unmapped xt guard
+  {
+    call32(main_ctx, "_Mtx_lock", {mtx_32_va});
+    write_xtime32(xt_va, 50);
+    const auto t0 = std::chrono::steady_clock::now();
+    const u32 rc = call32(main_ctx, "_Cnd_timedwait", {cnd_va, mtx_32_va, xt_va});
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    // NOTE: no in-range VA is unmapped in this lane: xg_ensure_reserved
+    // commits the whole 4 GB reservation up front (demand-zeroed), so a wild
+    // pointer like 0xDEAD0000 reads zeros and times out (rc 2) instead of
+    // tripping the guard. The guard's operative case is the null pointer.
+    const u32 rc_unmapped = call32(main_ctx, "_Cnd_timedwait", {cnd_va, mtx_32_va, 0u});
+    call32(main_ctx, "_Mtx_unlock", {mtx_32_va});
+    check(rc == 2u, "msvcp_cnd PE32 (c) timedwait returns 2");
+    check(elapsed_ms >= 30 && elapsed_ms < 2000, "msvcp_cnd PE32 (c) timedwait elapsed >=30ms");
+    check(rc_unmapped == 4u, "msvcp_cnd PE32 (c) timedwait returns 4 on null xt");
+    if (rc != 2u || elapsed_ms < 30 || elapsed_ms >= 2000 || rc_unmapped != 4u) {
+      fprintf(stderr, "DEBUG PE32(c): rc=%u elapsed_ms=%lld rc_unmapped=%u\n",
+              rc, (long long)elapsed_ms, rc_unmapped);
+    }
+  }
+
+  // (d) PE32 timedwait signaled before timeout
+  {
+    std::atomic<bool> entered{false}, woke{false};
+    std::atomic<u32> rc{0xffffffffu};
+    thread_guard w([&] {
+      x86_context tctx = ctx;
+      tctx.regs.esp = stacks[1];
+      call32(tctx, "_Mtx_lock", {mtx_32_va});
+      write_xtime32(xt_va, 2000);
+      entered.store(true);
+      rc.store(call32(tctx, "_Cnd_timedwait", {cnd_va, mtx_32_va, xt_va}));
+      woke.store(true);
+      call32(tctx, "_Mtx_unlock", {mtx_32_va});
+    });
+    const bool ready = wait_until_true(entered, 2000);
+    call32(main_ctx, "_Mtx_lock", {mtx_32_va});
+    call32(main_ctx, "_Mtx_unlock", {mtx_32_va});
+    const u32 sig_rc = call32(main_ctx, "_Cnd_signal", {cnd_va});
+    const bool joined = w.join_within(2000);
+    check(ready && sig_rc == 0u && joined && woke.load() && rc.load() == 0u,
+          "msvcp_cnd PE32 (d) timedwait returns 0 when signaled");
+  }
+
+  // (e) + (g) PE32 destroy wakes waiter + re-init at same VA
+  {
+    std::atomic<bool> entered{false}, woke{false};
+    std::atomic<u32> rc{0xffffffffu};
+    thread_guard w([&] {
+      x86_context tctx = ctx;
+      tctx.regs.esp = stacks[1];
+      call32(tctx, "_Mtx_lock", {mtx_32_va});
+      entered.store(true);
+      rc.store(call32(tctx, "_Cnd_wait", {cnd_va, mtx_32_va}));
+      woke.store(true);
+      call32(tctx, "_Mtx_unlock", {mtx_32_va});
+    });
+    const bool ready = wait_until_true(entered, 2000);
+    call32(main_ctx, "_Mtx_lock", {mtx_32_va});
+    call32(main_ctx, "_Mtx_unlock", {mtx_32_va});
+    call32(main_ctx, "_Cnd_destroy_in_situ", {cnd_va});
+    const bool joined = w.join_within(2000);
+    check(ready && joined && woke.load() && rc.load() == 0u,
+          "msvcp_cnd PE32 (e) destroy_in_situ wakes waiter with rc=0");
+    check(call32(main_ctx, "_Cnd_signal", {cnd_va}) == 4u,
+          "msvcp_cnd PE32 (g) post-destroy signal fails cleanly");
+    call32(main_ctx, "_Cnd_init_in_situ", {cnd_va});
+    check(call32(main_ctx, "_Cnd_signal", {cnd_va}) == 0u,
+          "msvcp_cnd PE32 (g) re-init at same VA works");
+    call32(main_ctx, "_Cnd_destroy_in_situ", {cnd_va});
+  }
+
+  call32(main_ctx, "_Mtx_destroy_in_situ", {mtx_32_va});
+  x86_mem_free(&ctx);
+}
+
 // Wine-port module 4 regression: CRT residuals — api-ms-win-crt-math-l1-1-0
 // non-precise __libm_sse2_* (11), opengl32!wglSwapBuffers (1), and msvcrt
 // x86 SEH pair _except_handler3 + _EH_prolog (2).
@@ -3956,6 +4424,7 @@ int main(int argc, char** argv) {
   test_wineport_msvcp140();
   test_wineport_msvcp120();
   test_wineport_crt_residuals();
+  test_wineport_msvcp_cnd();
   test_d3dx10_matrix_math();
   test_delay_import_handle_binding(&be);
   test_forwarded_ordinal_export(&be);

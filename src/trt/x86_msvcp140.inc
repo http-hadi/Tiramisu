@@ -141,6 +141,27 @@ void pe32_mtx_destroy(void* user, u64 key_va) {
   std::lock_guard<std::mutex> lk(st.mtx_tbl_guard);
   st.guest_mtx.erase(static_cast<uint32_t>(key_va));
 }
+std::shared_ptr<std::recursive_mutex> pe32_mtx_find(void* user, u64 key_va) {
+  auto* ctx = static_cast<x86_context*>(user);
+  if (!ctx || !key_va) return nullptr;
+  x86_crt_state& st = x86_crt_for(ctx);
+  std::lock_guard<std::mutex> lk(st.mtx_tbl_guard);
+  auto it = st.guest_mtx.find(static_cast<uint32_t>(key_va));
+  return it == st.guest_mtx.end() ? nullptr : it->second;
+}
+
+trt_msvcp140_env make_pe32_cnd_env(x86_context* ctx) {
+  trt_msvcp140_env env{};
+  env.user = ctx;
+  env.is_64 = false;
+  env.ptr_size = 4;
+  env.msvcp_ver = 140u;
+  env.write_ptr = &pe32_write_ptr;
+  env.read_i32 = &pe32_read_i32;
+  env.read_i64 = &pe32_read_i64;
+  env.host_ptr = &pe32_host_ptr;
+  return env;
+}
 
 void pe32_throw_failure(void* user, const char* msg, bool reraise) {
   auto* ctx = static_cast<x86_context*>(user);
@@ -792,6 +813,44 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
   if (sym_eq(symbol, "?uncaught_exception@std@@YA_NXZ")) {
     *out = static_cast<uint32_t>(trt_msvcp120_uncaught_exception() ? 1u : 0u);
     return 1;
+  }
+
+  // Wine-port module 5: msvcp140 condition variables (dlls/msvcp90/misc.c:852-906
+  // + msvcp_main.c:175-202 @ 42c95e676ec8) sharing trt_msvcp140_cnd_* core.
+  if (is_msvcp140 && strncmp(symbol, "_Cnd_", 5) == 0) {
+    x86_crt_state& st = x86_crt_for(ctx);
+    const trt_msvcp140_env env = make_pe32_cnd_env(ctx);
+    if (sym_eq(symbol, "_Cnd_init_in_situ")) {
+      trt_msvcp140_cnd_init_in_situ(&env, &st.guest_msvcp_cnd, args[0]);
+      *out = 0;
+      return 1;
+    }
+    if (sym_eq(symbol, "_Cnd_destroy_in_situ")) {
+      trt_msvcp140_cnd_destroy_in_situ(&st.guest_msvcp_cnd, args[0]);
+      *out = 0;
+      return 1;
+    }
+    if (sym_eq(symbol, "_Cnd_wait")) {
+      *out = static_cast<uint32_t>(trt_msvcp140_cnd_wait(
+          &env, &st.guest_msvcp_cnd, &pe32_mtx_find, args[0], args[1]));
+      return 1;
+    }
+    if (sym_eq(symbol, "_Cnd_timedwait")) {
+      *out = static_cast<uint32_t>(trt_msvcp140_cnd_timedwait(
+          &env, &st.guest_msvcp_cnd, &pe32_mtx_find, args[0], args[1], args[2]));
+      return 1;
+    }
+    if (sym_eq(symbol, "_Cnd_signal")) {
+      *out = static_cast<uint32_t>(
+          trt_msvcp140_cnd_signal(&st.guest_msvcp_cnd, args[0]));
+      return 1;
+    }
+    if (sym_eq(symbol, "_Cnd_broadcast")) {
+      *out = static_cast<uint32_t>(
+          trt_msvcp140_cnd_broadcast(&st.guest_msvcp_cnd, args[0]));
+      return 1;
+    }
+    return 0;
   }
 
   // Synthesized cout / cerr host-stream traps

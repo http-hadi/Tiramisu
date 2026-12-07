@@ -3961,6 +3961,7 @@ struct x86_crt_state {
     std::recursive_mutex crt_locks[64];
     std::mutex mtx_tbl_guard;
     std::unordered_map<uint32_t, std::shared_ptr<std::recursive_mutex>> guest_mtx;
+    trt_msvcp_cnd_table guest_msvcp_cnd;
     // CONCRT140 sync objects, keyed by the guest `this` pointer. The
     // critical_section tracks its recursion depth so _Condition_variable
     // waits can release it fully (the OS SleepConditionVariableCS does the
@@ -4019,11 +4020,13 @@ struct x86_crt_state {
 };
 
 static std::mutex g_x86_crt_states_mtx;
-static std::unordered_map<x86_context*, std::unique_ptr<x86_crt_state>> g_x86_crt_states;
+static std::unordered_map<const void*, std::unique_ptr<x86_crt_state>> g_x86_crt_states;
 
 static x86_crt_state& x86_crt_for(x86_context* ctx) {
+    const void* key = ctx->mem.base ? static_cast<const void*>(ctx->mem.base)
+                                    : static_cast<const void*>(ctx);
     std::lock_guard<std::mutex> lk(g_x86_crt_states_mtx);
-    auto& ptr = g_x86_crt_states[ctx];
+    auto& ptr = g_x86_crt_states[key];
     if (!ptr || ptr->mem_tag != ctx->mem.base) {
         ptr = std::make_unique<x86_crt_state>();
         ptr->mem_tag = ctx->mem.base;
@@ -4034,7 +4037,8 @@ static x86_crt_state& x86_crt_for(x86_context* ctx) {
 void x86_crt_reset(x86_context* ctx) {
     if (!ctx) return;
     std::lock_guard<std::mutex> lk(g_x86_crt_states_mtx);
-    g_x86_crt_states.erase(ctx);
+    if (ctx->mem.base) g_x86_crt_states.erase(static_cast<const void*>(ctx->mem.base));
+    g_x86_crt_states.erase(static_cast<const void*>(ctx));
 }
 
 static void x86_crt_ensure_argv(x86_context* ctx, x86_crt_state& st) {
@@ -4836,7 +4840,8 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
         *out = 0;
         return 1;
     }
-    if (strncmp(symbol, "_Cnd_", 5) == 0) { *out = 0; return 1; }
+    // Note: msvcp140 _Cnd_* (6 symbols) now dispatch via x86_special_msvcp140
+    // using trt_msvcp140_cnd_*; out-of-scope _Cnd_* are not stubbed.
 // CRT generation tails (msvcr80/120 telemetry): self-contained helpers
     // each CRT expects to find in its own DLL — the RTTI-name cache cleaner
     // and the debugger hook are no-ops by design, _except1 is the x87
@@ -5013,9 +5018,11 @@ static int x86_special_crt_cpp_and_seh(x86_context* ctx, const char* module,
     if (sym_eq(symbol, "_Thrd_id")) { *out = 1; return 1; }
     if (sym_eq(symbol, "_Thrd_hardware_concurrency")) { *out = 4; return 1; }
     if (sym_eq(symbol, "_Xtime_get_ticks")) {
+        // Wine dlls/msvcp90/misc.c:635-643 @ 42c95e676ec8 + MSVC <chrono>:
+        // 100-ns ticks since Unix epoch 1970-01-01 (NOT 1601 FILETIME epoch).
         auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        uint64_t ticks = (uint64_t)(ns / 100LL) + 116444736000000000ULL;
+        uint64_t ticks = static_cast<uint64_t>(ns / 100LL);
         ctx->regs.edx = (uint32_t)(ticks >> 32);
         *out = (uint32_t)(ticks & 0xFFFFFFFFu);
         return 1;
