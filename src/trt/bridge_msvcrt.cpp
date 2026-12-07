@@ -3366,6 +3366,38 @@ static void TRT_GUEST_ABI crt__CxxThrowException(void* obj, const void* info) {
 
 static void TRT_GUEST_ABI vcrt_telemetry_noop() {}
 
+static int TRT_GUEST_ABI crt___C_specific_handler(void* rec, void* frame,
+                                                  void* ctx, void* disp) {
+  (void)rec; (void)frame; (void)ctx; (void)disp;
+  return 0;  // ExceptionContinueSearch
+}
+
+static void TRT_GUEST_ABI crt___std_terminate(void) {
+  trt_core_log("vcruntime140: __std_terminate() invoked");
+  crt_abort();
+}
+
+static void* TRT_GUEST_ABI crt___std_exception_copy(void* exc) {
+  return exc;
+}
+
+static void TRT_GUEST_ABI crt___std_exception_destroy(void* exc) {
+  (void)exc;
+}
+
+static const char* TRT_GUEST_ABI crt___std_type_info_name(
+    const void* type_info) {
+  return type_info ? (const char*)type_info + 8 : nullptr;
+}
+
+static void* TRT_GUEST_ABI crt___current_exception(void) {
+  return nullptr;
+}
+
+static void* TRT_GUEST_ABI crt___current_exception_context(void) {
+  return nullptr;
+}
+
 extern "C" int trt_bridge_register_vcruntime_fallback(void) {
   static const trt_named_fn k_vcr_fns[] = {
       {"__telemetry_main_invoke_trigger", (void*)&vcrt_telemetry_noop},
@@ -3390,11 +3422,170 @@ extern "C" int trt_bridge_register_vcruntime_fallback(void) {
       {"__std_type_info_compare", (void*)&crt___std_type_info_compare},
       {"__std_type_info_destroy_list", (void*)&crt___std_type_info_destroy_list},
       {"_CxxThrowException", (void*)&crt__CxxThrowException},
+      {"__C_specific_handler", (void*)&crt___C_specific_handler},
+      {"__CxxFrameHandler4", (void*)&crt___C_specific_handler},
+      {"__std_terminate", (void*)&crt___std_terminate},
+      {"__std_exception_copy", (void*)&crt___std_exception_copy},
+      {"__std_exception_destroy", (void*)&crt___std_exception_destroy},
+      {"__std_type_info_name", (void*)&crt___std_type_info_name},
+      {"__current_exception", (void*)&crt___current_exception},
+      {"__current_exception_context", (void*)&crt___current_exception_context},
   };
   const int n = (int)(sizeof(k_vcr_fns) / sizeof(k_vcr_fns[0]));
   trt_module_register("vcruntime140.dll", TRT_ROUTE_SYSTEM, k_vcr_fns, n);
   trt_module_register("vcruntime140_app.dll", TRT_ROUTE_SYSTEM, k_vcr_fns, n);
   trt_module_register("vcruntime140_1.dll", TRT_ROUTE_SYSTEM, k_vcr_fns, n);
   trt_module_register("vcruntime140_1_app.dll", TRT_ROUTE_SYSTEM, k_vcr_fns, n);
+  return 0;
+}
+
+static void* TRT_GUEST_ABI msvcp_ctor_dtor_this(void* self) {
+  return self;
+}
+
+static void TRT_GUEST_ABI msvcp_noop_void(void) {}
+
+static int TRT_GUEST_ABI msvcp_cnd_zero(void) {
+  return 0;
+}
+
+static int TRT_GUEST_ABI msvcp_sputc(void* self, char c) {
+  (void)self;
+  return (int)(unsigned char)c;
+}
+
+static i64 TRT_GUEST_ABI msvcp_sputn(void* self, const char* s, i64 n) {
+  (void)self; (void)s;
+  return n;
+}
+
+static int TRT_GUEST_ABI msvcp_eof(void* self) {
+  (void)self;
+  return -1;
+}
+
+static i64 TRT_GUEST_ABI msvcp_zero_i64(void* self) {
+  (void)self;
+  return 0;
+}
+
+static char TRT_GUEST_ABI msvcp_fill(void* self) {
+  (void)self;
+  return ' ';
+}
+
+static void* TRT_GUEST_ABI msvcp_null(void* self) {
+  (void)self;
+  return nullptr;
+}
+
+// Minimal: std::locale is one pointer wide; static zeroed object is never written.
+static void* TRT_GUEST_ABI msvcp_getloc(void* self) {
+  (void)self;
+  static u64 s_empty_locale = 0;
+  return &s_empty_locale;
+}
+
+static void* TRT_GUEST_ABI msvcp__Fiopen(const char* filename, i32 mode,
+                                         i32 shflag) {
+  (void)shflag;
+  const int acc = mode & 0x3;
+  const bool is_append = (mode & 0x0008) != 0;
+  const bool is_creat = (mode & 0x0100) != 0;
+  const bool is_trunc = (mode & 0x0200) != 0;
+  const bool is_binary = (mode & 0x8000) != 0;
+
+  char fmode[8];
+  int pos = 0;
+  if (acc == 0 && !is_creat && !is_trunc && !is_append) {
+    fmode[pos++] = 'r';
+  } else if (acc == 1 && is_append) {
+    fmode[pos++] = 'a';
+  } else if (acc == 1 && (is_creat || is_trunc)) {
+    fmode[pos++] = 'w';
+  } else if (acc == 2 && is_append) {
+    fmode[pos++] = 'a';
+    fmode[pos++] = '+';
+  } else if (acc == 2 && is_trunc) {
+    fmode[pos++] = 'w';
+    fmode[pos++] = '+';
+  } else if (acc == 2) {
+    fmode[pos++] = 'r';
+    fmode[pos++] = '+';
+  } else {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      trt_core_log("msvcp140: _Fiopen unsupported mode bits");
+    }
+    return nullptr;
+  }
+  if (is_binary) fmode[pos++] = 'b';
+  fmode[pos] = '\0';
+  return crt_fopen(filename, fmode);
+}
+
+static void TRT_GUEST_ABI msvcp__Xbad_function_call(void) {
+  trt_core_log("msvcp140: _Xbad_function_call() invoked");
+  crt_abort();
+}
+
+extern "C" int trt_bridge_register_msvcp140_fallback(void) {
+  static const trt_named_fn k_msvcp140_fns[] = {
+      {"??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", (void*)&msvcp_ctor_dtor_this},
+      {"??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_ctor_dtor_this},
+      {"??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_ctor_dtor_this},
+      {"??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_ctor_dtor_this},
+      {"??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_ctor_dtor_this},
+      {"??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_ctor_dtor_this},
+      {"??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_ctor_dtor_this},
+      {"??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", (void*)&msvcp_ctor_dtor_this},
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z", (void*)&msvcp_ctor_dtor_this},
+      {"?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z", (void*)&msvcp__Fiopen},
+      {"?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", (void*)&msvcp_zero_i64},
+      {"?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", (void*)&msvcp_null},
+      {"?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", (void*)&msvcp_null},
+      {"?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ", (void*)&msvcp_noop_void},
+      {"?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", (void*)&msvcp_noop_void},
+      {"?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", (void*)&msvcp_noop_void},
+      {"?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", (void*)&msvcp_zero_i64},
+      {"?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", (void*)&msvcp_null},
+      {"?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", (void*)&msvcp_noop_void},
+      {"?_Xbad_function_call@std@@YAXXZ", (void*)&msvcp__Xbad_function_call},
+      {"?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
+      {"?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
+      {"?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
+      {"?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ", (void*)&msvcp_fill},
+      {"?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ", (void*)&msvcp_ctor_dtor_this},
+      {"?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", (void*)&msvcp_noop_void},
+      {"?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ", (void*)&msvcp_getloc},
+      {"?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
+      {"?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
+      {"?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", (void*)&msvcp_noop_void},
+      {"?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", (void*)&msvcp_null},
+      {"?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@XZ", (void*)&msvcp_null},
+      {"?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", (void*)&msvcp_eof},
+      {"?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z", (void*)&msvcp_ctor_dtor_this},
+      {"?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", (void*)&msvcp_noop_void},
+      {"?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", (void*)&msvcp_noop_void},
+      {"?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z", (void*)&msvcp_noop_void},
+      {"?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", (void*)&msvcp_noop_void},
+      {"?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", (void*)&msvcp_eof},
+      {"?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ", (void*)&msvcp_zero_i64},
+      {"?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z", (void*)&msvcp_sputc},
+      {"?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z", (void*)&msvcp_sputn},
+      {"?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@std@@XZ", (void*)&msvcp_null},
+      {"?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", (void*)&msvcp_zero_i64},
+      {"?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z", (void*)&msvcp_sputn},
+      {"_Cnd_broadcast", (void*)&msvcp_cnd_zero},
+      {"_Cnd_signal", (void*)&msvcp_cnd_zero},
+      {"_Cnd_wait", (void*)&msvcp_cnd_zero},
+      {"_Cnd_init_in_situ", (void*)&msvcp_cnd_zero},
+      {"_Cnd_destroy_in_situ", (void*)&msvcp_cnd_zero},
+      {"_Cnd_timedwait", (void*)&msvcp_cnd_zero},
+  };
+  const int n = (int)(sizeof(k_msvcp140_fns) / sizeof(k_msvcp140_fns[0]));
+  trt_module_register("msvcp140.dll", TRT_ROUTE_SYSTEM, k_msvcp140_fns, n);
+  trt_module_register("msvcp140_app.dll", TRT_ROUTE_SYSTEM, k_msvcp140_fns, n);
   return 0;
 }

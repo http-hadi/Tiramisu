@@ -10841,6 +10841,11 @@ int trt_bridge_register_kernel32(void) {
     extern int trt_bridge_register_vcruntime_fallback(void);
     trt_bridge_register_vcruntime_fallback();
   }
+  // msvcp140 fallback (SYSTEM-routed)
+  {
+    extern int trt_bridge_register_msvcp140_fallback(void);
+    trt_bridge_register_msvcp140_fallback();
+  }
   // kernel32 .rsrc resource lookup & enumeration (EnumResourceNamesW / FindResource*)
   {
     extern int trt_bridge_register_res(void);

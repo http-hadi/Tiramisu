@@ -209,20 +209,38 @@ static void test_handles_and_sync() {
     return msvcp_loaded;
   });
   trt_set_system_loader([](const char* module, const char* symbol) -> void* {
+    // Mirror production system_bind_impl: asking the real runtime for a
+    // symbol loads it on demand.
+    if (strcmp(module, "msvcp140_app.dll") == 0) msvcp_loaded = true;
     return msvcp_loaded && strcmp(module, "msvcp140_app.dll") == 0 &&
            strcmp(symbol, "_Thrd_id") == 0 ? &export_token : nullptr;
   });
-  check(get_module && get_module(msvcp) == nullptr, "GetModuleHandleW does not load MSVCP");
+  // Geometry Dash (run 5): msvcp140.dll now has a SYSTEM table filling the
+  // gap symbols the console's msvcp140_app.dll does not export (17 telemetry
+  // records list them missing on 0.2.27.0/0.2.32.0). The table is consulted
+  // AFTER the real runtime (module_table.cpp TRT_ROUTE_SYSTEM), so the host
+  // runtime still wins for every symbol it provides. What the checks below
+  // now encode: the table handle exists without loading the host runtime,
+  // and runtime-only symbols still come from the runtime.
+  check(get_module && get_module(msvcp) != nullptr && !msvcp_loaded,
+        "GetModuleHandleW returns the MSVCP table handle without loading the host runtime");
   void* crt = load ? load(msvcp) : nullptr;
-  check(crt && msvcp_loaded && proc(crt, "_Thrd_id") == &export_token &&
-        proc(crt, "missing_export") == nullptr && get_module(msvcp) == crt,
-        "LoadLibraryW and GetProcAddress use the same MSVCP system alias");
+  void* thrd_id = crt && proc ? proc(crt, "_Thrd_id") : nullptr;
+  void* cnd = crt && proc ? proc(crt, "_Cnd_broadcast") : nullptr;
+  void* missing = crt && proc ? proc(crt, "missing_export") : nullptr;
+  check(crt && thrd_id == &export_token && cnd != nullptr && missing == nullptr &&
+        get_module(msvcp) == crt && msvcp_loaded,
+        "LoadLibraryW and GetProcAddress use the same MSVCP system alias; table fills gaps the runtime lacks");
   const int queries = runtime_queries;
   check(load && load(other) == nullptr && runtime_queries == queries,
         "unknown DLLs never enter the MSVCP system runtime allowlist");
   trt_set_system_loader(nullptr);
   trt_set_system_module_loader(nullptr);
-  check(load && load(msvcp) == nullptr, "MSVCP has no synthetic success without the host runtime");
+  void* crt2 = load ? load(msvcp) : nullptr;
+  void* thrd_id2 = crt2 && proc ? proc(crt2, "_Thrd_id") : nullptr;
+  void* cnd2 = crt2 && proc ? proc(crt2, "_Cnd_broadcast") : nullptr;
+  check(crt2 != nullptr && thrd_id2 == nullptr && cnd2 != nullptr,
+        "MSVCP table still serves gap symbols without the host runtime; runtime-only symbols do not resolve");
   auto fn_ideal = resolve_fn<int(TRT_STDCALL*)(void*, void*)>(
       "kernel32.dll", "GetThreadIdealProcessorEx");
   check(fn_ideal != nullptr, "GetThreadIdealProcessorEx resolves");
@@ -1584,6 +1602,161 @@ static void test_batch67_crt_d3dx() {
         "batch7: D3DXDisassembleShader resolves");
 }
 
+static void test_geometry_dash_crt() {
+  static const char* const k_vcr_syms[] = {
+      "__C_specific_handler",
+      "__intrinsic_setjmp",
+      "__std_terminate",
+      "__std_exception_copy",
+      "__std_exception_destroy",
+      "__std_type_info_name",
+      "__current_exception",
+      "__current_exception_context",
+  };
+  for (const char* sym : k_vcr_syms) {
+    check(resolve_fn<void*>("VCRUNTIME140.dll", sym) != nullptr, sym);
+  }
+  check(resolve_fn<void*>("VCRUNTIME140_1.dll", "__CxxFrameHandler4") != nullptr,
+        "__CxxFrameHandler4");
+
+  static const char* const k_msvcp_syms[] = {
+      "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+      "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z",
+      "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z",
+      "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z",
+      "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+      "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+      "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+      "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z",
+      "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
+      "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ",
+      "?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+      "?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+      "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ",
+      "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+      "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+      "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ",
+      "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ",
+      "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ",
+      "?_Xbad_function_call@std@@YAXXZ",
+      "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+      "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+      "?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+      "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ",
+      "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ",
+      "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+      "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ",
+      "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+      "?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+      "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+      "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+      "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@XZ",
+      "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+      "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z",
+      "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z",
+      "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z",
+      "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z",
+      "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z",
+      "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+      "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ",
+      "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z",
+      "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z",
+      "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@std@@XZ",
+      "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z",
+      "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z",
+      "_Cnd_broadcast",
+      "_Cnd_signal",
+      "_Cnd_wait",
+      "_Cnd_init_in_situ",
+      "_Cnd_destroy_in_situ",
+      "_Cnd_timedwait",
+  };
+  for (const char* sym : k_msvcp_syms) {
+    check(resolve_fn<void*>("MSVCP140.dll", sym) != nullptr, sym);
+  }
+
+  // Functional checks
+  u64 dummy_obj = 0;
+  auto ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ");
+  auto dtor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ");
+  check(ctor && ctor(&dummy_obj) == &dummy_obj, "gd_ctor_returns_this");
+  check(dtor && dtor(&dummy_obj) == &dummy_obj, "gd_dtor_returns_this");
+
+  auto seh = resolve_fn<int(TRT_GUEST_ABI*)(void*, void*, void*, void*)>(
+      "VCRUNTIME140.dll", "__C_specific_handler");
+  auto cxx4 = resolve_fn<int(TRT_GUEST_ABI*)(void*, void*, void*, void*)>(
+      "VCRUNTIME140_1.dll", "__CxxFrameHandler4");
+  check(seh && seh(nullptr, nullptr, nullptr, nullptr) == 0,
+        "gd_C_specific_handler");
+  check(cxx4 && cxx4(nullptr, nullptr, nullptr, nullptr) == 0,
+        "gd_CxxFrameHandler4");
+
+  auto cur_exc = resolve_fn<void*(TRT_GUEST_ABI*)(void)>(
+      "VCRUNTIME140.dll", "__current_exception");
+  auto cur_ctx = resolve_fn<void*(TRT_GUEST_ABI*)(void)>(
+      "VCRUNTIME140.dll", "__current_exception_context");
+  check(cur_exc && cur_exc() == nullptr, "gd_current_exception_null");
+  check(cur_ctx && cur_ctx() == nullptr, "gd_current_exception_context_null");
+
+  struct {
+    u64 pad;
+    char name[16];
+  } fake_ti = {0, ".?AVFoo@@"};
+  auto ti_name = resolve_fn<const char*(TRT_GUEST_ABI*)(const void*)>(
+      "VCRUNTIME140.dll", "__std_type_info_name");
+  check(ti_name && ti_name(&fake_ti) == fake_ti.name, "gd_type_info_name");
+
+  auto sputn = resolve_fn<i64(TRT_GUEST_ABI*)(void*, const char*, i64)>(
+      "MSVCP140.dll", "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z");
+  auto sputc = resolve_fn<int(TRT_GUEST_ABI*)(void*, char)>(
+      "MSVCP140.dll", "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z");
+  auto sgetc = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ");
+  auto sbumpc = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ");
+  auto xsgetn = resolve_fn<i64(TRT_GUEST_ABI*)(void*, char*, i64)>(
+      "MSVCP140.dll", "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z");
+  auto showmanyc = resolve_fn<i64(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ");
+  check(sputn && sputn(&dummy_obj, "abc", 3) == 3, "gd_sputn");
+  check(sputc && sputc(&dummy_obj, 'Z') == 'Z', "gd_sputc");
+  check(sgetc && sgetc(&dummy_obj) == -1, "gd_sgetc");
+  check(sbumpc && sbumpc(&dummy_obj) == -1, "gd_sbumpc");
+  check(xsgetn && xsgetn(&dummy_obj, nullptr, 4) == 0, "gd_xsgetn");
+  check(showmanyc && showmanyc(&dummy_obj) == 0, "gd_showmanyc");
+
+  auto flush = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ");
+  auto pnavail = resolve_fn<i64(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ");
+  auto gnavail = resolve_fn<i64(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ");
+  auto fill = resolve_fn<char(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ");
+  check(flush && flush(&dummy_obj) == &dummy_obj, "gd_flush");
+  check(pnavail && pnavail(&dummy_obj) == 0, "gd_pnavail");
+  check(gnavail && gnavail(&dummy_obj) == 0, "gd_gnavail");
+  check(fill && fill(&dummy_obj) == ' ', "gd_fill");
+
+  auto cnd_b = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "_Cnd_broadcast");
+  auto cnd_s = resolve_fn<int(TRT_GUEST_ABI*)(void*)>(
+      "MSVCP140.dll", "_Cnd_signal");
+  auto cnd_w = resolve_fn<int(TRT_GUEST_ABI*)(void*, void*)>(
+      "MSVCP140.dll", "_Cnd_wait");
+  check(cnd_b && cnd_b(nullptr) == 0, "gd_cnd_broadcast");
+  check(cnd_s && cnd_s(nullptr) == 0, "gd_cnd_signal");
+  check(cnd_w && cnd_w(nullptr, nullptr) == 0, "gd_cnd_wait");
+
+  auto fiopen = resolve_fn<void*(TRT_GUEST_ABI*)(const char*, i32, i32)>(
+      "MSVCP140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z");
+  check(fiopen && fiopen("/nonexistent_gd_test_path_xyz", 0, 0) == nullptr,
+        "gd_fiopen_nonexistent");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -1628,6 +1801,7 @@ int main(int argc, char** argv) {
   test_toolhelp_module_walk();
   test_pe32_ordinal_dispatch();
   test_game_api_resolutions();
+  test_geometry_dash_crt();
   test_d3dx10_matrix_math();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
