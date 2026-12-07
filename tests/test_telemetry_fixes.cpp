@@ -1757,6 +1757,393 @@ static void test_geometry_dash_crt() {
         "gd_fiopen_nonexistent");
 }
 
+// Wine-port regression: VS2005/2010/2013 CRT gap set (msvcr80/100/120 +
+// msvcrt __p__*). PE64 = bridge-table resolution; PE32 = trap-lane dispatch
+// (x86_special_crt_fileio). Proving games: Monaco (msvcr100 file IO),
+// POSTAL 2 (msvcr120), Worms Crazy Golf (msvcr80), Slay the Spire (msvcr100).
+static void test_wineport_crt() {
+  // ---- PE64: the new symbols resolve in the bridge tables ----
+  static const char* const k_msvcrt_syms[] = {
+      "abs", "labs", "_ftol", "_filelength", "_setmode", "_localtime64",
+      "__sys_nerr", "_encoded_null", "__p__fmode", "__p__commode",
+      "__p___initenv", "__p__environ", "__p___argv", "__p__acmdln",
+      "__p___argc", "__p__timezone", "__p__tzname", "__dllonexit", "_open",
+      "fgetc", "_adjust_fdiv", "_environ", "__CppXcptFilter",
+      "__C_specific_handler", "??1type_info@@UAE@XZ",
+      "?_type_info_dtor_internal_method@type_info@@QEAAXXZ",
+  };
+  for (const char* sym : k_msvcrt_syms)
+    check(resolve_fn<void*>("msvcrt.dll", sym) != nullptr, sym);
+  static const char* const k_vc10_syms[] = {
+      "__iob_func", "_amsg_exit", "_chmod", "_fdopen", "_fileno", "_fstat64",
+      "_get_osfhandle", "_gmtime64", "_lseeki64", "_read", "_strdup",
+      "_stricmp", "_strnicmp", "_strtoi64", "_time64", "_timezone", "fflush",
+      "fgets", "fprintf", "fputc", "fputs", "isalpha", "isdigit", "isgraph",
+      "islower", "isprint", "isspace", "isupper", "isxdigit", "sscanf",
+      "strerror", "strncat", "strncmp", "strrchr", "strtol", "tolower",
+      "__C_specific_handler", "__CppXcptFilter", "__dllonexit", "__sys_nerr",
+      "_encoded_null", "_environ", "_open", "_setmode", "fgetc",
+      "?_type_info_dtor_internal_method@type_info@@QEAAXXZ",
+  };
+  for (const char* sym : k_vc10_syms)
+    check(resolve_fn<void*>("msvcr100.dll", sym) != nullptr, sym);
+  static const char* const k_vc80_syms[] = {
+      "__iob_func", "_fileno", "_mkdir", "_snprintf", "_strtoui64", "_time64",
+      "_vsnprintf", "atoi", "clock", "feof", "fflush", "fprintf", "localeconv",
+      "memchr", "rand", "srand", "strcspn", "vfprintf", "vsprintf",
+      "_filelength", "_localtime64", "abs", "labs",
+  };
+  for (const char* sym : k_vc80_syms)
+    check(resolve_fn<void*>("msvcr80.dll", sym) != nullptr, sym);
+  static const char* const k_vc12_syms[] = {
+      "_amsg_exit", "_errno", "atof", "floor", "ldexp", "memchr", "rand",
+      "srand", "toupper", "??1type_info@@UAE@XZ",
+      "?_type_info_dtor_internal_method@type_info@@QEAAXXZ",
+      "__CppXcptFilter", "__dllonexit",
+  };
+  for (const char* sym : k_vc12_syms)
+    check(resolve_fn<void*>("msvcr120.dll", sym) != nullptr, sym);
+
+  // ---- PE32: trap-lane dispatch on a guest context ----
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  check(x86_mem_commit(&ctx, 0x00010000u, 0x40000u) == 0, "wineport commit guest");
+  ctx.regs.esp = 0x0003F000u;
+  ctx.regs.eip = 0xF0000010u;
+  ctx.regs.fs_base = 0x00030000u;
+  x86_mem_write32(&ctx, ctx.regs.fs_base, 0xFFFFFFFFu);
+
+  // Scratch string area in guest memory (bump allocator).
+  uint32_t scratch = 0x00020000u;
+  auto guest_str = [&](const char* s) -> uint32_t {
+    uint32_t va = scratch;
+    size_t l = strlen(s) + 1;
+    memcpy(ctx.mem.base + va, s, l);
+    scratch += (uint32_t)((l + 15) & ~15u);
+    return va;
+  };
+  auto call = [&](const char* mod, const char* sym, const uint32_t* a, int n) -> uint32_t {
+    int on = 0, oc = 0;
+    ctx.regs.esp = 0x0003F000u;
+    x86_mem_write32(&ctx, ctx.regs.esp, 0x00401000u);
+    for (int i = 0; i < n; i++)
+      x86_mem_write32(&ctx, ctx.regs.esp + 4 + (uint32_t)i * 4, a[i]);
+    return x86_dispatch_import(&ctx, -1, mod, sym, &on, &oc);
+  };
+  auto call1 = [&](const char* mod, const char* sym, uint32_t a0) -> uint32_t {
+    uint32_t a[1] = {a0};
+    return call(mod, sym, a, 1);
+  };
+  auto call2 = [&](const char* mod, const char* sym, uint32_t a0, uint32_t a1) -> uint32_t {
+    uint32_t a[2] = {a0, a1};
+    return call(mod, sym, a, 2);
+  };
+
+  // Scalars / ctype / math (msvcr100 + msvcr120 + msvcr80).
+  check(call1("msvcr100.dll", "abs", (uint32_t)-7) == 7u, "wineport msvcr100 abs");
+  check(call1("msvcr80.dll", "labs", (uint32_t)-123) == 123u, "wineport msvcr80 labs");
+  check(call1("msvcr120.dll", "toupper", (uint32_t)'a') == (uint32_t)'A',
+        "wineport msvcr120 toupper");
+  check(call1("msvcr100.dll", "isdigit", (uint32_t)'5') == 1u, "wineport isdigit");
+  check(call1("msvcr100.dll", "isalpha", (uint32_t)'5') == 0u, "wineport isalpha false");
+  // rand() is deterministic per seed on a given host libc.
+  check(call1("msvcr120.dll", "srand", 42u) == 0u, "wineport srand");
+  uint32_t r1 = call1("msvcr120.dll", "rand", 0u);
+  check(call1("msvcr120.dll", "srand", 42u) == 0u, "wineport srand again");
+  check(call1("msvcr120.dll", "rand", 0u) == r1, "wineport rand deterministic");
+  // atof("3.5") -> double in EAX:EDX.
+  {
+    uint32_t s = guest_str("3.5");
+    uint32_t lo = call1("msvcr120.dll", "atof", s);
+    uint64_t bits = (uint64_t)lo | ((uint64_t)ctx.regs.edx << 32);
+    double d = 0;
+    memcpy(&d, &bits, sizeof(d));
+    check(std::fabs(d - 3.5) < 1e-9, "wineport msvcr120 atof 3.5");
+  }
+  // floor(3.7) -> 3.0 (double arg = two u32s on the stack).
+  {
+    double in = 3.7;
+    uint64_t bits = 0;
+    memcpy(&bits, &in, sizeof(bits));
+    uint32_t a[2] = {(uint32_t)bits, (uint32_t)(bits >> 32)};
+    uint32_t lo = call("msvcr120.dll", "floor", a, 2);
+    uint64_t ob = (uint64_t)lo | ((uint64_t)ctx.regs.edx << 32);
+    double d = 0;
+    memcpy(&d, &ob, sizeof(d));
+    check(std::fabs(d - 3.0) < 1e-9, "wineport msvcr120 floor 3.7");
+  }
+  // atoi / _strtoi64 / _strtoui64.
+  check(call1("msvcr80.dll", "atoi", guest_str("42")) == 42u, "wineport msvcr80 atoi");
+  {
+    uint32_t s = guest_str("-1234567890123");
+    uint32_t end_va = scratch;
+    scratch += 16;
+    uint32_t a[3] = {s, end_va, 10};
+    uint32_t lo = call("msvcr100.dll", "_strtoi64", a, 3);
+    int64_t v = (int64_t)((uint64_t)lo | ((uint64_t)ctx.regs.edx << 32));
+    check(v == -1234567890123LL, "wineport msvcr100 _strtoi64");
+  }
+  // Strings.
+  check(call2("msvcr100.dll", "_stricmp", guest_str("Hello"), guest_str("hELLO")) == 0u,
+        "wineport _stricmp");
+  {
+    uint32_t a = guest_str("Hello");
+    uint32_t b = guest_str("hELLO");
+    check(call("msvcr100.dll", "_strnicmp", (uint32_t[]){a, b, 5}, 3) == 0u,
+          "wineport _strnicmp");
+  }
+  {
+    uint32_t a = guest_str("hello");
+    uint32_t b = guest_str("hello");
+    uint32_t r = call("msvcr100.dll", "strncmp", (uint32_t[]){a, b, 5}, 3);
+    check(r == 0u, "wineport strncmp identical strings");
+  }
+  {
+    // strrchr("hello", 'l') -> offset 3.
+    uint32_t s = guest_str("hello");
+    uint32_t r = call2("msvcr100.dll", "strrchr", s, (uint32_t)'l');
+    check(r == s + 3, "wineport strrchr");
+  }
+  {
+    // _strdup("dup") -> new guest string, same content.
+    uint32_t s = guest_str("dup");
+    uint32_t r = call1("msvcr100.dll", "_strdup", s);
+    check(r != 0 && r != s && strcmp((const char*)(ctx.mem.base + r), "dup") == 0,
+          "wineport _strdup");
+  }
+  {
+    // memchr("abcde", 'c', 5) -> offset 2.
+    uint32_t s = guest_str("abcde");
+    uint32_t r = call("msvcr80.dll", "memchr", (uint32_t[]){s, (uint32_t)'c', 5}, 3);
+    check(r == s + 2, "wineport msvcr80 memchr");
+  }
+  {
+    // strcspn("abc123", "123") -> 3.
+    uint32_t a = guest_str("abc123");
+    uint32_t b = guest_str("123");
+    check(call2("msvcr80.dll", "strcspn", a, b) == 3u, "wineport strcspn");
+  }
+  {
+    // strerror(2) -> non-empty guest string.
+    uint32_t r = call1("msvcr100.dll", "strerror", 2);
+    check(r != 0 && ctx.mem.base[r] != 0, "wineport strerror");
+  }
+
+  // Time.
+  {
+    uint32_t t_va = scratch;
+    scratch += 16;
+    uint32_t lo = call1("msvcr100.dll", "_time64", t_va);
+    int64_t t = (int64_t)((uint64_t)lo | ((uint64_t)ctx.regs.edx << 32));
+    check(t > 1700000000LL, "wineport _time64 returns a sane epoch");
+    int64_t stored = (int64_t)((uint64_t)x86_mem_read32(&ctx, t_va) |
+                                ((uint64_t)x86_mem_read32(&ctx, t_va + 4) << 32));
+    check(stored == t, "wineport _time64 writes through the out-param");
+  }
+  {
+    // _gmtime64(0) -> 1970-01-01 00:00:00, Thursday (wday 4), yday 0.
+    uint32_t secs_va = scratch;
+    scratch += 16;
+    uint32_t tm_va = scratch;
+    scratch += 64;
+    x86_mem_write32(&ctx, secs_va, 0);
+    x86_mem_write32(&ctx, secs_va + 4, 0);
+    uint32_t r = call2("msvcr100.dll", "_gmtime64", secs_va, tm_va);
+    check(r == tm_va && x86_mem_read32(&ctx, tm_va + 4 * 3) == 1u &&
+              x86_mem_read32(&ctx, tm_va + 4 * 4) == 0u &&
+              x86_mem_read32(&ctx, tm_va + 4 * 5) == 70u &&
+              x86_mem_read32(&ctx, tm_va + 4 * 6) == 4u,
+          "wineport _gmtime64 epoch");
+  }
+  {
+    // _localtime64(0) -> same as UTC here (bridge has no DST data).
+    uint32_t secs_va = scratch;
+    scratch += 16;
+    uint32_t tm_va = scratch;
+    scratch += 64;
+    x86_mem_write32(&ctx, secs_va, 0);
+    x86_mem_write32(&ctx, secs_va + 4, 0);
+    uint32_t r = call2("msvcr80.dll", "_localtime64", secs_va, tm_va);
+    check(r == tm_va && x86_mem_read32(&ctx, tm_va + 4 * 5) == 70u,
+          "wineport _localtime64 epoch");
+  }
+
+  // Data exports / __p__* (msvcr100 trap lane).
+  {
+    uint32_t tz = call1("msvcr100.dll", "__p__timezone", 0u);
+    check(tz != 0, "wineport __p__timezone returns a cell");
+    uint32_t tzn = call1("msvcr100.dll", "__p__tzname", 0u);
+    check(tzn != 0 && x86_mem_read32(&ctx, tzn) != 0, "wineport __p__tzname");
+    uint32_t en = call1("msvcr120.dll", "_errno", 0u);
+    check(en != 0, "wineport _errno returns a cell");
+    uint32_t sn = call1("msvcr100.dll", "__sys_nerr", 0u);
+    check(sn != 0 && x86_mem_read32(&ctx, sn) == 43u, "wineport __sys_nerr is 43");
+    uint32_t ev = call1("msvcr100.dll", "_environ", 0u);
+    check(ev != 0, "wineport _environ returns the env block");
+    check(call1("msvcr100.dll", "_encoded_null", 0u) == 0u, "wineport _encoded_null is NULL");
+    uint32_t iob = call1("msvcr100.dll", "__iob_func", 0u);
+    check(iob != 0 && x86_mem_read32(&ctx, iob + 16) == 0u &&
+              x86_mem_read32(&ctx, iob + 32 + 16) == 1u &&
+              x86_mem_read32(&ctx, iob + 64 + 16) == 2u,
+          "wineport __iob_func stdin/stdout/stderr _file 0/1/2");
+  }
+  // EH.
+  check(call1("msvcr100.dll", "__CppXcptFilter", 0xE06D7363u) == 1u,
+        "wineport __CppXcptFilter C++ exception");
+  check(call1("msvcr100.dll", "__CppXcptFilter", 0xC0000005u) == 0u,
+        "wineport __CppXcptFilter non-C++ exception");
+  check(call1("msvcr100.dll", "__C_specific_handler", 0u) == 0u,
+        "wineport __C_specific_handler ContinueSearch");
+  check(call1("msvcr120.dll", "__dllonexit", 0x1234u) == 0x1234u,
+        "wineport __dllonexit returns func");
+  check(call1("msvcr120.dll", "??1type_info@@UAE@XZ", 0u) == 0u,
+        "wineport type_info dtor no-op");
+
+  // Formatted IO.
+  {
+    // _snprintf(buf, 64, "%d-%s", 7, "x") -> "7-x", returns 3.
+    uint32_t dst = scratch;
+    scratch += 128;
+    uint32_t fmt_va = guest_str("%d-%s");
+    uint32_t s_va = guest_str("x");
+    uint32_t a[5] = {dst, 64, fmt_va, 7, s_va};
+    uint32_t n = call("msvcr80.dll", "_snprintf", a, 5);
+    if (!(n == 3u && strcmp((const char*)(ctx.mem.base + dst), "7-x") == 0)) {
+      fprintf(stderr, "wineport _snprintf debug: n=%u buf='%s'\n", n,
+              (const char*)(ctx.mem.base + dst));
+    }
+    check(n == 3u && strcmp((const char*)(ctx.mem.base + dst), "7-x") == 0,
+          "wineport _snprintf");
+  }
+  {
+    // _snprintf truncated: MS returns -1, no NUL terminator, first cap
+    // bytes copied.
+    uint32_t dst2 = scratch;
+    scratch += 128;
+    uint32_t fmt2 = guest_str("%d-%s");
+    uint32_t s2 = guest_str("xxxxxxxxxx");
+    uint32_t a2[5] = {dst2, 4, fmt2, 7, s2};
+    uint32_t n2 = call("msvcr80.dll", "_snprintf", a2, 5);
+    check(n2 == (uint32_t)-1 && memcmp(ctx.mem.base + dst2, "7-xx", 4) == 0,
+          "wineport _snprintf truncated is -1");
+  }
+  {
+    // _snprintf with a >8K expansion: heap fallback, full output, NUL.
+    char big_host[9010];
+    memset(big_host, 'A', 9000);
+    big_host[9000] = 0;
+    uint32_t big_va = guest_str(big_host);
+    uint32_t dst3 = scratch;
+    scratch += 10000;
+    uint32_t fmt3 = guest_str("%s");
+    uint32_t a3[4] = {dst3, 10000, fmt3, big_va};
+    uint32_t n3 = call("msvcr80.dll", "_snprintf", a3, 4);
+    check(n3 == 9000u && memcmp(ctx.mem.base + dst3, big_host, 9000) == 0 &&
+              ctx.mem.base[dst3 + 9000] == 0,
+          "wineport _snprintf large output");
+  }
+  {
+    // sscanf("42 hello", "%d %s", &n, buf) -> 2, n == 42.
+    uint32_t str_va = guest_str("42 hello");
+    uint32_t fmt_va = guest_str("%d %s");
+    uint32_t n_va = scratch;
+    scratch += 16;
+    uint32_t buf_va = scratch;
+    scratch += 64;
+    uint32_t a[4] = {str_va, fmt_va, n_va, buf_va};
+    uint32_t r = call("msvcr100.dll", "sscanf", a, 4);
+    check(r == 2u && (int32_t)x86_mem_read32(&ctx, n_va) == 42 &&
+              strcmp((const char*)(ctx.mem.base + buf_va), "hello") == 0,
+          "wineport sscanf");
+  }
+  {
+    // localeconv -> decimal_point ".".
+    uint32_t lc = call1("msvcr80.dll", "localeconv", 0u);
+    uint32_t dp = lc ? x86_mem_read32(&ctx, lc) : 0;
+    check(lc != 0 && dp != 0 && strcmp((const char*)(ctx.mem.base + dp), ".") == 0,
+          "wineport localeconv decimal_point");
+  }
+
+  // File IO (Monaco msvcr100): _open / _read / _filelength / _fstat64 /
+  // _lseeki64 / _fileno / _get_osfhandle / _setmode / fgetc / fgets / feof.
+  // The file lives in the test's cwd (relative path, VFS-resolved).
+  const char* kFile = "wineport-test.txt";
+  {
+    FILE* f = fopen(kFile, "wb");
+    check(f != nullptr, "wineport test file created");
+    if (f) {
+      fwrite("hello", 1, 5, f);
+      fclose(f);
+    }
+  }
+  uint32_t path_va = guest_str(kFile);
+  uint32_t fd = call("msvcr100.dll", "_open", (uint32_t[]){path_va, 0, 0}, 3);
+  check(fd != (uint32_t)-1 && fd >= 3u, "wineport _open");
+  if (fd != (uint32_t)-1) {
+    uint32_t fl = call1("msvcr100.dll", "_filelength", fd);
+    check(fl == 5u, "wineport _filelength");
+    uint32_t buf_va = scratch;
+    scratch += 64;
+    uint32_t n = call("msvcr100.dll", "_read", (uint32_t[]){fd, buf_va, 5}, 3);
+    check(n == 5u && memcmp(ctx.mem.base + buf_va, "hello", 5) == 0,
+          "wineport _read");
+    // _lseeki64(fd, 0, 0) -> 0.
+    {
+      uint32_t a[4] = {fd, 0, 0, 0};
+      uint32_t lo = call("msvcr100.dll", "_lseeki64", a, 4);
+      int64_t pos = (int64_t)((uint64_t)lo | ((uint64_t)ctx.regs.edx << 32));
+      check(pos == 0, "wineport _lseeki64 to 0");
+    }
+    uint32_t st_va = scratch;
+    scratch += 128;
+    check(call2("msvcr100.dll", "_fstat64", fd, st_va) == 0u,
+          "wineport _fstat64 rc");
+    // _stat64 st_size is at offset 24 (after dev/ino/mode/nlink/uid/gid/rdev).
+    {
+      int64_t sz = (int64_t)((uint64_t)x86_mem_read32(&ctx, st_va + 24) |
+                             ((uint64_t)x86_mem_read32(&ctx, st_va + 28) << 32));
+      check(sz == 5, "wineport _fstat64 st_size");
+    }
+    uint32_t h = call1("msvcr100.dll", "_get_osfhandle", fd);
+    check(h != (uint32_t)-1, "wineport _get_osfhandle");
+    // Opened with oflags 0 -> mode is the bridge _fmode (_O_BINARY 0x8000).
+    check(call2("msvcr100.dll", "_setmode", fd, 0x4000u) == 0x8000u,
+          "wineport _setmode returns old _O_BINARY");
+    check(call2("msvcr100.dll", "_setmode", fd, 0x8000u) == 0x4000u,
+          "wineport _setmode round-trips _O_TEXT");
+    // _fdopen + fgetc + fgets + feof.
+    uint32_t mode_va = guest_str("r");
+    uint32_t fp = call2("msvcr100.dll", "_fdopen", fd, mode_va);
+    check(fp != 0u, "wineport _fdopen");
+    if (fp) {
+      check(call1("msvcr100.dll", "_fileno", fp) == fd, "wineport _fileno");
+      check(call1("msvcr100.dll", "feof", fp) == 0u, "wineport feof false at open");
+      check(call1("msvcr100.dll", "fgetc", fp) == (uint32_t)'h', "wineport fgetc");
+      uint32_t lb = scratch;
+      scratch += 64;
+      uint32_t r = call("msvcr100.dll", "fgets", (uint32_t[]){lb, 16, fp}, 3);
+      check(r == lb && strcmp((const char*)(ctx.mem.base + lb), "ello") == 0,
+            "wineport fgets");
+      // All 5 bytes consumed: fgets hit EOF, so feof is now true.
+      check(call1("msvcr100.dll", "feof", fp) != 0u, "wineport feof true at EOF");
+      check(call1("msvcr100.dll", "fflush", fp) == 0u, "wineport fflush");
+    }
+  }
+  remove(kFile);
+  // _open on a missing file fails with -1.
+  {
+    uint32_t m = guest_str("wineport-no-such-file.txt");
+    check(call("msvcr100.dll", "_open", (uint32_t[]){m, 0, 0}, 3) == (uint32_t)-1,
+          "wineport _open missing file is -1");
+  }
+  check(call2("msvcr100.dll", "_chmod", guest_str("wineport-test.txt"), 0) == (uint32_t)-1,
+        "wineport _chmod missing file is -1");
+  remove("wineport-test-dir");  // stale dir from an interrupted run
+  check(call1("msvcr100.dll", "_mkdir", guest_str("wineport-test-dir")) == 0u,
+        "wineport _mkdir");
+  remove("wineport-test-dir");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -1802,6 +2189,7 @@ int main(int argc, char** argv) {
   test_pe32_ordinal_dispatch();
   test_game_api_resolutions();
   test_geometry_dash_crt();
+  test_wineport_crt();
   test_d3dx10_matrix_math();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);

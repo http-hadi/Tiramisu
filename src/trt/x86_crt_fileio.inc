@@ -1,0 +1,795 @@
+// x86_crt_fileio.inc — Wine-port PE32 trap-lane CRT file IO (msvcr80/100/120).
+// Included from src/trt/x86_bridge.cpp just before special_import; all
+// x86_* helpers, x86_crt_state, and trt_crt_* (via bridge_msvcrt.h) are in
+// scope. Wine pin: wine-mirror 42c95e676ec8 (Release 12.0-rc1, 2026-12-04).
+//
+// Scope: the versioned CRTs ONLY (msvcr80/100/120). The msvcrt.dll module
+// already reaches the PE64 bridge via x86_call_fn and is NOT shadowed here.
+// The dispatch in x86_dispatch_import refuses 64-bit host CRT thunks for
+// PE32 callers of msvcr100/msvcp*/vcruntime*, so these symbols must be
+// answered here, against the guest-memory model: args are guest VAs in
+// args[], results via *out (EAX) + ctx->regs.edx for 64-bit returns, guest
+// memory via ctx->mem.base, guest allocation via x86_guest_alloc.
+//
+// Guest FILE* is a guest-VA _iobuf (MSVC layout, 32 bytes) whose _file field
+// (+16) is a small int fd. The per-context fd table (x86_crt_state) maps
+// that fd to a host FILE* (from _fdopen) and/or a host fd (from _open).
+// No host pointer and no Unix fd ever appears in guest memory.
+
+// Guest _iobuf (MSVC _iobuf, 32 bytes): _ptr, _cnt, _base, _flag, _file,
+// _charbuf, _bufsiz, _tmpfname. _file is at offset 16.
+static const uint32_t kX86IobufSize = 32;
+static const uint32_t kX86IobufFileOff = 16;
+
+// Read a guest C string into a host buffer (bounded, NUL-terminated).
+static bool x86_crt_read_str(x86_context* ctx, uint32_t va, char* out, size_t cap) {
+  if (!va || !ctx->mem.base || cap == 0) return false;
+  return x86_read_cstr(ctx, va, out, cap);
+}
+
+// Host FILE* / host fd for a small int fd. -1 / nullptr when unknown.
+static int x86_crt_host_fd(x86_context* ctx, int fd) {
+  x86_crt_state& st = x86_crt_for(ctx);
+  auto it = st.crt_host_fd.find(fd);
+  return it == st.crt_host_fd.end() ? -1 : it->second;
+}
+static FILE* x86_crt_host_stream(x86_context* ctx, int fd) {
+  x86_crt_state& st = x86_crt_for(ctx);
+  auto it = st.crt_host_stream.find(fd);
+  return it == st.crt_host_stream.end() ? nullptr : it->second;
+}
+
+// The small int fd stored in a guest _iobuf, or -1.
+static int x86_crt_iobuf_fd(x86_context* ctx, uint32_t file_va) {
+  if (!file_va || !ctx->mem.base) return -1;
+  if (!x86_span_mapped(ctx, file_va, kX86IobufSize)) return -1;
+  return (int)x86_mem_read32(ctx, file_va + kX86IobufFileOff);
+}
+
+// Allocate a guest _iobuf for a small int fd; returns its VA (0 on failure).
+static uint32_t x86_crt_alloc_iobuf(x86_context* ctx, int fd) {
+  uint32_t va = x86_guest_alloc(ctx, kX86IobufSize, 1);
+  if (!va) return 0;
+  // Zero the struct, then set _file. _flag/_cnt/_base stay 0 (unbuffered
+  // is fine — the host FILE* does the real buffering).
+  for (uint32_t i = 0; i < kX86IobufSize; i += 4) x86_mem_write32(ctx, va + i, 0);
+  x86_mem_write32(ctx, va + kX86IobufFileOff, (uint32_t)fd);
+  return va;
+}
+
+// Allocate the next small int fd (>= 3) and record its host fd + text mode.
+// The mode comes from _open (flag, else the bridge _fmode) — never hardcoded,
+// so the trap lane agrees with the PE64 lane.
+static int x86_crt_alloc_fd(x86_context* ctx, int host_fd, i32 textmode) {
+  x86_crt_state& st = x86_crt_for(ctx);
+  int fd = st.crt_next_fd++;
+  st.crt_host_fd[fd] = host_fd;
+  st.crt_textmode[fd] = textmode;
+  return fd;
+}
+
+// 64-bit result: EAX = low, EDX = high (same as the _telli64 pattern).
+static void x86_crt_out64(x86_context* ctx, uint32_t* out, uint64_t v) {
+  *out = (uint32_t)v;
+  ctx->regs.edx = (uint32_t)(v >> 32);
+}
+static void x86_crt_out_double(x86_context* ctx, uint32_t* out, double d) {
+  uint64_t bits = 0;
+  memcpy(&bits, &d, sizeof(bits));
+  x86_crt_out64(ctx, out, bits);
+}
+// Read a guest double (two little-endian u32s) at va.
+static double x86_crt_read_double(x86_context* ctx, uint32_t va) {
+  uint64_t bits = (uint64_t)x86_mem_read32(ctx, va) |
+                  ((uint64_t)x86_mem_read32(ctx, va + 4) << 32);
+  double d = 0;
+  memcpy(&d, &bits, sizeof(d));
+  return d;
+}
+// Read a guest i64 (two little-endian u32s) at va.
+static int64_t x86_crt_read_i64(x86_context* ctx, uint32_t va) {
+  return (int64_t)((uint64_t)x86_mem_read32(ctx, va) |
+                   ((uint64_t)x86_mem_read32(ctx, va + 4) << 32));
+}
+// Write a guest i64 (two little-endian u32s) at va.
+static void x86_crt_write_i64(x86_context* ctx, uint32_t va, int64_t v) {
+  x86_mem_write32(ctx, va, (uint32_t)v);
+  x86_mem_write32(ctx, va + 4, (uint32_t)((uint64_t)v >> 32));
+}
+
+// ---- vararg readers for trt_crt_format_va / trt_crt_sscanf_va ----
+// The reader cursor is a guest stack address; each next_u32 reads one u32
+// there and advances. A 64-bit value (i64/double) reads two u32s, low first.
+struct x86_va_cursor {
+  x86_context* ctx;
+  uint32_t cur;  // guest VA of the next vararg slot
+};
+// Scan (sscanf) output pointers come from the same vararg stream; the
+// secure-capacity value (for %s/%c with _s) follows the pointer.
+static void* x86_scan_next_out(void* user, size_t /*min_bytes*/, uint64_t* cap_out,
+                               bool need_cap) {
+  auto* c = static_cast<x86_va_cursor*>(user);
+  uint32_t va = x86_mem_read32(c->ctx, c->cur);
+  c->cur += 4;
+  if (need_cap && cap_out) {
+    *cap_out = x86_mem_read32(c->ctx, c->cur);
+    c->cur += 4;
+  }
+  if (!va || !c->ctx->mem.base) return nullptr;
+  return (void*)(c->ctx->mem.base + va);
+}
+
+// Expand x86 varargs into a host u64 array, by parsing the printf format
+// string. trt_crt_format_va reads every integer/pointer vararg as a u64
+// (the PE64/ms_abi world, where vararg slots are 8 bytes), but x86 cdecl
+// varargs are 4-byte slots (8 bytes only for double/i64). So the trap lane
+// must expand first: read each vararg at its true x86 width and store it
+// zero-extended as a u64. Mirrors trt_crt_format_va's parse (flags, *
+// width/prec, I64/I32/ll/l/h/z length modifiers). Returns the count stored.
+static size_t x86_crt_expand_va(x86_context* ctx, const char* fmt, uint32_t cur,
+                                uint64_t* out, size_t cap) {
+  size_t n = 0;
+  for (const char* p = fmt; p && *p; ++p) {
+    if (*p != '%') continue;
+    ++p;
+    if (*p == '%') continue;
+    while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') ++p;
+    if (*p == '*') {
+      if (n < cap) out[n++] = (uint64_t)(uint32_t)x86_mem_read32(ctx, cur);
+      cur += 4;
+      ++p;
+    } else {
+      while (isdigit((unsigned char)*p)) ++p;
+    }
+    if (*p == '.') {
+      ++p;
+      if (*p == '*') {
+        if (n < cap) out[n++] = (uint64_t)(uint32_t)x86_mem_read32(ctx, cur);
+        cur += 4;
+        ++p;
+      } else {
+        while (isdigit((unsigned char)*p)) ++p;
+      }
+    }
+    int len_mod = 0;  // 0 = 32-bit, 2 = 64-bit
+    if (p[0] == 'I' && p[1] == '6' && p[2] == '4') { len_mod = 2; p += 3; }
+    else if (p[0] == 'I' && p[1] == '3' && p[2] == '2') { p += 3; }
+    else if (p[0] == 'l' && p[1] == 'l') { len_mod = 2; p += 2; }
+    else if (*p == 'l') { ++p; }
+    else if (*p == 'h') { ++p; if (*p == 'h') ++p; }
+    else if (*p == 'z' || *p == 't' || *p == 'j' || *p == 'I') { ++p; }
+    else if (*p == 'L' || *p == 'w') { ++p; }
+    char conv = *p;
+    if (!conv) break;
+    if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
+        conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A') {
+      if (n < cap) {
+        out[n++] = (uint64_t)x86_mem_read32(ctx, cur) |
+                   ((uint64_t)x86_mem_read32(ctx, cur + 4) << 32);
+      }
+      cur += 8;
+    } else if (len_mod == 2) {
+      if (n < cap) {
+        out[n++] = (uint64_t)x86_mem_read32(ctx, cur) |
+                   ((uint64_t)x86_mem_read32(ctx, cur + 4) << 32);
+      }
+      cur += 8;
+    } else {
+      if (n < cap) out[n++] = (uint64_t)(uint32_t)x86_mem_read32(ctx, cur);
+      cur += 4;
+    }
+  }
+  return n;
+}
+
+// Reader over the expanded u64 array (for trt_crt_format_va).
+struct x86_fmt_reader {
+  x86_context* ctx;
+  const uint64_t* va;
+  size_t count;
+  size_t ai;
+};
+static uint64_t x86_fmt_next_u64(void* user, bool) {
+  auto* c = static_cast<x86_fmt_reader*>(user);
+  return (c->ai < c->count) ? c->va[c->ai++] : 0;
+}
+static uint64_t x86_fmt_next_f64(void* user) {
+  return x86_fmt_next_u64(user, true);
+}
+static const char* x86_fmt_map_cstr(void* user, uint64_t ptr_val) {
+  auto* c = static_cast<x86_fmt_reader*>(user);
+  uint32_t va = (uint32_t)ptr_val;
+  if (!va || !c->ctx->mem.base || !x86_span_mapped(c->ctx, va, 1)) return "";
+  return (const char*)(c->ctx->mem.base + va);
+}
+static const uint16_t* x86_fmt_map_wstr(void* user, uint64_t ptr_val) {
+  auto* c = static_cast<x86_fmt_reader*>(user);
+  uint32_t va = (uint32_t)ptr_val;
+  if (!va || !c->ctx->mem.base || !x86_span_mapped(c->ctx, va, 2)) {
+    static const uint16_t kEmpty = 0;
+    return &kEmpty;
+  }
+  return (const uint16_t*)(c->ctx->mem.base + va);
+}
+
+// The trap-lane CRT file-IO helper. Returns 1 when the symbol was answered,
+// 0 when it is not ours. Only msvcr80/100/120 are handled here.
+static int x86_special_crt_fileio(x86_context* ctx, const char* module,
+                                  const char* symbol, const uint32_t* args,
+                                  uint32_t* out) {
+  if (!ctx || !symbol || !module) return 0;
+  if (strncasecmp(module, "msvcr", 5) != 0) return 0;
+  // msvcrt.dll already reaches the PE64 bridge via x86_call_fn; only the
+  // versioned CRTs (80/100/120) are refused there and need this lane.
+  if (mod_eq(module, "msvcrt")) return 0;
+
+  char buf_a[1024], buf_b[1024], path[4096], fmt[2048];
+
+  // ---- pure scalars (no pointers, no state) ----
+  if (sym_eq(symbol, "abs")) { *out = (uint32_t)trt_crt_abs((i32)args[0]); return 1; }
+  if (sym_eq(symbol, "labs")) { *out = (uint32_t)trt_crt_labs((i32)args[0]); return 1; }
+  if (sym_eq(symbol, "atoi")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a))) { *out = 0; return 1; }
+    *out = (uint32_t)trt_crt_atoi(buf_a);
+    return 1;
+  }
+  if (sym_eq(symbol, "atof")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a))) {
+      x86_crt_out_double(ctx, out, 0.0);
+      return 1;
+    }
+    x86_crt_out_double(ctx, out, trt_crt_atof(buf_a));
+    return 1;
+  }
+  if (sym_eq(symbol, "floor")) {
+    // double arrives as two u32s on the stack (low, high).
+    double d = x86_crt_read_double(ctx, ctx->regs.esp + 4);
+    x86_crt_out_double(ctx, out, trt_crt_floor(d));
+    return 1;
+  }
+  if (sym_eq(symbol, "ldexp")) {
+    double d = x86_crt_read_double(ctx, ctx->regs.esp + 4);
+    x86_crt_out_double(ctx, out, trt_crt_ldexp(d, (i32)args[2]));
+    return 1;
+  }
+  if (sym_eq(symbol, "rand")) { *out = (uint32_t)trt_crt_rand(); return 1; }
+  if (sym_eq(symbol, "srand")) { trt_crt_srand(args[0]); *out = 0; return 1; }
+  if (sym_eq(symbol, "toupper")) { *out = (uint32_t)toupper((int)args[0]); return 1; }
+  if (sym_eq(symbol, "tolower")) { *out = (uint32_t)tolower((int)args[0]); return 1; }
+  if (sym_eq(symbol, "isalpha")) { *out = isalpha((int)args[0]) ? 1u : 0u; return 1; }
+  if (sym_eq(symbol, "isdigit")) { *out = isdigit((int)args[0]) ? 1u : 0u; return 1; }
+  if (sym_eq(symbol, "isgraph")) { *out = isgraph((int)args[0]) ? 1u : 0u; return 1; }
+  if (sym_eq(symbol, "islower")) { *out = islower((int)args[0]) ? 1u : 0u; return 1; }
+  if (sym_eq(symbol, "isprint")) { *out = isprint((int)args[0]) ? 1u : 0u; return 1; }
+  if (sym_eq(symbol, "isspace")) { *out = isspace((int)args[0]) ? 1u : 0u; return 1; }
+  if (sym_eq(symbol, "isupper")) { *out = isupper((int)args[0]) ? 1u : 0u; return 1; }
+  if (sym_eq(symbol, "isxdigit")) { *out = isxdigit((int)args[0]) ? 1u : 0u; return 1; }
+  if (sym_eq(symbol, "clock")) { *out = (uint32_t)trt_crt_clock(); return 1; }
+  if (sym_eq(symbol, "_amsg_exit")) {
+    // Fatal CRT error path: log and stop the guest (it cannot continue).
+    if (ctx->log) ctx->log("x86: guest called _amsg_exit");
+    ctx->execution = X86_EXEC_GUEST_ERROR;
+    ctx->running = 0;
+    *out = 0;
+    return 1;
+  }
+
+  // ---- strings (guest VAs; results are guest VAs, never host pointers) ----
+  if (sym_eq(symbol, "memchr")) {
+    if (!args[0] || !x86_span_mapped(ctx, args[0], args[2])) { *out = 0; return 1; }
+    void* p = trt_crt_memchr(ctx->mem.base + args[0], (i32)args[1], args[2]);
+    *out = p ? (uint32_t)((const uint8_t*)p - (const uint8_t*)ctx->mem.base - args[0]) + args[0] : 0;
+    return 1;
+  }
+  if (sym_eq(symbol, "strncmp")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a)) ||
+        !x86_crt_read_str(ctx, args[1], buf_b, sizeof(buf_b))) { *out = 0; return 1; }
+    *out = (uint32_t)trt_crt_strncmp(buf_a, buf_b, args[2]);
+    return 1;
+  }
+  if (sym_eq(symbol, "strrchr")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a))) { *out = 0; return 1; }
+    char* p = trt_crt_strrchr(buf_a, (i32)args[1]);
+    *out = p ? args[0] + (uint32_t)(p - buf_a) : 0;
+    return 1;
+  }
+  if (sym_eq(symbol, "strncat")) {
+    // strncat(dst, src, n): appends in guest memory, returns dst.
+    if (!args[0] || !x86_span_mapped(ctx, args[0], 1) ||
+        !x86_crt_read_str(ctx, args[1], buf_b, sizeof(buf_b))) { *out = args[0]; return 1; }
+    char* d = (char*)(ctx->mem.base + args[0]);
+    trt_crt_strncat(d, buf_b, args[2]);
+    *out = args[0];
+    return 1;
+  }
+  if (sym_eq(symbol, "strcspn")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a)) ||
+        !x86_crt_read_str(ctx, args[1], buf_b, sizeof(buf_b))) { *out = 0; return 1; }
+    *out = (uint32_t)strcspn(buf_a, buf_b);
+    return 1;
+  }
+  if (sym_eq(symbol, "strtol")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a))) { *out = 0; return 1; }
+    char* end = nullptr;
+    long v = strtol(buf_a, &end, (int)args[2]);
+    if (args[1] && x86_span_mapped(ctx, args[1], 4))
+      x86_mem_write32(ctx, args[1], end ? args[0] + (uint32_t)(end - buf_a) : args[0]);
+    *out = (uint32_t)v;
+    return 1;
+  }
+  if (sym_eq(symbol, "_strtoi64")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a))) {
+      x86_crt_out64(ctx, out, 0);
+      return 1;
+    }
+    char* end = nullptr;
+    int64_t v = strtoll(buf_a, &end, (int)args[2]);
+    if (args[1] && x86_span_mapped(ctx, args[1], 4))
+      x86_mem_write32(ctx, args[1], end ? args[0] + (uint32_t)(end - buf_a) : args[0]);
+    x86_crt_out64(ctx, out, (uint64_t)v);
+    return 1;
+  }
+  if (sym_eq(symbol, "_strtoui64")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a))) {
+      x86_crt_out64(ctx, out, 0);
+      return 1;
+    }
+    char* end = nullptr;
+    uint64_t v = strtoull(buf_a, &end, (int)args[2]);
+    if (args[1] && x86_span_mapped(ctx, args[1], 4))
+      x86_mem_write32(ctx, args[1], end ? args[0] + (uint32_t)(end - buf_a) : args[0]);
+    x86_crt_out64(ctx, out, v);
+    return 1;
+  }
+  if (sym_eq(symbol, "_stricmp")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a)) ||
+        !x86_crt_read_str(ctx, args[1], buf_b, sizeof(buf_b))) { *out = 0; return 1; }
+    *out = (uint32_t)trt_crt_stricmp(buf_a, buf_b);
+    return 1;
+  }
+  if (sym_eq(symbol, "_strnicmp")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a)) ||
+        !x86_crt_read_str(ctx, args[1], buf_b, sizeof(buf_b))) { *out = 0; return 1; }
+    *out = (uint32_t)trt_crt_strnicmp(buf_a, buf_b, args[2]);
+    return 1;
+  }
+  if (sym_eq(symbol, "_strdup")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a))) { *out = 0; return 1; }
+    size_t l = strlen(buf_a);
+    uint32_t va = x86_guest_alloc(ctx, (uint32_t)l + 1, 1);
+    if (va) memcpy(ctx->mem.base + va, buf_a, l + 1);
+    *out = va;
+    return 1;
+  }
+  if (sym_eq(symbol, "strerror")) {
+    // Returns a fresh guest string each call (reclaimed with the context).
+    x86_crt_state& st = x86_crt_for(ctx);
+    char* msg = trt_crt_strerror((i32)args[0]);
+    size_t l = msg ? strlen(msg) : 0;
+    uint32_t va = x86_guest_alloc(ctx, (uint32_t)l + 1, 1);
+    if (va && msg) memcpy(ctx->mem.base + va, msg, l + 1);
+    (void)st;
+    *out = va;
+    return 1;
+  }
+
+  // ---- time ----
+  if (sym_eq(symbol, "_time64")) {
+    int64_t t = trt_crt_time64(nullptr);
+    if (args[0] && x86_span_mapped(ctx, args[0], 8)) x86_crt_write_i64(ctx, args[0], t);
+    x86_crt_out64(ctx, out, (uint64_t)t);
+    return 1;
+  }
+  if (sym_eq(symbol, "_gmtime64") || sym_eq(symbol, "_localtime64")) {
+    // args[0] = time64_t* (i64 secs), args[1] = struct tm* (36 bytes).
+    if (!args[0] || !args[1] || !x86_span_mapped(ctx, args[0], 8) ||
+        !x86_span_mapped(ctx, args[1], 36)) { *out = 0; return 1; }
+    int64_t secs = x86_crt_read_i64(ctx, args[0]);
+    trt_crt_tm tmv{};
+    int err = 0;
+    int rc = sym_eq(symbol, "_gmtime64")
+                 ? trt_crt_gmtime64_fill(&secs, &tmv)
+                 : trt_crt_localtime64_fill(&secs, &tmv, &err);
+    if (rc != 0) { *out = 0; return 1; }
+    const i32* f = &tmv.tm_sec;
+    for (int i = 0; i < 9; i++) x86_mem_write32(ctx, args[1] + (uint32_t)i * 4, (uint32_t)f[i]);
+    *out = args[1];
+    return 1;
+  }
+  if (sym_eq(symbol, "_timezone")) {
+    // Data export: the guest reads the int at the returned VA.
+    x86_crt_state& st = x86_crt_for(ctx);
+    if (!st.timezone_va) {
+      st.timezone_va = x86_guest_alloc(ctx, 4, 1);
+      if (st.timezone_va) x86_mem_write32(ctx, st.timezone_va, (uint32_t)trt_crt_timezone());
+    }
+    *out = st.timezone_va;
+    return 1;
+  }
+
+  // ---- data exports / __p__* accessors (guest cells, stable VAs) ----
+  if (sym_eq(symbol, "__p__timezone")) {
+    x86_crt_state& st = x86_crt_for(ctx);
+    if (!st.timezone_va) {
+      st.timezone_va = x86_guest_alloc(ctx, 4, 1);
+      if (st.timezone_va) x86_mem_write32(ctx, st.timezone_va, (uint32_t)trt_crt_timezone());
+    }
+    *out = st.timezone_va;
+    return 1;
+  }
+  if (sym_eq(symbol, "__p__tzname")) {
+    x86_crt_state& st = x86_crt_for(ctx);
+    if (!st.tzname_va) {
+      // char* tzname[2] = {"UTC", "UTC"}; two guest strings + the array.
+      uint32_t s0 = x86_guest_alloc(ctx, 4, 1);
+      uint32_t s1 = x86_guest_alloc(ctx, 4, 1);
+      uint32_t arr = x86_guest_alloc(ctx, 8, 1);
+      if (s0 && s1 && arr) {
+        memcpy(ctx->mem.base + s0, "UTC", 4);
+        memcpy(ctx->mem.base + s1, "UTC", 4);
+        x86_mem_write32(ctx, arr, s0);
+        x86_mem_write32(ctx, arr + 4, s1);
+        st.tzname_va = arr;
+      }
+    }
+    *out = st.tzname_va;
+    return 1;
+  }
+  if (sym_eq(symbol, "_errno")) {
+    x86_crt_state& st = x86_crt_for(ctx);
+    if (!st.errno_va) {
+      st.errno_va = x86_guest_alloc(ctx, 4, 1);
+      if (st.errno_va) x86_mem_write32(ctx, st.errno_va, 0);
+    }
+    *out = st.errno_va;
+    return 1;
+  }
+  if (sym_eq(symbol, "__sys_nerr")) {
+    x86_crt_state& st = x86_crt_for(ctx);
+    if (!st.sys_nerr_va) {
+      st.sys_nerr_va = x86_guest_alloc(ctx, 4, 1);
+      if (st.sys_nerr_va) x86_mem_write32(ctx, st.sys_nerr_va, (uint32_t)trt_crt_sys_nerr());
+    }
+    *out = st.sys_nerr_va;
+    return 1;
+  }
+  if (sym_eq(symbol, "_environ")) {
+    // The environ data export: same VA as __p__environ (the env block).
+    x86_crt_state& st = x86_crt_for(ctx);
+    x86_crt_ensure_argv(ctx, st);
+    *out = st.env_va;
+    return 1;
+  }
+  if (sym_eq(symbol, "_encoded_null")) {
+    // EncodePointer(NULL) is the identity encoder here, so NULL.
+    *out = 0;
+    return 1;
+  }
+  if (sym_eq(symbol, "__iob_func")) {
+    // stdin/stdout/stderr _iobuf array (3 x 32 bytes), _file = 0/1/2.
+    x86_crt_state& st = x86_crt_for(ctx);
+    if (!st.iob_va) {
+      uint32_t va = x86_guest_alloc(ctx, 3 * kX86IobufSize, 1);
+      if (va) {
+        for (uint32_t i = 0; i < 3 * kX86IobufSize; i += 4) x86_mem_write32(ctx, va + i, 0);
+        for (int i = 0; i < 3; i++) {
+          x86_mem_write32(ctx, va + (uint32_t)i * kX86IobufSize + kX86IobufFileOff, (uint32_t)i);
+          st.crt_host_fd[i] = i;
+          st.crt_host_stream[i] = (i == 0) ? stdin : (i == 1) ? stdout : stderr;
+          st.crt_textmode[i] = 0x4000;
+        }
+        st.crt_next_fd = 3;
+        st.iob_va = va;
+      }
+    }
+    *out = st.iob_va;
+    return 1;
+  }
+
+  // ---- EH / exit ----
+  if (sym_eq(symbol, "__CppXcptFilter")) {
+    *out = trt_crt_CppXcptFilter(args[0], nullptr);
+    return 1;
+  }
+  if (sym_eq(symbol, "__C_specific_handler")) {
+    // Same as the PE64 bridge's crt___C_specific_handler: ContinueSearch.
+    *out = 0;
+    return 1;
+  }
+  if (sym_eq(symbol, "??1type_info@@UAE@XZ") ||
+      sym_eq(symbol, "?_type_info_dtor_internal_method@type_info@@QEAAXXZ")) {
+    // type_info dtor: the bridge does not own type_info names — no-op.
+    *out = 0;
+    return 1;
+  }
+  if (sym_eq(symbol, "__dllonexit")) {
+    // (func, start, end): register func to run at exit; return func.
+    x86_crt_state& st = x86_crt_for(ctx);
+    if (args[0]) st.atexit_fns.push_back(args[0]);
+    *out = args[0];
+    return 1;
+  }
+
+  // ---- file IO (fd model) ----
+  if (sym_eq(symbol, "_open")) {
+    if (!x86_crt_read_str(ctx, args[0], path, sizeof(path))) { *out = (uint32_t)-1; return 1; }
+    int err = 0;
+    i32 tmode = 0x8000;
+    int host_fd = trt_crt_open_vfs_fd(path, (i32)args[1], (i32)args[2], &tmode, &err);
+    if (host_fd < 0) {
+      x86_crt_state& st = x86_crt_for(ctx);
+      if (st.errno_va) x86_mem_write32(ctx, st.errno_va, (uint32_t)err);
+      *out = (uint32_t)-1;
+      return 1;
+    }
+    *out = (uint32_t)x86_crt_alloc_fd(ctx, host_fd, tmode);
+    return 1;
+  }
+  if (sym_eq(symbol, "_fdopen")) {
+    int fd = (int)args[0];
+    if (!x86_crt_read_str(ctx, args[1], buf_a, sizeof(buf_a))) { *out = 0; return 1; }
+    int err = 0;
+    FILE* stream = trt_crt_fdopen_host(x86_crt_host_fd(ctx, fd), buf_a, &err);
+    if (!stream) { *out = 0; return 1; }
+    x86_crt_state& st = x86_crt_for(ctx);
+    st.crt_host_stream[fd] = stream;
+    *out = x86_crt_alloc_iobuf(ctx, fd);
+    return 1;
+  }
+  if (sym_eq(symbol, "_read")) {
+    int fd = (int)args[0];
+    if (!args[1] || !x86_span_mapped(ctx, args[1], args[2])) { *out = (uint32_t)-1; return 1; }
+    int err = 0;
+    i32 n = trt_crt_read_host(x86_crt_host_fd(ctx, fd), ctx->mem.base + args[1], args[2], &err);
+    if (n < 0) {
+      x86_crt_state& st = x86_crt_for(ctx);
+      if (st.errno_va) x86_mem_write32(ctx, st.errno_va, (uint32_t)err);
+    }
+    *out = (uint32_t)n;
+    return 1;
+  }
+  if (sym_eq(symbol, "_lseeki64")) {
+    int fd = (int)args[0];
+    int64_t off = x86_crt_read_i64(ctx, ctx->regs.esp + 4 + 4);
+    int err = 0;
+    i64 r = trt_crt_lseeki64_host(x86_crt_host_fd(ctx, fd), off, (i32)args[3], &err);
+    if (r < 0) {
+      x86_crt_state& st = x86_crt_for(ctx);
+      if (st.errno_va) x86_mem_write32(ctx, st.errno_va, (uint32_t)err);
+    }
+    x86_crt_out64(ctx, out, (uint64_t)r);
+    return 1;
+  }
+  if (sym_eq(symbol, "_fstat64")) {
+    int fd = (int)args[0];
+    if (!args[1] || !x86_span_mapped(ctx, args[1], sizeof(trt_crt_stat64))) {
+      *out = (uint32_t)-1;
+      return 1;
+    }
+    trt_crt_stat64 st64{};
+    int err = 0;
+    i32 rc = trt_crt_fstat64_host(x86_crt_host_fd(ctx, fd), &st64, &err);
+    if (rc != 0) {
+      x86_crt_state& st = x86_crt_for(ctx);
+      if (st.errno_va) x86_mem_write32(ctx, st.errno_va, (uint32_t)err);
+      *out = (uint32_t)-1;
+      return 1;
+    }
+    memcpy(ctx->mem.base + args[1], &st64, sizeof(st64));
+    *out = 0;
+    return 1;
+  }
+  if (sym_eq(symbol, "_filelength")) {
+    int fd = (int)args[0];
+    int err = 0;
+    i32 n = trt_crt_filelength_host(x86_crt_host_fd(ctx, fd), &err);
+    if (n < 0) {
+      x86_crt_state& st = x86_crt_for(ctx);
+      if (st.errno_va) x86_mem_write32(ctx, st.errno_va, (uint32_t)err);
+    }
+    *out = (uint32_t)n;
+    return 1;
+  }
+  if (sym_eq(symbol, "_fileno")) {
+    int fd = x86_crt_iobuf_fd(ctx, args[0]);
+    *out = (uint32_t)fd;
+    return 1;
+  }
+  if (sym_eq(symbol, "_get_osfhandle")) {
+    int fd = (int)args[0];
+    i64 h = trt_crt_osfhandle_host(x86_crt_host_fd(ctx, fd));
+    x86_crt_out64(ctx, out, (uint64_t)h);
+    return 1;
+  }
+  if (sym_eq(symbol, "_setmode")) {
+    int fd = (int)args[0];
+    i32 mode = (i32)args[1];
+    x86_crt_state& st = x86_crt_for(ctx);
+    i32 old = 0x4000;
+    auto it = st.crt_textmode.find(fd);
+    if (it != st.crt_textmode.end()) old = it->second;
+    if (trt_crt_valid_setmode(mode)) {
+      st.crt_textmode[fd] = mode;
+      *out = (uint32_t)old;
+    } else {
+      *out = (uint32_t)-1;
+    }
+    return 1;
+  }
+  if (sym_eq(symbol, "_chmod")) {
+    if (!x86_crt_read_str(ctx, args[0], path, sizeof(path))) { *out = (uint32_t)-1; return 1; }
+    *out = (uint32_t)trt_crt_chmod(path, (i32)args[1]);
+    return 1;
+  }
+  if (sym_eq(symbol, "_mkdir")) {
+    if (!x86_crt_read_str(ctx, args[0], path, sizeof(path))) { *out = (uint32_t)-1; return 1; }
+    *out = (uint32_t)trt_crt_mkdir(path);
+    return 1;
+  }
+  if (sym_eq(symbol, "feof")) {
+    int fd = x86_crt_iobuf_fd(ctx, args[0]);
+    FILE* stream = x86_crt_host_stream(ctx, fd);
+    if (!stream) { *out = 0; return 1; }
+    *out = (uint32_t)feof(stream);
+    return 1;
+  }
+  if (sym_eq(symbol, "fgetc")) {
+    int fd = x86_crt_iobuf_fd(ctx, args[0]);
+    FILE* stream = x86_crt_host_stream(ctx, fd);
+    if (!stream) { *out = (uint32_t)-1; return 1; }
+    *out = (uint32_t)fgetc(stream);
+    return 1;
+  }
+  if (sym_eq(symbol, "fgets")) {
+    int fd = x86_crt_iobuf_fd(ctx, args[2]);
+    FILE* stream = x86_crt_host_stream(ctx, fd);
+    if (!stream || !args[0] || !x86_span_mapped(ctx, args[0], args[1])) { *out = 0; return 1; }
+    char* r = fgets((char*)(ctx->mem.base + args[0]), (int)args[1], stream);
+    *out = r ? args[0] : 0;
+    return 1;
+  }
+  if (sym_eq(symbol, "fflush")) {
+    FILE* stream = args[0] ? x86_crt_host_stream(ctx, x86_crt_iobuf_fd(ctx, args[0])) : nullptr;
+    *out = (uint32_t)(args[0] ? (stream ? fflush(stream) : -1) : fflush(nullptr));
+    return 1;
+  }
+  if (sym_eq(symbol, "fputc")) {
+    int fd = x86_crt_iobuf_fd(ctx, args[1]);
+    FILE* stream = x86_crt_host_stream(ctx, fd);
+    if (!stream) { *out = (uint32_t)-1; return 1; }
+    *out = (uint32_t)fputc((int)args[0], stream);
+    return 1;
+  }
+  if (sym_eq(symbol, "fputs")) {
+    int fd = x86_crt_iobuf_fd(ctx, args[1]);
+    FILE* stream = x86_crt_host_stream(ctx, fd);
+    if (!stream || !x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a))) {
+      *out = (uint32_t)-1;
+      return 1;
+    }
+    *out = (uint32_t)fputs(buf_a, stream);
+    return 1;
+  }
+
+  // ---- formatted IO (shared trt_crt_format_va / trt_crt_sscanf_va) ----
+  if (sym_eq(symbol, "fprintf") || sym_eq(symbol, "vfprintf")) {
+    const bool is_v = sym_eq(symbol, "vfprintf");
+    int fd = x86_crt_iobuf_fd(ctx, args[0]);
+    FILE* stream = x86_crt_host_stream(ctx, fd);
+    if (!stream || !x86_crt_read_str(ctx, args[1], fmt, sizeof(fmt))) { *out = (uint32_t)-1; return 1; }
+    uint64_t u64args[32];
+    uint32_t va_start = is_v ? args[2] : (ctx->regs.esp + 4 + 2 * 4);
+    size_t cnt = x86_crt_expand_va(ctx, fmt, va_start, u64args, 32);
+    x86_fmt_reader fr{ctx, u64args, cnt, 0};
+    const trt_crt_va_reader rd{&fr, false, &x86_fmt_next_u64,
+                               &x86_fmt_next_f64, &x86_fmt_map_cstr,
+                               &x86_fmt_map_wstr};
+    char tmp[8192];
+    i32 n = trt_crt_format_va(tmp, sizeof(tmp), fmt, true, &rd);
+    if (n < 0) { *out = (uint32_t)-1; return 1; }
+    if ((size_t)n < sizeof(tmp)) {
+      *out = (uint32_t)fwrite(tmp, 1, (size_t)n, stream);
+      return 1;
+    }
+    // Output exceeded the stack buffer: re-format into a heap buffer
+    // (same pattern as the PE64 crt_fprintf/crt_vfprintf) — never read
+    // past tmp. The reader is re-created from the intact u64 array.
+    std::unique_ptr<char[]> big(new (std::nothrow) char[(size_t)n + 1]);
+    if (!big) { *out = (uint32_t)-1; return 1; }
+    x86_fmt_reader fr2{ctx, u64args, cnt, 0};
+    const trt_crt_va_reader rd2{&fr2, false, &x86_fmt_next_u64,
+                                &x86_fmt_next_f64, &x86_fmt_map_cstr,
+                                &x86_fmt_map_wstr};
+    if (trt_crt_format_va(big.get(), (size_t)n + 1, fmt, true, &rd2) < 0) {
+      *out = (uint32_t)-1;
+      return 1;
+    }
+    *out = (uint32_t)fwrite(big.get(), 1, (size_t)n, stream);
+    return 1;
+  }
+  if (sym_eq(symbol, "_snprintf") || sym_eq(symbol, "_vsnprintf") ||
+      sym_eq(symbol, "vsprintf")) {
+    const bool is_vs = sym_eq(symbol, "_vsnprintf") || sym_eq(symbol, "vsprintf");
+    const bool is_sn = sym_eq(symbol, "_snprintf") || sym_eq(symbol, "_vsnprintf");
+    uint32_t dst = args[0];
+    uint32_t cap = is_sn ? args[1] : 0;
+    uint32_t fmt_va = is_sn ? args[2] : args[1];
+    if (!dst || !x86_crt_read_str(ctx, fmt_va, fmt, sizeof(fmt))) { *out = (uint32_t)-1; return 1; }
+    uint64_t u64args[32];
+    uint32_t va_start =
+        is_vs ? (is_sn ? args[3] : args[2]) : (ctx->regs.esp + 4 + 3 * 4);
+    size_t cnt = x86_crt_expand_va(ctx, fmt, va_start, u64args, 32);
+    x86_fmt_reader fr{ctx, u64args, cnt, 0};
+    const trt_crt_va_reader rd{&fr, false, &x86_fmt_next_u64,
+                               &x86_fmt_next_f64, &x86_fmt_map_cstr,
+                               &x86_fmt_map_wstr};
+    // Format into a host buffer, then copy. MS _snprintf/_vsnprintf: -1 when
+    // truncated (no NUL terminator), NUL-terminated when it fits. vsprintf
+    // has no cap. A formatted output longer than the stack buffer is
+    // re-formatted into a heap buffer — never read past tmp.
+    char tmp[8192];
+    i32 n = trt_crt_format_va(tmp, sizeof(tmp), fmt, true, &rd);
+    if (n < 0) { *out = (uint32_t)-1; return 1; }
+    const char* text = tmp;
+    std::unique_ptr<char[]> big;
+    if ((size_t)n >= sizeof(tmp)) {
+      big.reset(new (std::nothrow) char[(size_t)n + 1]);
+      if (!big) { *out = (uint32_t)-1; return 1; }
+      x86_fmt_reader fr2{ctx, u64args, cnt, 0};
+      const trt_crt_va_reader rd2{&fr2, false, &x86_fmt_next_u64,
+                                  &x86_fmt_next_f64, &x86_fmt_map_cstr,
+                                  &x86_fmt_map_wstr};
+      if (trt_crt_format_va(big.get(), (size_t)n + 1, fmt, true, &rd2) < 0) {
+        *out = (uint32_t)-1;
+        return 1;
+      }
+      text = big.get();
+    }
+    if (is_sn) {
+      if ((size_t)n >= (size_t)cap) {
+        // Truncated: MS returns -1 and does NOT NUL-terminate.
+        if (cap && x86_span_mapped(ctx, dst, cap))
+          memcpy(ctx->mem.base + dst, text, cap);
+        *out = (uint32_t)-1;
+      } else {
+        if (x86_span_mapped(ctx, dst, (uint32_t)n + 1))
+          memcpy(ctx->mem.base + dst, text, (size_t)n + 1);
+        *out = (uint32_t)n;
+      }
+    } else {
+      if (x86_span_mapped(ctx, dst, (uint32_t)n + 1))
+        memcpy(ctx->mem.base + dst, text, (size_t)n + 1);
+      *out = (uint32_t)n;
+    }
+    return 1;
+  }
+  if (sym_eq(symbol, "sscanf")) {
+    if (!x86_crt_read_str(ctx, args[0], buf_a, sizeof(buf_a)) ||
+        !x86_crt_read_str(ctx, args[1], fmt, sizeof(fmt))) { *out = (uint32_t)-1; return 1; }
+    x86_va_cursor cur{ctx, ctx->regs.esp + 4 + 2 * 4};  // after str and fmt
+    const trt_crt_scan_reader rd{&cur, &x86_scan_next_out};
+    *out = (uint32_t)trt_crt_sscanf_va(buf_a, fmt, false, &rd);
+    return 1;
+  }
+
+  // localeconv: the bridge's locale is the C locale; return a guest struct
+  // (all pointers NULL except decimal_point "."). The guest struct is
+  // 10 pointers (40 bytes); we fill it once per context.
+  if (sym_eq(symbol, "localeconv")) {
+    x86_crt_state& st = x86_crt_for(ctx);
+    if (!st.locale_va) {
+      uint32_t dp = x86_guest_alloc(ctx, 2, 1);
+      uint32_t lc = x86_guest_alloc(ctx, 40, 1);
+      if (dp && lc) {
+        memcpy(ctx->mem.base + dp, ".", 2);
+        for (uint32_t i = 0; i < 40; i += 4) x86_mem_write32(ctx, lc + i, 0);
+        x86_mem_write32(ctx, lc + 0, dp);  // decimal_point
+        st.locale_va = lc;
+      }
+    }
+    *out = st.locale_va;
+    return 1;
+  }
+
+  return 0;
+}

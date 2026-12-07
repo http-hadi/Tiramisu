@@ -11,6 +11,7 @@
 #include "bridge_ntdll.h"
 #include "bridge_ws2.h"
 #include "trt.h"
+#include "bridge_msvcrt.h"
 #include "images.h"
 #include "pe.h"
 #include "pe_exports.h"
@@ -3917,6 +3918,19 @@ struct x86_crt_state {
     std::unordered_map<uint32_t, std::shared_ptr<std::condition_variable_any>>
         guest_cnd;
     uint32_t se_translator = 0;
+    // Wine-port (msvcr80/100/120 file IO): per-context fd table + guest cells.
+    // Small int fd -> host fd (from _open) / host FILE* (from _fdopen).
+    std::unordered_map<int, int> crt_host_fd;
+    std::unordered_map<int, FILE*> crt_host_stream;
+    std::unordered_map<int, i32> crt_textmode;  // fd -> _O_TEXT(0x4000)/_O_BINARY
+    int crt_next_fd = 3;
+    uint32_t timezone_va = 0;
+    uint32_t tzname_va = 0;
+    uint32_t errno_va = 0;
+    uint32_t sys_nerr_va = 0;
+    uint32_t iob_va = 0;
+    uint32_t locale_va = 0;
+
 
     std::vector<uint32_t> atexit_fns;
 };
@@ -5145,6 +5159,8 @@ static int x86_special_shlwapi_and_cef(x86_context* ctx, const char* module,
 }
 
 // Per-thread state the guest expects to be local, not host-global.
+#include "x86_crt_fileio.inc"
+
 static int special_import(x86_context* ctx, const char* module, const char* symbol,
                           const uint32_t* args, uint32_t* out) {
     // The 32-bit guest needs its OWN runtime loader and allocator semantics;
@@ -5153,6 +5169,7 @@ static int special_import(x86_context* ctx, const char* module, const char* symb
     if (x86_guest_string_copy(ctx, module, symbol, args, out)) return 1;
     if (x86_pe32_runtime(ctx, module, symbol, args, out)) return 1;
     if (x86_special_crt_cpp_and_seh(ctx, module, symbol, args, out)) return 1;
+    if (x86_special_crt_fileio(ctx, module, symbol, args, out)) return 1;
     if (x86_special_shlwapi_and_cef(ctx, module, symbol, args, out)) return 1;
     if ((sym_eq(symbol, "GetLastError") || sym_eq(symbol, "SetLastError")) &&
         (x86_kernel_module(module) || mod_eq(module, "msvcrt"))) {

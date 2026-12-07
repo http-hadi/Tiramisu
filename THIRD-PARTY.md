@@ -19,6 +19,7 @@ Vendored, with licenses preserved in their directories:
 | TriMO-FSB5 Vorbis setup packets | `src/trt/fsb_vorbis_setups.h` | Apache-2.0 | FSB Vorbis setup-header packets for the 2 CRC32s Celeste banks need (fork of python-fsb5, MIT) |
 | AMD FidelityFX FSR 1 | `src/trt/fsr1/ffx_a.h`, `src/trt/fsr1/ffx_fsr1.h` | MIT | EASU spatial upscaling and RCAS contrast-adaptive sharpening shaders for TFX spatial upscaling (`GPUOpen-Effects/FidelityFX-FSR`) |
 | AMD FidelityFX SDK v1.1.4 (`ffx_opticalflow`, `ffx_frameinterpolation`, `ffx_spd`) | `src/trt/fsr3_fg/` | MIT | FSR 3.1 optical-flow pyramid, scene-change divergence, vector-field projection, and frame-interpolation shaders for TFX frame generation (`GPUOpen-LibrariesAndSDKs/FidelityFX-SDK` `v1.1.4`, formerly `GPUOpen-Effects/FidelityFX-SDK`) |
+| Wine (`dlls/msvcrt`, adapted) | `src/trt/trt_crt_core.inc`, `src/trt/x86_crt_fileio.inc` | LGPL-2.1 | C-runtime implementation (file IO, time, formatted IO, errno, exception filter, `__p__*` accessors) adapted from Wine @ 42c95e676ec8 (Release 12.0-rc1) for the Wine-port "having" engine; full notice in `THIRD_PARTY_NOTICES.md` |
 
 Everything else in this repository is original code, MIT licensed — see
 `LICENSE`. D3D9/D3D8/DDraw bridges follow the published semantics of

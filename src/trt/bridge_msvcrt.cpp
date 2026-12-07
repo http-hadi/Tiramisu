@@ -43,6 +43,7 @@ extern "C" int trt_mem_budget_charge_commit(u64 bytes);
 extern "C" void trt_mem_budget_discharge_commit(u64 bytes);
 extern "C" int trt_mem_budget_charge_va(u64 bytes);
 extern "C" void trt_mem_budget_discharge_va(u64 bytes);
+extern "C" void* TRT_STDCALL trt_EncodePointer(void* p);
 
 #include <ctype.h>
 #include <errno.h>
@@ -53,6 +54,9 @@ extern "C" void trt_mem_budget_discharge_va(u64 bytes);
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#  include <emmintrin.h>
+#endif
 #include <algorithm>
 #include <climits>
 #include <memory>
@@ -87,11 +91,17 @@ char  g_prog_name[] = "Z:\\game.exe";
 char* g_argv_arr[2] = {g_prog_name, nullptr};
 char* g_empty_env[1] = {nullptr};
 char** g_msvcrt_initenv = g_empty_env;
+char** g_msvcrt_environ = g_empty_env;
+char*  g_msvcrt_acmdln = g_prog_name;
+char** g_msvcrt_argv = g_argv_arr;
+i32   g_msvcrt_argc = 1;
 i32   g_msvcrt_commode = 0;
 i32   g_msvcrt_fmode = 0x8000;  // _O_BINARY
 i32   g_msvcrt_timezone = 0;
 char  g_tz_utc[] = "UTC";
 char* g_msvcrt_tzname[2] = {g_tz_utc, g_tz_utc};
+i32   g_msvcrt_sys_nerr = 43;  // Wine errno.c MSVCRT__sys_errlist size - 1 (42c95e676ec8)
+i32   g_msvcrt_adjust_fdiv = 0;  // Wine math.c MSVCRT__adjust_fdiv (42c95e676ec8)
 i32   g_app_type = 2;  // GUI
 i32   g_err_mode = 0;
 void* g_user_matherr = nullptr;
@@ -201,6 +211,7 @@ constexpr int k_max_files = 256;
 msvcrt_FILE g_files[k_max_files];
 FILE*       g_os_files[k_max_files];
 int         g_os_fds[k_max_files];
+i32         g_os_textmode[k_max_files];
 bool        g_files_inited = false;
 int         g_maxstdio = 512;
 
@@ -209,10 +220,13 @@ void init_files_locked(void) {
   g_files_inited = true;
   memset(g_files, 0, sizeof(g_files));
   memset(g_os_files, 0, sizeof(g_os_files));
-  for (int i = 0; i < k_max_files; ++i) g_os_fds[i] = -1;
-  g_files[0]._file = 0; g_os_files[0] = stdin;  g_os_fds[0] = 0;
-  g_files[1]._file = 1; g_os_files[1] = stdout; g_os_fds[1] = 1;
-  g_files[2]._file = 2; g_os_files[2] = stderr; g_os_fds[2] = 2;
+  for (int i = 0; i < k_max_files; ++i) {
+    g_os_fds[i] = -1;
+    g_os_textmode[i] = 0x8000;  // _O_BINARY
+  }
+  g_files[0]._file = 0; g_os_files[0] = stdin;  g_os_fds[0] = 0; g_os_textmode[0] = 0x4000;
+  g_files[1]._file = 1; g_os_files[1] = stdout; g_os_fds[1] = 1; g_os_textmode[1] = 0x4000;
+  g_files[2]._file = 2; g_os_files[2] = stderr; g_os_fds[2] = 2; g_os_textmode[2] = 0x4000;
 }
 
 int file_slot_of(const void* gf) {
@@ -234,19 +248,20 @@ int free_file_slot_locked() {
   return -1;
 }
 
-void set_file_slot_locked(int slot, FILE* stream, int fd) {
+void set_file_slot_locked(int slot, FILE* stream, int fd, i32 textmode = 0x8000) {
   g_files[slot] = {};
   g_files[slot]._file = slot;
   g_os_files[slot] = stream;
   g_os_fds[slot] = fd;
+  g_os_textmode[slot] = textmode;
 }
 
-int alloc_file_slot(FILE* stream, int fd) {
+int alloc_file_slot(FILE* stream, int fd, i32 textmode = 0x8000) {
   if (fd < 0) return -1;
   file_lock();
   init_files_locked();
   const int slot = free_file_slot_locked();
-  if (slot >= 0) set_file_slot_locked(slot, stream, fd);
+  if (slot >= 0) set_file_slot_locked(slot, stream, fd, textmode);
   file_unlock();
   return slot;
 }
@@ -976,26 +991,86 @@ __declspec(thread) win_tm t_gmtime_buf;
 __thread win_tm t_gmtime_buf;
 #endif
 
+// Ported from Wine dlls/msvcrt/time.c (_localtime64_s / _localtime64,
+// wine-mirror/wine @ 42c95e676ec8), mapped to civil calendar math +
+// bridge _timezone without host tzfile/localtime_r dependencies.
 win_tm* TRT_GUEST_ABI crt__gmtime64(const i64* t) {
   if (!t) return nullptr;
-  time_t tt = (time_t)*t;
-  struct tm res;
-#ifdef _WIN32
-  if (gmtime_s(&res, &tt) != 0) return nullptr;
-#else
-  if (!gmtime_r(&tt, &res)) return nullptr;
-#endif
-  t_gmtime_buf.tm_sec = res.tm_sec;
-  t_gmtime_buf.tm_min = res.tm_min;
-  t_gmtime_buf.tm_hour = res.tm_hour;
-  t_gmtime_buf.tm_mday = res.tm_mday;
-  t_gmtime_buf.tm_mon = res.tm_mon;
-  t_gmtime_buf.tm_year = res.tm_year;
-  t_gmtime_buf.tm_wday = res.tm_wday;
-  t_gmtime_buf.tm_yday = res.tm_yday;
-  t_gmtime_buf.tm_isdst = res.tm_isdst;
+  if (trt_crt_gmtime64_fill(t, (trt_crt_tm*)&t_gmtime_buf) != 0) return nullptr;
   return &t_gmtime_buf;
 }
+
+#if defined(_WIN32)
+__declspec(thread) win_tm t_localtime_buf;
+#else
+__thread win_tm t_localtime_buf;
+#endif
+
+// Ported from Wine dlls/msvcrt/time.c (_localtime64, @ 42c95e676ec8).
+win_tm* TRT_GUEST_ABI crt__localtime64(const i64* t) {
+  int err = 0;
+  if (trt_crt_localtime64_fill(t, (trt_crt_tm*)&t_localtime_buf, &err) != 0) {
+    if (err) set_errno_from_host(err);
+    return nullptr;
+  }
+  return &t_localtime_buf;
+}
+
+// Ported from Wine dlls/msvcrt/errno.c (__sys_nerr, @ 42c95e676ec8).
+i32* TRT_GUEST_ABI crt___sys_nerr(void) { return &g_msvcrt_sys_nerr; }
+
+// Ported from Wine dlls/msvcrt/misc.c (_encoded_null, @ 42c95e676ec8):
+// returns EncodePointer(NULL) (0 under Tiramisu's identity encoder),
+// which guest CRT startup stores in __onexitbegin/__onexitend.
+void* TRT_GUEST_ABI crt__encoded_null(void) { return trt_crt_encoded_null(); }
+// Ported from Wine dlls/msvcrt/except.c (__CppXcptFilter, @ 42c95e676ec8).
+i32 TRT_GUEST_ABI crt___CppXcptFilter(u32 ex, void* ptrs) {
+  return trt_crt_CppXcptFilter(ex, ptrs);
+}
+
+// type_info destructor (Wine dlls/msvcrt/cpp.c, @ 42c95e676ec8). The bridge
+// does not own type_info names (they point into static data), so there is
+// nothing to free — a no-op. Registered under both the x64 and x86 manglings.
+void TRT_GUEST_ABI crt__type_info_dtor(void* self) { (void)self; }
+
+
+// Ported from Wine dlls/msvcrt/data.c (__p__* accessors, @ 42c95e676ec8).
+i32* TRT_GUEST_ABI crt___p__fmode(void) { return &g_msvcrt_fmode; }
+i32* TRT_GUEST_ABI crt___p__commode(void) { return &g_msvcrt_commode; }
+char*** TRT_GUEST_ABI crt___p___initenv(void) { return &g_msvcrt_initenv; }
+char*** TRT_GUEST_ABI crt___p__environ(void) { return &g_msvcrt_environ; }
+char*** TRT_GUEST_ABI crt___p___argv(void) { return &g_msvcrt_argv; }
+i32* TRT_GUEST_ABI crt___p___argc(void) { return &g_msvcrt_argc; }
+char** TRT_GUEST_ABI crt___p__acmdln(void) {
+  if (g_msvcrt_acmdln == g_prog_name) {
+    typedef const char* (TRT_GUEST_ABI* pfn_GetCmdA)(void);
+    if (auto fn = (pfn_GetCmdA)k32_sym("GetCommandLineA")) {
+      const char* s = fn();
+      if (s && s[0]) g_msvcrt_acmdln = const_cast<char*>(s);
+    }
+  }
+  return &g_msvcrt_acmdln;
+}
+i32* TRT_GUEST_ABI crt___p__timezone(void) { return &g_msvcrt_timezone; }
+char** TRT_GUEST_ABI crt___p__tzname(void) { return g_msvcrt_tzname; }
+
+// Ported from Wine dlls/msvcrt/exit.c (__dllonexit, @ 42c95e676ec8).
+void* TRT_GUEST_ABI crt___dllonexit(void* func, void*** start, void*** end) {
+  if (!start || !*start || !end || !*end || *end < *start) return nullptr;
+  ptrdiff_t count = *end - *start;
+  if (count < 0 || count > (1 << 20)) return nullptr;
+  size_t new_count = (size_t)count + 1u;
+  void** tmp = (void**)crt_realloc(*start, new_count * sizeof(void*));
+  if (!tmp) return nullptr;
+  *start = tmp;
+  *end = tmp + new_count;
+  tmp[new_count - 1u] = func;
+  return func;
+}
+
+i32 TRT_GUEST_ABI crt_abs(i32 x) { return trt_crt_abs(x); }
+i32 TRT_GUEST_ABI crt_labs(i32 x) { return trt_crt_labs(x); }
+i32 TRT_GUEST_ABI crt__ftol(double x) { return trt_crt_ftol_val(x); }
 
 u64 TRT_GUEST_ABI crt_strftime(char* buf, u64 maxsz, const char* fmt,
                                const win_tm* wt) {
@@ -1143,9 +1218,26 @@ void* TRT_GUEST_ABI crt_signal(i32 sig, void* fn) {
 // in .234). Declared here, not in trt.h (breadth-agent-owned).
 extern "C" FILE* trt_vfs_fopen_retry(const char* host, const char* mode);
 
+// ---------- __builtin_ms_va_list formatting -------------------------------
+#if defined(_WIN32)
+typedef va_list ms_va_list;
+#  define ms_va_start(ap, last) va_start(ap, last)
+#  define ms_va_arg(ap, type)   va_arg(ap, type)
+#  define ms_va_end(ap)         va_end(ap)
+#else
+typedef __builtin_ms_va_list ms_va_list;
+#  define ms_va_start(ap, last) __builtin_ms_va_start(ap, last)
+#  define ms_va_arg(ap, type)   va_arg(ap, type)
+#  define ms_va_end(ap)         __builtin_ms_va_end(ap)
+#endif
+
 // ---------- FILE* / VFS I/O -----------------------------------------------
-msvcrt_FILE* open_vfs_file(const char* p8, const u16* p16, const char* m) {
-  if ((!p8 && !p16) || !m) { set_errno_from_host(EINVAL); return nullptr; }
+FILE* open_vfs_os_stream(const char* p8, const u16* p16, const char* m,
+                         int* host_fd_out, int* err_out) {
+  if ((!p8 && !p16) || !m || !m[0]) {
+    if (err_out) *err_out = EINVAL;
+    return nullptr;
+  }
   const bool wr = mode_writes(m);
   char host[1024];
   resolve_guest_path(p8, p16, wr, host, sizeof(host));
@@ -1173,7 +1265,7 @@ msvcrt_FILE* open_vfs_file(const char* p8, const u16* p16, const char* m) {
   }
   FILE* osf = trt_vfs_fopen_retry(host, m);
   if (!osf) {
-    set_errno_from_host(errno);
+    if (err_out) *err_out = errno;
     return nullptr;
   }
   if (wr) {
@@ -1185,11 +1277,25 @@ msvcrt_FILE* open_vfs_file(const char* p8, const u16* p16, const char* m) {
     }
   }
 #ifdef _WIN32
-  int fd = _fileno(osf);
+  int fd = ::_fileno(osf);
 #else
   int fd = fileno(osf);
 #endif
-  const int slot = alloc_file_slot(osf, fd);
+  if (host_fd_out) *host_fd_out = fd;
+  return osf;
+}
+
+msvcrt_FILE* open_vfs_file(const char* p8, const u16* p16, const char* m) {
+  int fd = -1;
+  int err = 0;
+  FILE* osf = open_vfs_os_stream(p8, p16, m, &fd, &err);
+  if (!osf) {
+    set_errno_from_host(err ? err : ENOENT);
+    return nullptr;
+  }
+  i32 tmode = 0x4000;
+  if (m && strchr(m, 'b')) tmode = 0x8000;
+  const int slot = alloc_file_slot(osf, fd, tmode);
   if (slot < 0) {
     fclose(osf);
     set_errno_from_host(EMFILE);
@@ -1278,7 +1384,11 @@ i32 TRT_GUEST_ABI crt_fclose(void* gf) {
   const int slot = file_slot_of(gf);
   FILE* osf = slot >= 3 ? take_file_slot_locked(slot).stream : nullptr;
   file_unlock();
-  return osf ? fclose(osf) : EOF;
+  if (!osf) return EOF;
+  int err = 0;
+  const int r = trt_crt_close_host(osf, -1, &err);
+  if (r != 0 && err) set_errno_from_host(err);
+  return r;
 }
 
 i32 TRT_GUEST_ABI crt__close(i32 fd) {
@@ -1290,8 +1400,9 @@ i32 TRT_GUEST_ABI crt__close(i32 fd) {
     set_errno_from_host(EBADF);
     return -1;
   }
-  const int result = file.stream ? fclose(file.stream) : close_host_fd(file.fd);
-  if (result != 0) set_errno_from_host(errno);
+  int err = 0;
+  const int result = trt_crt_close_host(file.stream, file.fd, &err);
+  if (result != 0 && err) set_errno_from_host(err);
   return result;
 }
 
@@ -1378,9 +1489,13 @@ char* TRT_GUEST_ABI crt_fgets(char* s, i32 n, void* gf) {
   FILE* osf = os_file_of(gf);
   return osf ? fgets(s, n, osf) : nullptr;
 }
-i32 TRT_GUEST_ABI crt_getc(void* gf) {
+// Ported from Wine dlls/msvcrt/file.c (fgetc, wine-mirror/wine @ 42c95e676ec8).
+i32 TRT_GUEST_ABI crt_fgetc(void* gf) {
   FILE* osf = os_file_of(gf);
   return osf ? fgetc(osf) : EOF;
+}
+i32 TRT_GUEST_ABI crt_getc(void* gf) {
+  return crt_fgetc(gf);
 }
 i32 TRT_GUEST_ABI crt_ungetc(i32 c, void* gf) {
   FILE* osf = os_file_of(gf);
@@ -1494,51 +1609,91 @@ void* TRT_GUEST_ABI crt__fdopen(i32 gfd, const char* m) {
     set_errno_from_host(EMFILE);
     return nullptr;
   }
-#ifdef _WIN32
-  FILE* f = ::_fdopen(hfd, m);
-#else
-  FILE* f = fdopen(hfd, m);
-#endif
-  if (f) set_file_slot_locked(slot, f, hfd);
-  else set_errno_from_host(errno);
+  int err = 0;
+  FILE* f = trt_crt_fdopen_host(hfd, m, &err);
+  const i32 prev_tmode = tracked ? g_os_textmode[gfd] : 0x8000;
+  if (f) set_file_slot_locked(slot, f, hfd, strchr(m, 'b') ? 0x8000 : prev_tmode);
+  else if (err) set_errno_from_host(err);
   file_unlock();
   return f ? &g_files[slot] : nullptr;
 }
 i32 TRT_GUEST_ABI crt__read(i32 gfd, void* buf, u32 cnt) {
-  int hfd = host_fd_of(gfd);
-  if (hfd < 0) return -1;
-#ifdef _WIN32
-  return _read(hfd, buf, cnt);
-#else
-  return (i32)read(hfd, buf, cnt);
-#endif
+  int err = 0;
+  const i32 n = trt_crt_read_host(host_fd_of(gfd), buf, cnt, &err);
+  if (n < 0 && err) set_errno_from_host(err);
+  return n;
 }
 i32 TRT_GUEST_ABI crt__write(i32 gfd, const void* buf, u32 cnt) {
-  int hfd = host_fd_of(gfd);
-  if (hfd < 0) return -1;
-  if (hfd == 1 || hfd == 2) return (i32)cnt;
-#ifdef _WIN32
-  return _write(hfd, buf, cnt);
-#else
-  return (i32)write(hfd, buf, cnt);
-#endif
+  int err = 0;
+  const i32 n = trt_crt_write_host(host_fd_of(gfd), buf, cnt, &err);
+  if (n < 0 && err) set_errno_from_host(err);
+  return n;
 }
 i64 TRT_GUEST_ABI crt__lseeki64(i32 gfd, i64 off, i32 origin) {
-  const int hfd = host_fd_of(gfd);
-  if (hfd < 0) {
-    set_errno_from_host(EBADF);
-    return -1;
-  }
-#ifdef _WIN32
-  const i64 offset = _lseeki64(hfd, off, origin);
-#else
-  const i64 offset = (i64)lseek(hfd, (off_t)off, origin);
-#endif
-  if (offset < 0) set_errno_from_host(errno);
+  int err = 0;
+  const i64 offset = trt_crt_lseeki64_host(host_fd_of(gfd), off, origin, &err);
+  if (offset < 0 && err) set_errno_from_host(err);
   return offset;
 }
 i64 TRT_GUEST_ABI crt__telli64(i32 gfd) {
   return crt__lseeki64(gfd, 0, SEEK_CUR);
+}
+// Ported from Wine dlls/msvcrt/file.c (_filelength, wine-mirror/wine @ 42c95e676ec8).
+i32 TRT_GUEST_ABI crt__filelength(i32 gfd) {
+  int err = 0;
+  const i32 len = trt_crt_filelength_host(host_fd_of(gfd), &err);
+  if (len < 0 && err) set_errno_from_host(err);
+  return len;
+}
+// Ported from Wine dlls/msvcrt/file.c (_setmode, wine-mirror/wine @ 42c95e676ec8).
+i32 TRT_GUEST_ABI crt__setmode(i32 gfd, i32 mode) {
+  if (!trt_crt_valid_setmode(mode)) {
+    set_errno_from_host(EINVAL);
+    return -1;
+  }
+  file_lock();
+  init_files_locked();
+  if (gfd < 0 || gfd >= k_max_files || g_os_fds[gfd] < 0) {
+    file_unlock();
+    set_errno_from_host(EBADF);
+    return -1;
+  }
+  const i32 prev = g_os_textmode[gfd];
+#ifdef _WIN32
+  if (::_setmode(g_os_fds[gfd], mode) < 0) {
+    const int err = errno;
+    file_unlock();
+    set_errno_from_host(err);
+    return -1;
+  }
+#endif
+  g_os_textmode[gfd] = mode;
+  file_unlock();
+  return prev;
+}
+// Ported from Wine dlls/msvcrt/file.c (_open / _sopen_dispatch, wine-mirror/wine @ 42c95e676ec8).
+i32 TRT_GUEST_ABI crt__open(const char* path, i32 oflags, ...) {
+  i32 pmode = 0;
+  if (oflags & 0x0100) {
+    ms_va_list ap;
+    ms_va_start(ap, oflags);
+    pmode = ms_va_arg(ap, i32);
+    ms_va_end(ap);
+  }
+  i32 tmode = 0x8000;
+  int err = 0;
+  const int hfd = trt_crt_open_vfs_fd(path, oflags, pmode, &tmode, &err);
+  if (hfd < 0) {
+    set_errno_from_host(err ? err : ENOENT);
+    return -1;
+  }
+  const int slot = alloc_file_slot(nullptr, hfd, tmode);
+  if (slot < 0) {
+    trt_crt_close_host(nullptr, hfd, nullptr);
+    set_errno_from_host(EMFILE);
+    return -1;
+  }
+  return slot;
 }
 i64 TRT_GUEST_ABI crt__filelengthi64(i32 gfd) {
   int hfd = host_fd_of(gfd);
@@ -1581,23 +1736,12 @@ i32 TRT_GUEST_ABI crt__fstat(i32 gfd, win64_stat32* out) {
   return 0;
 }
 i32 TRT_GUEST_ABI crt__fstat64(i32 gfd, win64_stat64* out) {
-  int hfd = host_fd_of(gfd);
-  if (hfd < 0 || !out) return -1;
-#ifdef _WIN32
-  struct _stat64 st;
-  if (_fstat64(hfd, &st) != 0) { set_errno_from_host(errno); return -1; }
-#else
-  struct stat st;
-  if (fstat(hfd, &st) != 0) { set_errno_from_host(errno); return -1; }
-#endif
-  memset(out, 0, sizeof(*out));
-  out->st_mode = (u16)st.st_mode;
-  out->st_nlink = (i16)st.st_nlink;
-  out->st_size = (i64)st.st_size;
-  out->w_atime = (i64)st.st_atime;
-  out->w_mtime = (i64)st.st_mtime;
-  out->w_ctime = (i64)st.st_ctime;
-  return 0;
+  static_assert(sizeof(win64_stat64) == sizeof(trt_crt_stat64), "stat64 layout");
+  int err = 0;
+  const i32 rc = trt_crt_fstat64_host(host_fd_of(gfd),
+                                      reinterpret_cast<trt_crt_stat64*>(out), &err);
+  if (rc != 0 && err) set_errno_from_host(err);
+  return rc;
 }
 i32 TRT_GUEST_ABI crt__open_osfhandle(i64 osfhandle, i32 flags) {
   if (osfhandle == -10 || osfhandle == -11 || osfhandle == -12) {
@@ -1921,136 +2065,47 @@ i32 TRT_GUEST_ABI crt__findclose(i64 h) {
   return (fn && fn((void*)(intptr_t)h)) ? 0 : -1;
 }
 
-// ---------- __builtin_ms_va_list formatting -------------------------------
-#if defined(_WIN32)
-typedef va_list ms_va_list;
-#  define ms_va_start(ap, last) va_start(ap, last)
-#  define ms_va_arg(ap, type)   va_arg(ap, type)
-#  define ms_va_end(ap)         va_end(ap)
-#else
-typedef __builtin_ms_va_list ms_va_list;
-#  define ms_va_start(ap, last) __builtin_ms_va_start(ap, last)
-#  define ms_va_arg(ap, type)   va_arg(ap, type)
-#  define ms_va_end(ap)         __builtin_ms_va_end(ap)
-#endif
+// Shared Wine-ported CRT core: defines every trt_crt_* function declared in
+// bridge_msvcrt.h (see trt_crt_core.inc for attribution + the POSIX->UWP map).
+#include "trt_crt_core.inc"
 
-int format_ms_vsnprintf(char* out, size_t cap, const char* fmt, ms_va_list ap) {
-  size_t pos = 0;
-  auto putc_out = [&](char c) {
-    if (out && pos + 1 < cap) out[pos] = c;
-    ++pos;
-  };
-  auto puts_out = [&](const char* s, size_t n) {
-    for (size_t i = 0; i < n; ++i) putc_out(s[i]);
-  };
-  for (const char* p = fmt; p && *p; ++p) {
-    if (*p != '%') { putc_out(*p); continue; }
-    ++p;
-    if (*p == '%') { putc_out('%'); continue; }
-    char spec[32];
-    size_t si = 0;
-    spec[si++] = '%';
-    bool zero = false, left = false;
-    while ((*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') &&
-           si + 1 < sizeof(spec)) {
-      if (*p == '0') zero = true;
-      if (*p == '-') left = true;
-      spec[si++] = *p++;
-    }
-    int width = -1, prec = -1;
-    if (*p == '*') {
-      width = ms_va_arg(ap, int);
-      ++p;
-      if (si + 12 < sizeof(spec)) si += (size_t)snprintf(spec + si, sizeof(spec) - si, "%d", width);
-    } else {
-      while (isdigit((u8)*p) && si + 1 < sizeof(spec)) {
-        if (width < 0) width = 0;
-        width = width * 10 + (*p - '0');
-        spec[si++] = *p++;
-      }
-    }
-    if (*p == '.') {
-      if (si + 1 < sizeof(spec)) spec[si++] = '.';
-      ++p;
-      if (*p == '*') {
-        prec = ms_va_arg(ap, int);
-        ++p;
-        if (si + 12 < sizeof(spec)) si += (size_t)snprintf(spec + si, sizeof(spec) - si, "%d", prec);
-      } else {
-        prec = 0;
-        while (isdigit((u8)*p) && si + 1 < sizeof(spec)) {
-          prec = prec * 10 + (*p - '0');
-          spec[si++] = *p++;
-        }
-      }
-    }
-    int len_mod = 0;  // 1='l', 2='ll'/'I64', 3='z'/'t'
-    if (p[0] == 'I' && p[1] == '6' && p[2] == '4') { len_mod = 2; p += 3; }
-    else if (p[0] == 'I' && p[1] == '3' && p[2] == '2') { len_mod = 0; p += 3; }
-    else if (p[0] == 'l' && p[1] == 'l') { len_mod = 2; p += 2; }
-    else if (*p == 'l') { len_mod = 1; ++p; }
-    else if (*p == 'h') { ++p; if (*p == 'h') ++p; }
-    else if (*p == 'z' || *p == 't' || *p == 'j' || *p == 'I') { len_mod = 3; ++p; }
+// ---------- __builtin_ms_va_list formatting (shared core in trt_crt_*) ------
+struct ms_va_format_ctx {
+  ms_va_list* ap;
+};
+u64 ms_va_fmt_next_u64(void* user, bool) {
+  return ms_va_arg(*static_cast<ms_va_format_ctx*>(user)->ap, u64);
+}
+u64 ms_va_fmt_next_f64(void* user) {
+  double d = ms_va_arg(*static_cast<ms_va_format_ctx*>(user)->ap, double);
+  u64 bits = 0;
+  memcpy(&bits, &d, sizeof(bits));
+  return bits;
+}
+struct u64_va_format_ctx {
+  const u64* va;
+  size_t ai;
+};
+u64 u64_fmt_next_u64(void* user, bool) {
+  auto* c = static_cast<u64_va_format_ctx*>(user);
+  return c->va ? c->va[c->ai++] : 0;
+}
+u64 u64_fmt_next_f64(void* user) {
+  return u64_fmt_next_u64(user, true);
+}
+const char* host_identity_cstr(void*, u64 ptrv) {
+  return reinterpret_cast<const char*>(static_cast<uintptr_t>(ptrv));
+}
+const u16* host_identity_wstr(void*, u64 ptrv) {
+  return reinterpret_cast<const u16*>(static_cast<uintptr_t>(ptrv));
+}
 
-    char conv = *p;
-    if (!conv) break;
-
-    if (conv == 's' || conv == 'S') {
-      const bool wide = (conv == 'S' || len_mod == 1);
-      if (wide) {
-        const u16* ws = ms_va_arg(ap, const u16*);
-        char tmp[512];
-        if (!ws) snprintf(tmp, sizeof(tmp), "(null)");
-        else u16_to_ascii(ws, tmp, sizeof(tmp));
-        size_t l = strlen(tmp);
-        if (prec >= 0 && (size_t)prec < l) l = (size_t)prec;
-        if (!left && width > (int)l) for (int k = 0; k < width - (int)l; ++k) putc_out(zero ? '0' : ' ');
-        puts_out(tmp, l);
-        if (left && width > (int)l) for (int k = 0; k < width - (int)l; ++k) putc_out(' ');
-      } else {
-        const char* s = ms_va_arg(ap, const char*);
-        if (!s) s = "(null)";
-        size_t l = strlen(s);
-        if (prec >= 0 && (size_t)prec < l) l = (size_t)prec;
-        if (!left && width > (int)l) for (int k = 0; k < width - (int)l; ++k) putc_out(zero ? '0' : ' ');
-        puts_out(s, l);
-        if (left && width > (int)l) for (int k = 0; k < width - (int)l; ++k) putc_out(' ');
-      }
-      continue;
-    }
-    if (conv == 'c' || conv == 'C') {
-      int ch = ms_va_arg(ap, int);
-      putc_out((char)(u8)ch);
-      continue;
-    }
-
-    char tmp[128];
-    if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
-        conv == 'g' || conv == 'G') {
-      spec[si] = conv; spec[si + 1] = 0;
-      double d = ms_va_arg(ap, double);
-      int n = snprintf(tmp, sizeof(tmp), spec, d);
-      if (n > 0) puts_out(tmp, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1);
-    } else if (conv == 'p') {
-      void* vp = ms_va_arg(ap, void*);
-      int n = snprintf(tmp, sizeof(tmp), "%p", vp);
-      if (n > 0) puts_out(tmp, (size_t)n);
-    } else if (conv == 'd' || conv == 'i') {
-      i64 v = (len_mod >= 2) ? ms_va_arg(ap, i64) : (i64)ms_va_arg(ap, i32);
-      if (si + 3 < sizeof(spec)) { spec[si++] = 'l'; spec[si++] = 'l'; spec[si++] = conv; spec[si] = 0; }
-      int n = snprintf(tmp, sizeof(tmp), spec, (long long)v);
-      if (n > 0) puts_out(tmp, (size_t)n);
-    } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
-      u64 v = (len_mod >= 2) ? ms_va_arg(ap, u64) : (u64)(u32)ms_va_arg(ap, u32);
-      if (si + 3 < sizeof(spec)) { spec[si++] = 'l'; spec[si++] = 'l'; spec[si++] = conv; spec[si] = 0; }
-      int n = snprintf(tmp, sizeof(tmp), spec, (unsigned long long)v);
-      if (n > 0) puts_out(tmp, (size_t)n);
-    } else {
-      putc_out(conv);
-    }
-  }
-  if (out && cap > 0) out[(pos < cap) ? pos : (cap - 1)] = 0;
-  return (int)pos;
+int format_ms_vsnprintf(char* out, size_t cap, const char* fmt, ms_va_list* ap) {
+  ms_va_format_ctx ctx{ap};
+  const trt_crt_va_reader rd{
+      &ctx, true, &ms_va_fmt_next_u64, &ms_va_fmt_next_f64,
+      &host_identity_cstr, &host_identity_wstr};
+  return trt_crt_format_va(out, cap, fmt, true, &rd);
 }
 
 // Careful! On Win64 (and Clang __builtin_ms_va_list), va_list passed to
@@ -2058,148 +2113,11 @@ int format_ms_vsnprintf(char* out, size_t cap, const char* fmt, ms_va_list ap) {
 // Reading slots as *(u64*)cur / *(double*)cur matches Win64 va_list 100%!
 int format_ms_va_ptr(char* out, size_t cap, const char* fmt, const u64* va,
                      bool terminate = true) {
-  size_t pos = 0, ai = 0;
-  auto next_u64 = [&]() -> u64 { return va ? va[ai++] : 0; };
-  auto putc_out = [&](char c) {
-    if (out && pos < cap && (!terminate || pos + 1 < cap)) out[pos] = c;
-    ++pos;
-  };
-  const size_t limit = (!terminate || !cap) ? cap : cap - 1;
-  auto puts_out = [&](const char* text, size_t count) {
-    if (out && pos < limit) memcpy(out + pos, text, std::min(count, limit - pos));
-    pos += count;
-  };
-  auto pad_out = [&](int count, char value) {
-    if (count <= 0) return;
-    if (out && pos < limit) memset(out + pos, value, std::min((size_t)count, limit - pos));
-    pos += (size_t)count;
-  };
-  auto format_number = [&](const char* spec, auto value) -> bool {
-    char scratch[128];
-    const int n = snprintf(scratch, sizeof(scratch), spec, value);
-    if (n < 0) return false;
-    const size_t needed = (size_t)n;
-    const size_t copy = out && pos < limit ? std::min(needed, limit - pos) : 0;
-    if (copy >= sizeof(scratch)) {
-      std::unique_ptr<char[]> buffer(new (std::nothrow) char[copy + 1]);
-      if (!buffer || snprintf(buffer.get(), copy + 1, spec, value) != n) return false;
-      puts_out(buffer.get(), needed);
-    } else {
-      puts_out(scratch, needed);
-    }
-    return true;
-  };
-  for (const char* p = fmt; p && *p; ++p) {
-    if (*p != '%') { putc_out(*p); continue; }
-    ++p;
-    if (*p == '%') { putc_out('%'); continue; }
-    char spec[32];
-    size_t si = 0;
-    spec[si++] = '%';
-    bool zero = false, left = false;
-    while ((*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') &&
-           si + 1 < sizeof(spec)) {
-      if (*p == '0') zero = true;
-      if (*p == '-') left = true;
-      spec[si++] = *p++;
-    }
-    int width = -1, prec = -1;
-    if (*p == '*') {
-      width = (int)(i32)next_u64();
-      ++p;
-      if (si + 12 < sizeof(spec)) si += (size_t)snprintf(spec + si, sizeof(spec) - si, "%d", width);
-    } else {
-      while (isdigit((u8)*p) && si + 1 < sizeof(spec)) {
-        if (width < 0) width = 0;
-        if (width > (INT_MAX - (*p - '0')) / 10) return -1;
-        width = width * 10 + (*p - '0');
-        spec[si++] = *p++;
-      }
-    }
-    if (*p == '.') {
-      if (si + 1 < sizeof(spec)) spec[si++] = '.';
-      ++p;
-      if (*p == '*') {
-        prec = (int)(i32)next_u64();
-        ++p;
-        if (si + 12 < sizeof(spec)) si += (size_t)snprintf(spec + si, sizeof(spec) - si, "%d", prec);
-      } else {
-        prec = 0;
-        while (isdigit((u8)*p) && si + 1 < sizeof(spec)) {
-          if (prec > (INT_MAX - (*p - '0')) / 10) return -1;
-          prec = prec * 10 + (*p - '0');
-          spec[si++] = *p++;
-        }
-      }
-    }
-    int len_mod = 0;
-    if (p[0] == 'I' && p[1] == '6' && p[2] == '4') { len_mod = 2; p += 3; }
-    else if (p[0] == 'I' && p[1] == '3' && p[2] == '2') { len_mod = 0; p += 3; }
-    else if (p[0] == 'l' && p[1] == 'l') { len_mod = 2; p += 2; }
-    else if (*p == 'l') { len_mod = 1; ++p; }
-    else if (*p == 'h') { ++p; if (*p == 'h') ++p; }
-    else if (*p == 'z' || *p == 't' || *p == 'j' || *p == 'I') { len_mod = 3; ++p; }
-    char conv = *p;
-    if (!conv) break;
-
-    if (conv == 's' || conv == 'S') {
-      u64 ptrv = next_u64();
-      const bool wide = (conv == 'S' || len_mod == 1);
-      if (wide) {
-        const u16* ws = (const u16*)(uintptr_t)ptrv;
-        char tmp[512];
-        if (!ws) snprintf(tmp, sizeof(tmp), "(null)");
-        else u16_to_ascii(ws, tmp, sizeof(tmp));
-        size_t l = strlen(tmp);
-        if (prec >= 0 && (size_t)prec < l) l = (size_t)prec;
-        if (!left && width > 0 && (size_t)width > l) pad_out(width - (int)l, zero ? '0' : ' ');
-        puts_out(tmp, l);
-        if (left && width > 0 && (size_t)width > l) pad_out(width - (int)l, ' ');
-      } else {
-        const char* s = (const char*)(uintptr_t)ptrv;
-        if (!s) s = "(null)";
-        size_t l = strlen(s);
-        if (prec >= 0 && (size_t)prec < l) l = (size_t)prec;
-        if (!left && width > 0 && (size_t)width > l) pad_out(width - (int)l, zero ? '0' : ' ');
-        puts_out(s, l);
-        if (left && width > 0 && (size_t)width > l) pad_out(width - (int)l, ' ');
-      }
-      continue;
-    }
-    if (conv == 'c' || conv == 'C') {
-      putc_out((char)(u8)next_u64());
-      continue;
-    }
-    if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
-        conv == 'g' || conv == 'G') {
-      u64 bits = next_u64();
-      double d = 0.0;
-      memcpy(&d, &bits, 8);
-      if (si + 1 >= sizeof(spec)) return -1;
-      spec[si] = conv; spec[si + 1] = 0;
-      if (!format_number(spec, d)) return -1;
-    } else if (conv == 'p') {
-      void* vp = (void*)(uintptr_t)next_u64();
-      if (!format_number("%p", vp)) return -1;
-    } else if (conv == 'd' || conv == 'i') {
-      u64 raw = next_u64();
-      i64 v = (len_mod >= 2) ? (i64)raw : (i64)(i32)raw;
-      if (si + 3 >= sizeof(spec)) return -1;
-      spec[si++] = 'l'; spec[si++] = 'l'; spec[si++] = conv; spec[si] = 0;
-      if (!format_number(spec, (long long)v)) return -1;
-    } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
-      u64 raw = next_u64();
-      u64 v = (len_mod >= 2) ? raw : (u64)(u32)raw;
-      if (si + 3 >= sizeof(spec)) return -1;
-      spec[si++] = 'l'; spec[si++] = 'l'; spec[si++] = conv; spec[si] = 0;
-      if (!format_number(spec, (unsigned long long)v)) return -1;
-    } else {
-      putc_out(conv);
-    }
-  }
-  if (out && pos < cap) out[pos] = 0;
-  else if (out && cap && terminate) out[cap - 1] = 0;
-  return pos <= INT_MAX ? (int)pos : -1;
+  u64_va_format_ctx ctx{va, 0};
+  const trt_crt_va_reader rd{
+      &ctx, true, &u64_fmt_next_u64, &u64_fmt_next_f64,
+      &host_identity_cstr, &host_identity_wstr};
+  return trt_crt_format_va(out, cap, fmt, terminate, &rd);
 }
 
 i32 TRT_GUEST_ABI crt__vsnprintf_real(char* buf, u64 cnt, const char* fmt, const u64* va) {
@@ -2231,7 +2149,14 @@ i32 TRT_GUEST_ABI crt_vfprintf(void* gf, const char* fmt, const u64* va) {
   char buf[1024];
   int n = format_ms_va_ptr(buf, sizeof(buf), fmt, va);
   if (n < 0) return n;
-  crt_fwrite(buf, 1, (u64)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1), gf);
+  if (n < (int)sizeof(buf)) {
+    crt_fwrite(buf, 1, (u64)n, gf);
+  } else {
+    std::unique_ptr<char[]> big(new (std::nothrow) char[(size_t)n + 1]);
+    if (!big) return -1;
+    format_ms_va_ptr(big.get(), (size_t)n + 1, fmt, va);
+    crt_fwrite(big.get(), 1, (u64)n, gf);
+  }
   return n;
 }
 
@@ -2239,10 +2164,20 @@ i32 TRT_GUEST_ABI crt_fprintf(void* gf, const char* fmt, ...) {
   char buf[1024];
   ms_va_list ap;
   ms_va_start(ap, fmt);
-  int n = format_ms_vsnprintf(buf, sizeof(buf), fmt, ap);
+  int n = format_ms_vsnprintf(buf, sizeof(buf), fmt, &ap);
   ms_va_end(ap);
-  int put = (n < (int)sizeof(buf)) ? (n < 0 ? 0 : n) : (int)(sizeof(buf) - 1);
-  crt_fwrite(buf, 1, (u64)put, gf);
+  if (n < 0) return n;
+  if (n < (int)sizeof(buf)) {
+    crt_fwrite(buf, 1, (u64)n, gf);
+  } else {
+    std::unique_ptr<char[]> big(new (std::nothrow) char[(size_t)n + 1]);
+    if (!big) return -1;
+    ms_va_list ap2;
+    ms_va_start(ap2, fmt);
+    format_ms_vsnprintf(big.get(), (size_t)n + 1, fmt, &ap2);
+    ms_va_end(ap2);
+    crt_fwrite(big.get(), 1, (u64)n, gf);
+  }
   return n;
 }
 
@@ -2378,14 +2313,14 @@ i32 TRT_GUEST_ABI crt_vsnprintf_alias(char* buf, u64 cnt, const char* fmt, const
 i32 TRT_GUEST_ABI crt_snprintf(char* buf, u64 cnt, const char* fmt, ...) {
   ms_va_list ap;
   ms_va_start(ap, fmt);
-  int n = format_ms_vsnprintf(buf, (size_t)cnt, fmt, ap);
+  int n = format_ms_vsnprintf(buf, (size_t)cnt, fmt, &ap);
   ms_va_end(ap);
   return n;
 }
 i32 TRT_GUEST_ABI crt__snprintf(char* buf, u64 cnt, const char* fmt, ...) {
   ms_va_list ap;
   ms_va_start(ap, fmt);
-  int n = format_ms_vsnprintf(buf, (size_t)cnt, fmt, ap);
+  int n = format_ms_vsnprintf(buf, (size_t)cnt, fmt, &ap);
   ms_va_end(ap);
   return (buf && (size_t)n >= (size_t)cnt) ? -1 : n;
 }
@@ -2394,7 +2329,7 @@ i32 TRT_GUEST_ABI crt__snprintf_s(char* buf, u64 sz, u64 maxcnt, const char* fmt
   size_t lim = (maxcnt == ~(u64)0 || maxcnt + 1 > sz) ? (size_t)sz : (size_t)maxcnt + 1;
   ms_va_list ap;
   ms_va_start(ap, fmt);
-  int n = format_ms_vsnprintf(buf, lim, fmt, ap);
+  int n = format_ms_vsnprintf(buf, lim, fmt, &ap);
   ms_va_end(ap);
   return (n < 0 || ((size_t)n >= lim && maxcnt != ~(u64)0)) ? -1 : n;
 }
@@ -2408,7 +2343,7 @@ i32 TRT_GUEST_ABI crt_vsprintf_s(char* buf, u64 sz, const char* fmt, const u64* 
 i32 TRT_GUEST_ABI crt_sprintf(char* buf, const char* fmt, ...) {
   ms_va_list ap;
   ms_va_start(ap, fmt);
-  int n = format_ms_vsnprintf(buf, buf ? 65536u : 0u, fmt, ap);
+  int n = format_ms_vsnprintf(buf, buf ? 65536u : 0u, fmt, &ap);
   ms_va_end(ap);
   return n;
 }
@@ -2416,7 +2351,7 @@ i32 TRT_GUEST_ABI crt_sprintf_s(char* buf, u64 sz, const char* fmt, ...) {
   if (!buf || sz == 0 || !fmt) return -1;
   ms_va_list ap;
   ms_va_start(ap, fmt);
-  int n = format_ms_vsnprintf(buf, (size_t)sz, fmt, ap);
+  int n = format_ms_vsnprintf(buf, (size_t)sz, fmt, &ap);
   ms_va_end(ap);
   return n;
 }
@@ -2472,151 +2407,28 @@ i32 TRT_GUEST_ABI crt_swprintf_s(u16* buf, u64 sz, const u16* fmt, ...) {
   return n;
 }
 
-int sscanf_impl(const char* str, const char* fmt, ms_va_list ap, bool secure_sizes) {
-  if (!str || !fmt) return -1;
-  const char* s = str;
-  const char* f = fmt;
-  int assigned = 0;
-  while (*f) {
-    if (isspace((u8)*f)) {
-      while (isspace((u8)*f)) ++f;
-      while (isspace((u8)*s)) ++s;
-      continue;
-    }
-    if (*f != '%') {
-      if (*s != *f) return assigned;
-      ++s; ++f;
-      continue;
-    }
-    ++f;
-    if (*f == '%') {
-      if (*s != '%') return assigned;
-      ++s; ++f;
-      continue;
-    }
-    bool suppress = false;
-    if (*f == '*') { suppress = true; ++f; }
-    int width = 0;
-    while (isdigit((u8)*f)) { width = width * 10 + (*f - '0'); ++f; }
-    int len_mod = 0;
-    if (f[0] == 'l' && f[1] == 'l') { len_mod = 2; f += 2; }
-    else if (f[0] == 'I' && f[1] == '6' && f[2] == '4') { len_mod = 2; f += 3; }
-    else if (*f == 'l') { len_mod = 1; ++f; }
-    else if (*f == 'h') { len_mod = 4; ++f; if (*f == 'h') { len_mod = 5; ++f; } }
-    else if (*f == 'z') { len_mod = 2; ++f; }
-    const char conv = *f++;
-    if (!conv) break;
-    if (conv == 'n') {
-      if (!suppress) {
-        void* p = ms_va_arg(ap, void*);
-        if (p) *(int*)p = (int)(s - str);
-      }
-      continue;
-    }
-    if (conv == 'c') {
-      const int cnt = width ? width : 1;
-      char* dst = suppress ? nullptr : ms_va_arg(ap, char*);
-      u64 cap = (!suppress && secure_sizes) ? ms_va_arg(ap, u64) : (u64)cnt;
-      for (int i = 0; i < cnt; ++i) {
-        if (!*s) return assigned ? assigned : -1;
-        if (dst && (u64)i < cap) dst[i] = *s;
-        ++s;
-      }
-      if (!suppress) ++assigned;
-      continue;
-    }
-    while (isspace((u8)*s)) ++s;
-    if (!*s) return assigned ? assigned : -1;
-    if (conv == 's') {
-      char* dst = suppress ? nullptr : ms_va_arg(ap, char*);
-      u64 cap = (!suppress && secure_sizes) ? ms_va_arg(ap, u64) : 65536u;
-      if (cap == 0) return assigned;
-      u64 n = 0;
-      while (*s && !isspace((u8)*s) && (!width || (int)n < width)) {
-        if (dst && n + 1 < cap) dst[n] = *s;
-        ++n; ++s;
-      }
-      if (n == 0) return assigned;
-      if (dst) dst[n < cap ? n : cap - 1] = 0;
-      if (!suppress) ++assigned;
-    } else if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
-      char tmp[128];
-      int n = 0;
-      const char* start = s;
-      if ((conv == 'd' || conv == 'i') && (*s == '-' || *s == '+') && (!width || n < width)) {
-        tmp[n++] = *s++;
-      }
-      while (*s && n < 126 && (!width || n < width)) {
-        bool ok = false;
-        if (conv == 'x' || conv == 'X') ok = isxdigit((u8)*s) || ((n <= 2) && (*s == 'x' || *s == 'X'));
-        else if (conv == 'o') ok = (*s >= '0' && *s <= '7');
-        else if (conv == 'i') ok = isxdigit((u8)*s) || *s == 'x' || *s == 'X';
-        else ok = isdigit((u8)*s) != 0;
-        if (!ok) break;
-        tmp[n++] = *s++;
-      }
-      tmp[n] = 0;
-      char* endp = nullptr;
-      const int base = (conv == 'x' || conv == 'X') ? 16 : (conv == 'o' ? 8 : (conv == 'i' ? 0 : 10));
-      if (conv == 'd' || conv == 'i') {
-        long long v = strtoll(tmp, &endp, base);
-        if (!endp || endp == tmp) { s = start; return assigned; }
-        s = start + (endp - tmp);
-        if (!suppress) {
-          void* p = ms_va_arg(ap, void*);
-          if (len_mod == 2) *(i64*)p = (i64)v;
-          else if (len_mod == 4) *(i16*)p = (i16)v;
-          else if (len_mod == 5) *(signed char*)p = (signed char)v;
-          else *(i32*)p = (i32)v;
-          ++assigned;
-        }
-      } else {
-        unsigned long long v = strtoull(tmp, &endp, base);
-        if (!endp || endp == tmp) { s = start; return assigned; }
-        s = start + (endp - tmp);
-        if (!suppress) {
-          void* p = ms_va_arg(ap, void*);
-          if (len_mod == 2) *(u64*)p = (u64)v;
-          else if (len_mod == 4) *(u16*)p = (u16)v;
-          else if (len_mod == 5) *(u8*)p = (u8)v;
-          else *(u32*)p = (u32)v;
-          ++assigned;
-        }
-      }
-    } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
-      char tmp[128];
-      int n = 0;
-      const char* start = s;
-      while (*s && !isspace((u8)*s) && n < 126 && (!width || n < width)) tmp[n++] = *s++;
-      tmp[n] = 0;
-      char* endp = nullptr;
-      double d = strtod(tmp, &endp);
-      if (!endp || endp == tmp) { s = start; return assigned; }
-      s = start + (endp - tmp);
-      if (!suppress) {
-        void* p = ms_va_arg(ap, void*);
-        if (len_mod == 1) *(double*)p = d;
-        else *(float*)p = (float)d;
-        ++assigned;
-      }
-    } else {
-      return assigned;
-    }
-  }
-  return assigned;
+void* ms_va_scan_next_out(void* user, size_t /*min_bytes*/, u64* cap_out, bool need_cap) {
+  auto* ctx = static_cast<ms_va_format_ctx*>(user);
+  void* ptr = ms_va_arg(*ctx->ap, void*);
+  if (need_cap && cap_out) *cap_out = ms_va_arg(*ctx->ap, u64);
+  return ptr;
 }
 
 i32 TRT_GUEST_ABI crt_sscanf(const char* str, const char* fmt, ...) {
   ms_va_list ap;
   ms_va_start(ap, fmt);
-  int r = sscanf_impl(str, fmt, ap, false);
+  ms_va_format_ctx ctx{&ap};
+  const trt_crt_scan_reader rd{&ctx, &ms_va_scan_next_out};
+  int r = trt_crt_sscanf_va(str, fmt, false, &rd);
   ms_va_end(ap);
   return r;
 }
 i32 TRT_GUEST_ABI crt_sscanf_s(const char* str, const char* fmt, ...) {
   ms_va_list ap;
   ms_va_start(ap, fmt);
-  int r = sscanf_impl(str, fmt, ap, true);
+  ms_va_format_ctx ctx{&ap};
+  const trt_crt_scan_reader rd{&ctx, &ms_va_scan_next_out};
+  int r = trt_crt_sscanf_va(str, fmt, true, &rd);
   ms_va_end(ap);
   return r;
 }
@@ -2961,6 +2773,32 @@ i32 TRT_GUEST_ABI crt_fwprintf(void* gf, const u16* wfmt, ...) {
 
 const trt_named_fn k_msvcrt_fns[] = {
     // CRT globals (data pointers)
+    {"abs", (void*)&crt_abs},
+    {"labs", (void*)&crt_labs},
+    {"_ftol", (void*)&crt__ftol},
+    {"_filelength", (void*)&crt__filelength},
+    {"_setmode", (void*)&crt__setmode},
+    {"_localtime64", (void*)&crt__localtime64},
+    {"__sys_nerr", (void*)&crt___sys_nerr},
+    {"_encoded_null", (void*)&crt__encoded_null},
+    {"__p__fmode", (void*)&crt___p__fmode},
+    {"__p__commode", (void*)&crt___p__commode},
+    {"__p___initenv", (void*)&crt___p___initenv},
+    {"__p__environ", (void*)&crt___p__environ},
+    {"__p___argv", (void*)&crt___p___argv},
+    {"__p__acmdln", (void*)&crt___p__acmdln},
+    {"__p___argc", (void*)&crt___p___argc},
+    {"__p__timezone", (void*)&crt___p__timezone},
+    {"__p__tzname", (void*)&crt___p__tzname},
+    {"__dllonexit", (void*)&crt___dllonexit},
+    {"_open", (void*)&crt__open},
+    {"fgetc", (void*)&crt_fgetc},
+    {"_adjust_fdiv", (void*)&g_msvcrt_adjust_fdiv},
+    {"_environ", (void*)&g_msvcrt_environ},
+    {"__CppXcptFilter", (void*)&crt___CppXcptFilter},
+    {"__C_specific_handler", (void*)&trt_crt_C_specific_handler},
+    {"??1type_info@@UAE@XZ", (void*)&crt__type_info_dtor},
+    {"?_type_info_dtor_internal_method@type_info@@QEAAXXZ", (void*)&crt__type_info_dtor},
     {"__initenv",          (void*)&g_msvcrt_initenv},
     {"_commode",           (void*)&g_msvcrt_commode},
     {"_fmode",             (void*)&g_msvcrt_fmode},
@@ -3317,6 +3155,52 @@ extern "C" int trt_bridge_register_msvcrt(void) {
   // Keep the allocator family together. Do not alias FILE, object layout,
   // C++ exception or exported data symbols to a different CRT generation.
   static const trt_named_fn k_vc10_fns[] = {
+    {"__iob_func", (void*)&crt___iob_func},
+    {"_amsg_exit", (void*)&crt__amsg_exit},
+    {"_chmod", (void*)&crt__chmod},
+    {"_fdopen", (void*)&crt__fdopen},
+    {"_fileno", (void*)&crt__fileno},
+    {"_fstat64", (void*)&crt__fstat64},
+    {"_get_osfhandle", (void*)&crt__get_osfhandle},
+    {"_gmtime64", (void*)&crt__gmtime64},
+    {"_lseeki64", (void*)&crt__lseeki64},
+    {"_read", (void*)&crt__read},
+    {"_strdup", (void*)&crt__strdup},
+    {"_stricmp", (void*)&crt__stricmp},
+    {"_strnicmp", (void*)&crt__strnicmp},
+    {"_strtoi64", (void*)&crt__strtoi64},
+    {"_time64", (void*)&crt__time64},
+    {"_timezone", (void*)&g_msvcrt_timezone},
+    {"fflush", (void*)&crt_fflush},
+    {"fgets", (void*)&crt_fgets},
+    {"fprintf", (void*)&crt_fprintf},
+    {"fputc", (void*)&crt_fputc},
+    {"fputs", (void*)&crt_fputs},
+    {"isalpha", (void*)&crt_isalpha},
+    {"isdigit", (void*)&crt_isdigit},
+    {"isgraph", (void*)&crt_isgraph},
+    {"islower", (void*)&crt_islower},
+    {"isprint", (void*)&crt_isprint},
+    {"isspace", (void*)&crt_isspace},
+    {"isupper", (void*)&crt_isupper},
+    {"isxdigit", (void*)&crt_isxdigit},
+    {"sscanf", (void*)&crt_sscanf},
+    {"strerror", (void*)&crt_strerror},
+    {"strncat", (void*)&crt_strncat},
+    {"strncmp", (void*)&crt_strncmp},
+    {"strrchr", (void*)&crt_strrchr},
+    {"strtol", (void*)&crt_strtol},
+    {"tolower", (void*)&crt_tolower},
+    {"?_type_info_dtor_internal_method@type_info@@QEAAXXZ", (void*)&crt__type_info_dtor},
+    {"__C_specific_handler", (void*)&trt_crt_C_specific_handler},
+    {"__CppXcptFilter", (void*)&crt___CppXcptFilter},
+    {"__dllonexit", (void*)&crt___dllonexit},
+    {"__sys_nerr", (void*)&crt___sys_nerr},
+    {"_encoded_null", (void*)&crt__encoded_null},
+    {"_environ", (void*)&g_msvcrt_environ},
+    {"_open", (void*)&crt__open},
+    {"_setmode", (void*)&crt__setmode},
+    {"fgetc", (void*)&crt_fgetc},
       {"malloc", (void*)&crt_malloc}, {"_malloc_crt", (void*)&crt_malloc},
       {"calloc", (void*)&crt_calloc}, {"realloc", (void*)&crt_realloc},
       {"free", (void*)&crt_free},
@@ -3337,6 +3221,52 @@ extern "C" int trt_bridge_register_msvcrt(void) {
   };
   trt_module_register("msvcr100.dll", TRT_ROUTE_BUILTIN, k_vc10_fns,
                       (int)(sizeof(k_vc10_fns) / sizeof(k_vc10_fns[0])));
+  // Wine forwarder pattern: msvcr80.dll forwards to the one msvcrt core.
+  static const trt_named_fn k_vc80_fns[] = {
+    {"__iob_func", (void*)&crt___iob_func},
+    {"_fileno", (void*)&crt__fileno},
+    {"_mkdir", (void*)&crt__mkdir},
+    {"_snprintf", (void*)&crt__snprintf},
+    {"_strtoui64", (void*)&crt__strtoui64},
+    {"_time64", (void*)&crt__time64},
+    {"_vsnprintf", (void*)&crt__vsnprintf_real},
+    {"atoi", (void*)&crt_atoi},
+    {"clock", (void*)&crt_clock},
+    {"feof", (void*)&crt_feof},
+    {"fflush", (void*)&crt_fflush},
+    {"fprintf", (void*)&crt_fprintf},
+    {"localeconv", (void*)&crt_localeconv},
+    {"memchr", (void*)&crt_memchr},
+    {"rand", (void*)&crt_rand},
+    {"srand", (void*)&crt_srand},
+    {"strcspn", (void*)&crt_strcspn},
+    {"vfprintf", (void*)&crt_vfprintf},
+    {"vsprintf", (void*)&crt_vsprintf},
+    {"_filelength", (void*)&crt__filelength},
+    {"_localtime64", (void*)&crt__localtime64},
+    {"abs", (void*)&crt_abs},
+    {"labs", (void*)&crt_labs},
+  };
+  trt_module_register("msvcr80.dll", TRT_ROUTE_BUILTIN, k_vc80_fns,
+                      (int)(sizeof(k_vc80_fns) / sizeof(k_vc80_fns[0])));
+  // Wine forwarder pattern: msvcr120.dll forwards to the one msvcrt core.
+  static const trt_named_fn k_vc12_fns[] = {
+    {"_amsg_exit", (void*)&crt__amsg_exit},
+    {"_errno", (void*)&crt__errno},
+    {"atof", (void*)&crt_atof},
+    {"floor", (void*)&crt_floor},
+    {"ldexp", (void*)&crt_ldexp},
+    {"memchr", (void*)&crt_memchr},
+    {"rand", (void*)&crt_rand},
+    {"srand", (void*)&crt_srand},
+    {"toupper", (void*)&crt_toupper},
+    {"??1type_info@@UAE@XZ", (void*)&crt__type_info_dtor},
+    {"?_type_info_dtor_internal_method@type_info@@QEAAXXZ", (void*)&crt__type_info_dtor},
+    {"__CppXcptFilter", (void*)&crt___CppXcptFilter},
+    {"__dllonexit", (void*)&crt___dllonexit},
+  };
+  trt_module_register("msvcr120.dll", TRT_ROUTE_BUILTIN, k_vc12_fns,
+                      (int)(sizeof(k_vc12_fns) / sizeof(k_vc12_fns[0])));
   return 0;
 }
 
@@ -3370,6 +3300,13 @@ static int TRT_GUEST_ABI crt___C_specific_handler(void* rec, void* frame,
                                                   void* ctx, void* disp) {
   (void)rec; (void)frame; (void)ctx; (void)disp;
   return 0;  // ExceptionContinueSearch
+}
+// Shared CRT core wrapper (see trt_crt_core.inc): delegates to the bridge's
+// existing handler. Defined here — right after the handler — because a
+// forward declaration above the #include created a duplicate overload.
+extern "C" i32 TRT_GUEST_ABI trt_crt_C_specific_handler(void* rec, void* frame,
+                                                        void* ctx, void* disp) {
+  return crt___C_specific_handler(rec, frame, ctx, disp);
 }
 
 static void TRT_GUEST_ABI crt___std_terminate(void) {
