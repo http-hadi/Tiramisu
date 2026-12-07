@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <direct.h>
@@ -27,6 +28,11 @@ host_settings g_live;
 std::string g_needs_ini;
 std::string g_profile_ini;
 std::string g_env_ini;
+std::string g_active_game_dir;
+std::string g_active_user_profile_dir;
+bool g_needs_tfx_fg_enabled = false;
+int g_needs_tfx_fg_depth_code = 2;  // 0=unknown, 1=depth, 2=flow-only
+std::string g_needs_tfx_fg_reason;
 // <LocalState>\cache\shaders, resolved in settings_load(). Read by the bridge
 // through trt_settings_shader_cache_dir() so a translation done in one launch
 // is a hit in the next.
@@ -50,6 +56,25 @@ int tfx_mode_code(const std::string& mode) {
   if (mode == "integer") return 2;
   if (mode == "rcas") return 3;
   return 0;  // auto
+}
+
+int tfx_frame_gen_code(const std::string& mode) {
+  if (mode == "auto") return 1;
+  if (mode == "on") return 2;
+  return 0;  // off (default)
+}
+
+bool normalize_tfx_frame_gen(std::string_view val, std::string& out) {
+  if (val == "off" || val == "0" || val == "false") { out = "off"; return true; }
+  if (val == "auto" || val == "adaptive") { out = "auto"; return true; }
+  if (val == "on" || val == "1" || val == "true") { out = "on"; return true; }
+  return false;
+}
+
+int tfx_depth_code(const std::string& depth) {
+  if (depth == "depth" || depth == "available") return 1;
+  if (depth == "flow-only" || depth == "flow_only") return 2;
+  return 0;
 }
 
 // One list drives both dashboard reads and writes, so a visible setting
@@ -100,6 +125,7 @@ constexpr dashboard_setting<int> dashboard_numbers[] = {
 constexpr dashboard_setting<std::string> dashboard_text[] = {
     {"default_input", &host_settings::default_input},
     {"tfx_mode", &host_settings::tfx_mode},
+    {"tfx_frame_gen", &host_settings::tfx_frame_gen},
     {"network_games_root", &host_settings::network_games_root},
     {"update_feed_url", &host_settings::update_feed_url},
     {"needs_feed_url", &host_settings::needs_feed_url},
@@ -390,6 +416,7 @@ std::string host_settings::to_ini() const {
            audio_buffer_ms, input_deadzone, texture_quality);
   s += buf;
   s += tfx_upscale ? "tfx_upscale=1\n" : "tfx_upscale=0\n";
+  s += "tfx_frame_gen=" + tfx_frame_gen + "\n";
   if (tfx_disable_depth) s += "tfx_disable_depth=1\n";
   if (tfx_disable_hud) s += "tfx_disable_hud=1\n";
   if (tfx_disable_camera) s += "tfx_disable_camera=1\n";
@@ -518,6 +545,10 @@ int host_settings::apply_ini(const std::string& text) {
       tfx_disable_hud = (val == "1" || val == "true");
     } else if (key == "tfx_disable_camera") {
       tfx_disable_camera = (val == "1" || val == "true");
+    } else if (key == "tfx_frame_gen") {
+      std::string norm;
+      if (!normalize_tfx_frame_gen(val, norm)) continue;
+      tfx_frame_gen = norm;
     } else if (key == "mod_profile") {
       mod_profile = val.size() > 256 ? val.substr(0, 256) : val;
     } else if (key == "mod_path") {
@@ -569,6 +600,7 @@ static std::string settings_environment_ini() {
       "tfx_upscale",    "tfx_mode",           "tfx_internal_width",
       "tfx_internal_height", "tfx_sharpness",
       "tfx_disable_depth", "tfx_disable_hud", "tfx_disable_camera",
+      "tfx_frame_gen",
       "mod_profile",    "mod_path",           "mods_enabled",
       "theme_preset",   "bg_style",           "bg_brightness",
       "bg_motion", "startup_animation"};
@@ -624,6 +656,11 @@ int settings_apply_env() {
 
 void settings_clear_profile() {
   std::lock_guard<std::mutex> lock(g_mu);
+  g_active_game_dir.clear();
+  g_active_user_profile_dir.clear();
+  g_needs_tfx_fg_enabled = false;
+  g_needs_tfx_fg_depth_code = 2;
+  g_needs_tfx_fg_reason.clear();
   if (g_profile_ini.empty() && g_needs_ini.empty()) return;
   g_needs_ini.clear();
   g_profile_ini.clear();
@@ -631,7 +668,9 @@ void settings_clear_profile() {
 }
 
 void settings_set_game_needs_tfx(bool upscale, const std::string& mode,
-                                 int internal_width, int internal_height) {
+                                 int internal_width, int internal_height,
+                                 bool fg_enabled, const std::string& fg_depth,
+                                 const std::string& fg_reason) {
   std::string ini;
   if (upscale) ini += "tfx_upscale=1\n";
   if (mode == "fsr1" || mode == "integer" || mode == "rcas") {
@@ -643,6 +682,9 @@ void settings_set_game_needs_tfx(bool upscale, const std::string& mode,
   }
   std::lock_guard<std::mutex> lock(g_mu);
   g_needs_ini = std::move(ini);
+  g_needs_tfx_fg_enabled = fg_enabled;
+  g_needs_tfx_fg_depth_code = tfx_depth_code(fg_depth);
+  g_needs_tfx_fg_reason = fg_reason;
   rebuild_live_settings();
 }
 
@@ -957,7 +999,8 @@ static uint32_t settings_read_appid(const std::string& game_dir) {
   return static_cast<uint32_t>(aid);
 }
 
-int settings_load_profile(const std::string& game_dir, const std::string& user_profile_dir) {
+static std::string compose_profile_ini(const std::string& game_dir,
+                                       const std::string& user_profile_dir) {
   uint32_t app_id = 0;
   std::string folder_name;
   if (!game_dir.empty()) {
@@ -995,11 +1038,145 @@ int settings_load_profile(const std::string& game_dir, const std::string& user_p
       if (profile.back() != '\n') profile += '\n';
     }
   }
+  return profile;
+}
+
+int settings_load_profile(const std::string& game_dir, const std::string& user_profile_dir) {
+  std::string profile = compose_profile_ini(game_dir, user_profile_dir);
 
   std::lock_guard<std::mutex> lock(g_mu);
+  g_active_game_dir = game_dir;
+  g_active_user_profile_dir = user_profile_dir;
   g_profile_ini = std::move(profile);
   g_env_ini = settings_environment_ini();
   return rebuild_live_settings();
+}
+
+void settings_reload_if_active_profile(const std::string& game_dir,
+                                       const std::string& user_profile_dir) {
+  std::string active_game, active_user;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if ((!user_profile_dir.empty() && user_profile_dir == g_active_user_profile_dir) ||
+        (!game_dir.empty() && game_dir == g_active_game_dir)) {
+      active_game = g_active_game_dir;
+      active_user = g_active_user_profile_dir;
+    } else {
+      return;
+    }
+  }
+  std::string reloaded = compose_profile_ini(active_game, active_user);
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (active_game == g_active_game_dir && active_user == g_active_user_profile_dir) {
+    g_profile_ini = std::move(reloaded);
+    g_env_ini = settings_environment_ini();
+    rebuild_live_settings();
+  }
+}
+
+host_settings settings_get_for_game(const std::string& game_dir,
+                                    const std::string& user_profile_dir) {
+  const std::string profile = compose_profile_ini(game_dir, user_profile_dir);
+  std::lock_guard<std::mutex> lock(g_mu);
+  host_settings s = g_base;
+  if ((!user_profile_dir.empty() && user_profile_dir == g_active_user_profile_dir) ||
+      (!game_dir.empty() && game_dir == g_active_game_dir)) {
+    s.apply_ini(g_needs_ini);
+  }
+  s.apply_ini(profile);
+  s.apply_ini(g_env_ini);
+  return s;
+}
+
+bool settings_apply_game_dashboard(std::string_view input,
+                                   const std::string& game_dir,
+                                   const std::string& user_profile_dir) {
+  if (user_profile_dir.empty()) return false;
+  host_settings updated = settings_get_for_game(game_dir, user_profile_dir);
+  if (!apply_dashboard_settings(input, updated)) return false;
+
+  // Extract explicit keys from the JSON payload so per-game INI captures
+  // overrides cleanly (including forcing a setting off when global is auto/on).
+  std::vector<std::string> requested_keys;
+  {
+    std::string_view cur = input;
+    if (take_json(cur, '{') && !take_json(cur, '}')) {
+      do {
+        std::string key;
+        if (!read_json_string(cur, key) || !take_json(cur, ':')) break;
+        requested_keys.push_back(key);
+        skip_json_space(cur);
+        if (!cur.empty() && cur.front() == '"') {
+          std::string tmp;
+          if (!read_json_string(cur, tmp)) break;
+        } else {
+          const auto tok = cur.substr(0, cur.find_first_of(" \t\r\n,}"));
+          cur.remove_prefix(tok.size());
+        }
+      } while (take_json(cur, ','));
+    }
+  }
+  if (requested_keys.empty()) return true;
+
+  host_settings validated;
+  validated.apply_ini(updated.to_ini());
+  const std::string existing = settings_read_user_profile(user_profile_dir);
+  std::vector<std::string> lines;
+  {
+    size_t pos = 0;
+    while (pos < existing.size()) {
+      size_t eol = existing.find('\n', pos);
+      if (eol == std::string::npos) eol = existing.size();
+      lines.push_back(existing.substr(pos, eol - pos));
+      pos = eol + 1;
+    }
+  }
+
+  auto format_key_value = [&](const std::string& key, std::string& out_val) -> bool {
+    for (const auto& e : dashboard_flags) {
+      if (key == e.key) { out_val = (validated.*e.member) ? "1" : "0"; return true; }
+    }
+    for (const auto& e : dashboard_numbers) {
+      if (key == e.key) { out_val = std::to_string(validated.*e.member); return true; }
+    }
+    for (const auto& e : dashboard_text) {
+      if (key == e.key) {
+        if (!valid_ini_text(validated.*e.member)) return false;
+        out_val = validated.*e.member;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const auto& key : requested_keys) {
+    std::string val;
+    if (!format_key_value(key, val)) continue;
+    bool replaced = false;
+    for (auto& ln : lines) {
+      std::string t = trim(ln);
+      if (t.empty() || t[0] == '#' || t[0] == ';') continue;
+      const size_t eq = t.find('=');
+      if (eq == std::string::npos) continue;
+      if (trim(t.substr(0, eq)) == key) {
+        ln = key + "=" + val;
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) lines.push_back(key + "=" + val);
+  }
+
+  std::string out_ini;
+  for (const auto& ln : lines) {
+    if (!ln.empty()) {
+      out_ini += ln;
+      out_ini += '\n';
+    }
+  }
+  if (!settings_write_user_profile(user_profile_dir, out_ini)) return false;
+  settings_reload_if_active_profile(game_dir, user_profile_dir);
+  return true;
 }
 
 int settings_write_profile_stub(const std::string& dir,
@@ -1031,6 +1208,7 @@ int settings_write_profile_stub(const std::string& dir,
     text += "# resolution_scale=100\n";
     text += "# frame_rate_cap=60\n";
     text += "# tfx_upscale=0\n";
+    text += "# tfx_frame_gen=off\n";
     text += "# tfx_mode=auto\n";
     text += "# tfx_internal_width=1280\n";
     text += "# tfx_internal_height=720\n";
@@ -1074,6 +1252,11 @@ bool apply_dashboard_settings(std::string_view input, host_settings& settings) {
       if (input.front() == '"') {
         std::string text;
         if (!read_json_string(input, text)) return false;
+        if (key == "tfx_frame_gen") {
+          std::string norm;
+          if (!normalize_tfx_frame_gen(text, norm)) return false;
+          text = norm;
+        }
         if (assign_dashboard_value(updated, key, text, dashboard_text) &&
             !valid_ini_text(text)) return false;
         if (key == "theme_preset") {
@@ -1197,6 +1380,11 @@ std::string trt_settings_tfx_mode() {
   return g_live.tfx_mode;
 }
 
+std::string trt_settings_tfx_frame_gen() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_frame_gen;
+}
+
 int trt_settings_tfx_internal_width() {
   std::lock_guard<std::mutex> lk(g_mu);
   return g_live.tfx_internal_width;
@@ -1250,6 +1438,28 @@ extern "C" int trt_settings_tfx_disable_hud_int() {
 extern "C" int trt_settings_tfx_disable_camera_int() {
   std::lock_guard<std::mutex> lk(g_mu);
   return g_live.tfx_disable_camera ? 1 : 0;
+}
+
+extern "C" int trt_settings_tfx_frame_gen_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return tfx_frame_gen_code(g_live.tfx_frame_gen);
+}
+
+extern "C" int trt_settings_tfx_profile_fg_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_needs_tfx_fg_enabled ? 1 : 0;
+}
+
+extern "C" int trt_settings_tfx_profile_depth_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_needs_tfx_fg_depth_code;
+}
+
+extern "C" const char* trt_settings_tfx_profile_reason_str() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  static thread_local std::string buf;
+  buf = g_needs_tfx_fg_reason;
+  return buf.c_str();
 }
 
 extern "C" int trt_settings_frame_rate_cap_int() {

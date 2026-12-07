@@ -36,6 +36,9 @@ struct live_row {
   std::string tfx_mode;
   uint32_t tfx_internal_width = 0;
   uint32_t tfx_internal_height = 0;
+  bool tfx_fg_enabled = false;
+  std::string tfx_fg_depth;
+  std::string tfx_fg_reason;
 };
 
 std::string g_cache_path;
@@ -96,7 +99,9 @@ bool parse_row(longan::detail::json_cursor& json, live_row& row) {
   static constexpr field strings[] = {
       {"game", &live_row::name}, {"engine_detail", &live_row::engine_detail},
       {"scripting", &live_row::scripting}, {"notes", &live_row::notes},
-      {"tfx_mode", &live_row::tfx_mode}};
+      {"tfx_mode", &live_row::tfx_mode},
+      {"tfx_fg_depth", &live_row::tfx_fg_depth},
+      {"tfx_fg_reason", &live_row::tfx_fg_reason}};
   static constexpr field arrays[] = {
       {"runtimes", &live_row::runtimes}, {"shims", &live_row::shims},
       {"sources", &live_row::sources}, {"aliases", &live_row::aliases},
@@ -127,6 +132,8 @@ bool parse_row(longan::detail::json_cursor& json, live_row& row) {
       if (!parse_uint32(json, row.appid)) return false;
     } else if (key == "tfx_upscale") {
       if (!json.read_bool(&row.tfx_upscale)) return false;
+    } else if (key == "tfx_fg_enabled") {
+      if (!json.read_bool(&row.tfx_fg_enabled)) return false;
     } else if (key == "tfx_internal_width") {
       if (!parse_uint32(json, row.tfx_internal_width) ||
           row.tfx_internal_width > 3840u) return false;
@@ -145,6 +152,10 @@ bool parse_row(longan::detail::json_cursor& json, live_row& row) {
   } while (json.consume(','));
   if (!row.tfx_mode.empty() && row.tfx_mode != "auto" && row.tfx_mode != "fsr1" &&
       row.tfx_mode != "integer" && row.tfx_mode != "rcas") {
+    return false;
+  }
+  if (!row.tfx_fg_depth.empty() && row.tfx_fg_depth != "depth" &&
+      row.tfx_fg_depth != "flow-only" && row.tfx_fg_depth != "unknown") {
     return false;
   }
   row.key = live_norm(row.name.c_str());
@@ -282,5 +293,8 @@ bool trt_needs_live_lookup(uint32_t appid, const char* game_name,
   out->tfx_mode = hit->tfx_mode.empty() ? "auto" : hit->tfx_mode.c_str();
   out->tfx_internal_width = hit->tfx_internal_width;
   out->tfx_internal_height = hit->tfx_internal_height;
+  out->tfx_fg_enabled = hit->tfx_fg_enabled;
+  out->tfx_fg_depth = hit->tfx_fg_depth.empty() ? "flow-only" : hit->tfx_fg_depth.c_str();
+  out->tfx_fg_reason = hit->tfx_fg_reason.c_str();
   return true;
 }

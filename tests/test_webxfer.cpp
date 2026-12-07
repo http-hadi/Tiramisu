@@ -1114,6 +1114,46 @@ int main() {
     http_req(port, "DELETE", "/api/mods/DemoModGame/UsbPack", "");
   }
 
+  // Phase 3: Global & per-game live TFX Frame Generation toggle (/api/settings?game=...)
+  {
+    const std::string fg_dir = root + "/games/FGToggleGame";
+    std::string mk = "mkdir -p '" + fg_dir + "'";
+    (void)system(mk.c_str());
+    {
+      FILE* gf = fopen((fg_dir + "/FGToggleGame.exe").c_str(), "wb");
+      if (gf) {
+        const char stub[4] = {'M', 'Z', 0, 0};
+        fwrite(stub, 1, sizeof(stub), gf);
+        fclose(gf);
+      }
+    }
+
+    // Reset global default to off and verify GET /api/settings reports tfx_frame_gen=off
+    std::string p_off = http_req(port, "POST", "/api/settings", "{\"tfx_frame_gen\":\"off\"}");
+    std::string g_def = http_req(port, "GET", "/api/settings", "");
+    CHECK(p_off.find("200 OK") != std::string::npos &&
+              g_def.find("\"tfx_frame_gen\":\"off\"") != std::string::npos,
+          "GET /api/settings reports tfx_frame_gen=off by default");
+
+    // Per-game POST /api/settings?game=FGToggleGame forces FG ON without altering global
+    std::string p_game_on = http_req(
+        port, "POST", "/api/settings?game=FGToggleGame", "{\"tfx_frame_gen\":\"on\"}");
+    std::string g_game_on = http_req(port, "GET", "/api/settings?game=FGToggleGame", "");
+    std::string g_glob_still_off = http_req(port, "GET", "/api/settings", "");
+    CHECK(p_game_on.find("200 OK") != std::string::npos &&
+              g_game_on.find("\"tfx_frame_gen\":\"on\"") != std::string::npos &&
+              g_glob_still_off.find("\"tfx_frame_gen\":\"off\"") != std::string::npos,
+          "POST /api/settings?game=... forces FG on per game while global stays off");
+
+    // Per-game POST can also force OFF cleanly
+    std::string p_game_off = http_req(
+        port, "POST", "/api/settings?game=FGToggleGame", "{\"tfx_frame_gen\":\"off\"}");
+    std::string g_game_off = http_req(port, "GET", "/api/settings?game=FGToggleGame", "");
+    CHECK(p_game_off.find("200 OK") != std::string::npos &&
+              g_game_off.find("\"tfx_frame_gen\":\"off\"") != std::string::npos,
+          "POST /api/settings?game=... forces FG off per game");
+  }
+
   longan::webxfer_shutdown();
   std::string cmd = "rm -rf " + root;
   (void)system(cmd.c_str());

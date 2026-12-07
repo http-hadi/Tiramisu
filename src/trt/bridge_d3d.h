@@ -97,6 +97,21 @@ typedef struct trt_tfx_stats {
   float camera_inlier_ratio;
   u32 camera_samples;
   char camera_reason[48];
+  // Phase 3 pacing, adaptive governor & per-game profile telemetry
+  u32 fg_adaptive_disabled;
+  u32 fg_disable_count;
+  u32 fg_reenable_count;
+  u32 fg_override_mode;      // trt_tfx_fg_override_mode
+  u32 profile_fg_enabled;
+  u32 profile_fg_depth_mode; // trt_tfx_fg_depth_mode
+  float last_headroom_ms;
+  float last_fg_cost_ms;
+  float last_guest_frame_ms;
+  float pacing_jitter_max_ms;
+  float pacing_jitter_avg_ms;
+  u64 pacing_samples;
+  char fg_adaptive_reason[48];
+  char profile_fg_reason[96];
 } trt_tfx_stats;
 
 typedef struct trt_tfx_settings {
@@ -109,6 +124,7 @@ typedef struct trt_tfx_settings {
   int disable_depth;
   int disable_hud;
   int disable_camera;
+  int fg_override;      // trt_tfx_fg_override_mode (0=inherit, 1=off, 2=auto, 3=on)
 } trt_tfx_settings;
 
 typedef struct trt_tfx_camera_result {
@@ -162,6 +178,10 @@ typedef struct trt_gpu_hooks {
   // TFX Phase 2: optional pre-HUD scene snapshot hook triggered by context proxy
   // right before the first late fullscreen-viewport alpha-blended UI quad draw.
   void (TRT_GUEST_ABI *capture_tfx_pre_hud)(void);
+  // TFX Phase 3: optional waitable-swapchain display slot wait (returns 0 on
+  // waitable signal, 1 on timeout/unavailable, <0 on failure). Null in offline
+  // tests and when waitable swapchain is inactive.
+  int (TRT_GUEST_ABI *wait_tfx_present_slot)(u32 timeout_ms);
 } trt_gpu_hooks;
 
 void trt_gpu_set_hooks(const trt_gpu_hooks* hooks);
@@ -211,7 +231,11 @@ void trt_gpu_get_render_stats(trt_gpu_render_stats* stats);
 void trt_gpu_set_tfx_config(const trt_tfx_settings* cfg);
 void trt_gpu_get_tfx_config(trt_tfx_settings* out);
 int trt_gpu_tfx_is_enabled(void);
+int trt_gpu_tfx_fg_is_active(void);
 void trt_gpu_set_tfx_allocated_bytes(u64 bytes);
+void trt_gpu_report_tfx_timing(float fg_gpu_ms, float guest_gpu_ms);
+void trt_gpu_set_tfx_forced_headroom(int active, float headroom_ms);
+void trt_gpu_set_tfx_adaptive_cooldown_ms(u32 cooldown_ms);
 void trt_gpu_get_tfx_stats(trt_tfx_stats* stats);
 void trt_gpu_derive_tfx_camera_from_of(
     const u32* of_packed, u32 of_w, u32 of_h, u32 img_w, u32 img_h,

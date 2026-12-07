@@ -151,6 +151,7 @@ struct ui_setting {
 
 int32_t ui_init(unsigned width, unsigned height, void* d2d_factory_v,
              void* dwrite_factory_v, void* d2d_device_v, void* swapchain_v);
+void ui_set_swapchain(void* swapchain_v);
 void ui_shutdown();
 void ui_set_games(std::vector<ui_game> games, int selected);
 void ui_set_game_selection(int selected);
@@ -188,7 +189,7 @@ void ui_set_telemetry_modal(bool visible);
 bool ui_telemetry_modal_visible();
 void ui_telemetry_modal_select(int index);
 int ui_telemetry_modal_selected();
-inline constexpr int k_feedback_setting_row = 33;
+inline constexpr int k_feedback_setting_row = 34;
 void ui_feedback_open();
 void ui_feedback_show_failure(const std::string& game, const std::string& result,
                               const std::string& launch_id);

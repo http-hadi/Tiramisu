@@ -25,7 +25,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "ATLYSS",
@@ -53,7 +56,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Balatro",
@@ -74,7 +80,10 @@
   "tfx_upscale": false,
   "tfx_mode": "integer",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Bendy and the Ink Machine",
@@ -102,7 +111,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Bloons TD Battles",
@@ -123,7 +135,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Brawlhalla",
@@ -145,7 +160,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Buckshot Roulette",
@@ -166,7 +184,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Celeste",
@@ -192,7 +213,10 @@
   "tfx_upscale": false,
   "tfx_mode": "integer",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "60fps-native FNA/MonoGame pixel-art title; stays ungenerated"
  },
  {
   "game": "Content Warning",
@@ -219,7 +243,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Crab Game",
@@ -247,7 +274,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Cuphead",
@@ -276,7 +306,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": true,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "30fps-capped D3D11 prototype (frame_rate_cap=30 at 1280x720 on Series S; 2D layered scene -> flow-only)"
  },
  {
   "game": "Dead Cells",
@@ -298,7 +331,10 @@
   "tfx_upscale": false,
   "tfx_mode": "integer",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "ELDEN RING",
@@ -321,7 +357,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Five Nights at Freddy's",
@@ -342,7 +381,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Geometry Dash",
@@ -364,7 +406,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Grand Theft Auto V",
@@ -384,7 +429,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Grand Theft Auto V Enhanced",
@@ -414,7 +462,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Hades",
@@ -451,7 +502,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Hello Neighbor",
@@ -479,7 +533,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Hollow Knight",
@@ -507,7 +564,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Hollow Knight: Silksong",
@@ -527,7 +587,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "HoloCure - Save the Fans!",
@@ -548,7 +611,10 @@
   "tfx_upscale": false,
   "tfx_mode": "integer",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Knight Squad",
@@ -575,7 +641,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Lethal Company",
@@ -603,7 +672,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Muck",
@@ -631,7 +703,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "PEAK",
@@ -658,7 +733,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Risk of Rain 2",
@@ -688,7 +766,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": true,
+  "tfx_fg_depth": "depth",
+  "tfx_fg_reason": "3D Unity Mono D3D11 title (depth-buffer available); adaptive FG falls back cleanly if late-stage GPU headroom drops"
  },
  {
   "game": "Rivals of Aether 2",
@@ -711,7 +792,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "SimCity™ 4 Deluxe",
@@ -733,7 +817,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Slay the Spire",
@@ -755,7 +842,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Sonic Mega Collection Plus",
@@ -775,7 +865,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Stardew Valley",
@@ -797,7 +890,10 @@
   "tfx_upscale": false,
   "tfx_mode": "integer",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Terraria",
@@ -823,7 +919,10 @@
   "tfx_upscale": false,
   "tfx_mode": "integer",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Tony Hawk's™ Pro Skater™ 1 + 2",
@@ -845,7 +944,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "ULTRAKILL",
@@ -873,7 +975,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Undertale",
@@ -895,7 +1000,10 @@
   "tfx_upscale": false,
   "tfx_mode": "integer",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Vampire Survivors",
@@ -916,7 +1024,10 @@
   "tfx_upscale": false,
   "tfx_mode": "integer",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "WEBFISHING",
@@ -938,7 +1049,10 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  },
  {
   "game": "Worms Crazy Golf",
@@ -959,6 +1073,9 @@
   "tfx_upscale": false,
   "tfx_mode": "auto",
   "tfx_internal_width": 0,
-  "tfx_internal_height": 0
+  "tfx_internal_height": 0,
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": ""
  }
 ]

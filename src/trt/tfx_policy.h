@@ -13,10 +13,12 @@
 #include "trt.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #if defined(__clang__)
@@ -57,6 +59,19 @@ enum trt_tfx_fg_stage {
   TRT_TFX_FG_STAGE_COMMIT_REAL = 2, // Phase 1 commit real frame to history + prepare luma + upscale
 };
 
+enum trt_tfx_fg_override_mode {
+  TRT_TFX_FG_OVERRIDE_INHERIT = 0,  // C++ zero-init compat: uses enabled && !disable_frame_gen
+  TRT_TFX_FG_OVERRIDE_OFF = 1,      // Default from settings: adaptive-off (forces FG off)
+  TRT_TFX_FG_OVERRIDE_AUTO = 2,     // Profile-driven + adaptive headroom/60fps governor
+  TRT_TFX_FG_OVERRIDE_ON = 3,       // Manual force-ON override (bypasses profile disable)
+};
+
+enum trt_tfx_fg_depth_mode {
+  TRT_TFX_FG_DEPTH_UNKNOWN = 0,
+  TRT_TFX_FG_DEPTH_AVAILABLE = 1,
+  TRT_TFX_FG_DEPTH_FLOW_ONLY = 2,
+};
+
 constexpr u32 TRT_TFX_MAX_HUD_RECTS = 8u;
 
 struct trt_tfx_config {
@@ -73,6 +88,10 @@ struct trt_tfx_config {
   bool disable_depth = false;
   bool disable_hud = false;
   bool disable_camera = false;
+  // Phase 3 profile & dashboard override policy.
+  int fg_override = TRT_TFX_FG_OVERRIDE_INHERIT;
+  bool profile_fg_enabled = true;
+  int profile_depth_mode = TRT_TFX_FG_DEPTH_UNKNOWN;
 };
 
 struct trt_tfx_render_size {
@@ -336,9 +355,349 @@ static inline bool trt_tfx_depth_copy_and_srv_formats(u32 dxgi_fmt,
   return true;
 }
 
-// Number of optical flow pyramid levels (1..7) where coarsest luma level stays >= 8x8.
+// Phase 3: Frame-generation activation respects manual dashboard toggle + profile.
 static inline bool trt_tfx_fg_active(const trt_tfx_config& cfg) {
+  if (cfg.fg_override == TRT_TFX_FG_OVERRIDE_OFF) return false;
+  if (cfg.fg_override == TRT_TFX_FG_OVERRIDE_ON) return true;
+  if (cfg.fg_override == TRT_TFX_FG_OVERRIDE_AUTO) {
+    return cfg.enabled && !cfg.disable_frame_gen && cfg.profile_fg_enabled;
+  }
   return cfg.enabled && !cfg.disable_frame_gen;
+}
+
+static inline int trt_tfx_fg_depth_mode_from_string(const char* name) {
+  if (!name || !name[0]) return TRT_TFX_FG_DEPTH_FLOW_ONLY;
+  if (strcmp(name, "depth") == 0 || strcmp(name, "available") == 0)
+    return TRT_TFX_FG_DEPTH_AVAILABLE;
+  if (strcmp(name, "flow-only") == 0 || strcmp(name, "flow_only") == 0)
+    return TRT_TFX_FG_DEPTH_FLOW_ONLY;
+  return TRT_TFX_FG_DEPTH_UNKNOWN;
+}
+
+static inline const char* trt_tfx_fg_depth_mode_name(int mode) {
+  switch (mode) {
+    case TRT_TFX_FG_DEPTH_AVAILABLE: return "depth";
+    case TRT_TFX_FG_DEPTH_FLOW_ONLY: return "flow-only";
+    case TRT_TFX_FG_DEPTH_UNKNOWN:
+    default: return "unknown";
+  }
+}
+
+// ---- Phase 3: Adaptive Frame-Generation Governor & Hysteresis Rules ------
+// Rule summary (recorded here so host, bridge, and tests share one source of truth):
+//   1. Disable triggers (never stutter to keep generating):
+//      - Already at 60 FPS: un-capped or >=60 cap with sync<=1 and guest_frame_ms <= 20.0ms
+//        for >= 3 consecutive frames -> disable ("already-60fps").
+//      - Critical headroom loss: headroom_ms < 3.0ms -> immediate 1-frame disable ("headroom-low").
+//      - Sustained low headroom: headroom_ms < 6.0ms for >= 2 consecutive frames -> disable ("headroom-low").
+//      - FG shader over-budget: fg_cost_ms > 5.0ms for >= 2 consecutive frames -> disable ("fg-overbudget").
+//      - 30fps-locked frame overrun: guest_frame_ms > 38.5ms for >= 2 consecutive frames -> disable ("frame-overrun").
+//   2. Re-enable rule (anti-flap hysteresis):
+//      - Minimum cooldown window after any adaptive disable: 3000 ms (3.0 s).
+//      - Strictly higher re-enable headroom threshold: >= 9.0 ms (+3.0 ms hysteresis band
+//        above the 6.0 ms disable threshold) AND fg_cost_ms <= 4.0 ms AND not already-60fps.
+//      - Sustained healthy streak: must observe >= 15 consecutive healthy frames AFTER/THROUGH
+//        the cooldown without any dip; any unhealthy frame resets the healthy streak to 0.
+//        Oscillating headroom therefore cannot toggle FG more than once per cooldown window.
+constexpr float TRT_TFX_ADAPTIVE_MIN_HEADROOM_MS = 6.0f;
+constexpr float TRT_TFX_ADAPTIVE_REENABLE_HEADROOM_MS = 9.0f;
+constexpr float TRT_TFX_ADAPTIVE_CRITICAL_HEADROOM_MS = 3.0f;
+constexpr float TRT_TFX_ADAPTIVE_MAX_FG_COST_MS = 5.0f;
+constexpr float TRT_TFX_ADAPTIVE_REENABLE_FG_COST_MS = 4.0f;
+constexpr float TRT_TFX_ADAPTIVE_OVERRUN_MS = 38.5f;
+constexpr float TRT_TFX_ADAPTIVE_ALREADY_60_MS = 20.0f;
+constexpr float TRT_TFX_ADAPTIVE_REENABLE_MIN_GUEST_MS = 25.0f;
+constexpr u32 TRT_TFX_ADAPTIVE_DROP_STREAK = 2u;
+constexpr u32 TRT_TFX_ADAPTIVE_FAST60_STREAK = 3u;
+constexpr u32 TRT_TFX_ADAPTIVE_REENABLE_STREAK = 15u;
+constexpr i64 TRT_TFX_ADAPTIVE_COOLDOWN_NS = 3'000'000'000LL;
+
+struct trt_tfx_adaptive_input {
+  i64 now_ns = 0;
+  float guest_frame_ms = 0.0f;
+  float fg_cost_ms = 0.0f;
+  float headroom_ms = 0.0f;
+  bool has_headroom = false;
+  int frame_rate_cap = 0;
+  u32 present_sync = 0;
+  bool force_on = false;
+};
+
+struct trt_tfx_adaptive_state {
+  bool disabled = false;
+  i64 disabled_at_ns = 0;
+  i64 cooldown_ns = TRT_TFX_ADAPTIVE_COOLDOWN_NS;
+  u32 low_headroom_streak = 0;
+  u32 fast60_streak = 0;
+  u32 healthy_streak = 0;
+  u32 disable_count = 0;
+  u32 reenable_count = 0;
+  float last_headroom_ms = 0.0f;
+  float last_fg_cost_ms = 0.0f;
+  float last_guest_frame_ms = 0.0f;
+  const char* reason = "ok";
+};
+
+static inline void trt_tfx_adaptive_reset(trt_tfx_adaptive_state* st,
+                                          i64 cooldown_ns = TRT_TFX_ADAPTIVE_COOLDOWN_NS) {
+  if (!st) return;
+  *st = trt_tfx_adaptive_state{};
+  st->cooldown_ns = cooldown_ns > 0 ? cooldown_ns : TRT_TFX_ADAPTIVE_COOLDOWN_NS;
+}
+
+static inline bool trt_tfx_adaptive_update(trt_tfx_adaptive_state* st,
+                                           const trt_tfx_adaptive_input& in) {
+  if (!st) return true;
+  st->last_guest_frame_ms = in.guest_frame_ms;
+  if (in.fg_cost_ms > 0.0f) st->last_fg_cost_ms = in.fg_cost_ms;
+  if (in.has_headroom) st->last_headroom_ms = in.headroom_ms;
+
+  if (in.force_on) {
+    st->disabled = false;
+    st->low_headroom_streak = 0;
+    st->fast60_streak = 0;
+    st->reason = "forced-on";
+    return true;
+  }
+
+  const bool capped_below_60 =
+      (in.frame_rate_cap > 0 && in.frame_rate_cap < 60) || (in.present_sync >= 2u);
+  const bool fast_60_sample =
+      !capped_below_60 && in.guest_frame_ms > 0.0f &&
+      in.guest_frame_ms <= TRT_TFX_ADAPTIVE_ALREADY_60_MS;
+  const bool critical_headroom =
+      in.has_headroom && in.headroom_ms < TRT_TFX_ADAPTIVE_CRITICAL_HEADROOM_MS;
+  const bool low_headroom =
+      in.has_headroom && in.headroom_ms < TRT_TFX_ADAPTIVE_MIN_HEADROOM_MS;
+  const bool fg_overbudget =
+      in.fg_cost_ms > TRT_TFX_ADAPTIVE_MAX_FG_COST_MS;
+  const bool frame_overrun =
+      capped_below_60 && in.guest_frame_ms > TRT_TFX_ADAPTIVE_OVERRUN_MS;
+
+  auto trigger_disable = [&](const char* why) {
+    if (!st->disabled) {
+      st->disabled = true;
+      st->disabled_at_ns = in.now_ns;
+      ++st->disable_count;
+    }
+    st->healthy_streak = 0;
+    st->low_headroom_streak = 0;
+    st->fast60_streak = 0;
+    st->reason = why;
+  };
+
+  if (!st->disabled) {
+    if (fast_60_sample) {
+      ++st->fast60_streak;
+      if (st->fast60_streak >= TRT_TFX_ADAPTIVE_FAST60_STREAK) {
+        trigger_disable("already-60fps");
+        return false;
+      }
+    } else {
+      st->fast60_streak = 0;
+    }
+
+    if (critical_headroom) {
+      trigger_disable("headroom-low");
+      return false;
+    }
+    if (low_headroom || fg_overbudget || frame_overrun) {
+      ++st->low_headroom_streak;
+      if (st->low_headroom_streak >= TRT_TFX_ADAPTIVE_DROP_STREAK) {
+        const char* why = low_headroom ? "headroom-low"
+                                       : (fg_overbudget ? "fg-overbudget" : "frame-overrun");
+        trigger_disable(why);
+        return false;
+      }
+    } else {
+      st->low_headroom_streak = 0;
+    }
+    st->reason = "ok";
+    return true;
+  }
+
+  // Currently disabled: enforce cooldown + sustained recovery hysteresis.
+  const bool cooldown_elapsed = (in.now_ns - st->disabled_at_ns) >= st->cooldown_ns;
+  const bool headroom_healthy =
+      !in.has_headroom || in.headroom_ms >= TRT_TFX_ADAPTIVE_REENABLE_HEADROOM_MS;
+  const bool fg_cost_healthy =
+      in.fg_cost_ms <= 0.0f || in.fg_cost_ms <= TRT_TFX_ADAPTIVE_REENABLE_FG_COST_MS;
+  const bool rate_needs_fg =
+      capped_below_60 || in.guest_frame_ms >= TRT_TFX_ADAPTIVE_REENABLE_MIN_GUEST_MS;
+
+  if (headroom_healthy && fg_cost_healthy && rate_needs_fg && !frame_overrun) {
+    if (cooldown_elapsed) {
+      ++st->healthy_streak;
+      if (st->healthy_streak >= TRT_TFX_ADAPTIVE_REENABLE_STREAK) {
+        st->disabled = false;
+        ++st->reenable_count;
+        st->healthy_streak = 0;
+        st->low_headroom_streak = 0;
+        st->fast60_streak = 0;
+        st->reason = "recovered";
+        return true;
+      }
+    }
+  } else {
+    st->healthy_streak = 0;
+  }
+  return false;
+}
+
+// ---- Phase 3: Frame Pacing Engine (sub-2ms jitter) -------------------------
+constexpr i64 TRT_TFX_PACER_SPIN_MARGIN_NS = 2'000'000LL;
+constexpr i64 TRT_TFX_PACER_30FPS_NS = 33'333'333LL;
+constexpr i64 TRT_TFX_PACER_60FPS_NS = 16'666'667LL;
+
+struct trt_tfx_pacer_state {
+  i64 anchor_ns = 0;
+  i64 last_display_ns = 0;
+  i64 last_guest_entry_ns = 0;
+  i64 smoothed_guest_period_ns = 0;
+  int last_cap = 0;
+  bool initialized = false;
+  u64 display_samples = 0;
+  i64 target_interval_ns = 0;
+  double max_jitter_ms = 0.0;
+  double sum_jitter_ms = 0.0;
+};
+
+struct trt_tfx_pacer_plan {
+  bool active = false;
+  i64 real_period_ns = 0;
+  i64 half_period_ns = 0;
+  i64 gen_target_ns = 0;
+  i64 real_target_ns = 0;
+};
+
+static inline void trt_tfx_pacer_reset(trt_tfx_pacer_state* st) {
+  if (!st) return;
+  *st = trt_tfx_pacer_state{};
+}
+
+static inline void trt_tfx_pacer_observe_guest_entry(trt_tfx_pacer_state* st, i64 now_ns) {
+  if (!st) return;
+  if (st->last_guest_entry_ns > 0 && now_ns > st->last_guest_entry_ns) {
+    const i64 dt = now_ns - st->last_guest_entry_ns;
+    if (dt >= 5'000'000LL && dt <= 100'000'000LL) {
+      if (st->smoothed_guest_period_ns <= 0) {
+        st->smoothed_guest_period_ns = dt;
+      } else {
+        st->smoothed_guest_period_ns = (st->smoothed_guest_period_ns * 3 + dt) / 4;
+      }
+    }
+  }
+  st->last_guest_entry_ns = now_ns;
+}
+
+static inline i64 trt_tfx_pacer_resolve_real_period_ns(
+    const trt_tfx_pacer_state* st, int cap, u32 sync, bool vsync, bool fg_active) {
+  if (cap > 0 && cap < 60) return 1'000'000'000LL / cap;
+  if (sync >= 2u && vsync) return static_cast<i64>(sync) * TRT_TFX_PACER_60FPS_NS;
+  if (fg_active) {
+    if (st && st->smoothed_guest_period_ns >= 22'000'000LL) {
+      const i64 s = st->smoothed_guest_period_ns;
+      const i64 diff30 = s >= TRT_TFX_PACER_30FPS_NS ? (s - TRT_TFX_PACER_30FPS_NS)
+                                                     : (TRT_TFX_PACER_30FPS_NS - s);
+      if (diff30 <= 3'000'000LL) return TRT_TFX_PACER_30FPS_NS;
+      return s <= 50'000'000LL ? s : 50'000'000LL;
+    }
+    return TRT_TFX_PACER_30FPS_NS;
+  }
+  if (cap > 0 && !(sync >= 1u && vsync && cap >= 60)) {
+    return 1'000'000'000LL / cap;
+  }
+  return 0;
+}
+
+static inline trt_tfx_pacer_plan trt_tfx_pacer_plan_frame(
+    trt_tfx_pacer_state* st, i64 now_ns, int cap, u32 sync, bool vsync,
+    bool fg_active, bool has_prev) {
+  trt_tfx_pacer_plan plan{};
+  if (!st) return plan;
+  const i64 real_period = trt_tfx_pacer_resolve_real_period_ns(st, cap, sync, vsync, fg_active);
+  if (real_period <= 0) {
+    st->target_interval_ns = 0;
+    return plan;
+  }
+  plan.active = true;
+  plan.real_period_ns = real_period;
+  plan.half_period_ns = fg_active ? (real_period / 2LL) : real_period;
+
+  if (!fg_active) {
+    if (st->last_cap != cap || !st->initialized || now_ns >= st->anchor_ns + real_period * 2LL) {
+      st->anchor_ns = now_ns;
+      st->initialized = true;
+    } else {
+      st->anchor_ns += real_period;
+    }
+    st->last_cap = cap;
+    plan.real_target_ns = st->anchor_ns;
+    st->target_interval_ns = real_period;
+    return plan;
+  }
+
+  const i64 half_ns = plan.half_period_ns;
+  const i64 full_ns = half_ns * 2LL;
+  st->target_interval_ns = half_ns;
+  if (!has_prev) {
+    if (st->initialized && st->last_cap == cap && st->last_display_ns > 0 &&
+        now_ns < st->anchor_ns + full_ns) {
+      st->anchor_ns += full_ns;
+      plan.real_target_ns = st->anchor_ns;
+      st->target_interval_ns = full_ns;
+    } else {
+      st->anchor_ns = now_ns;
+      plan.real_target_ns = now_ns;
+    }
+    st->initialized = true;
+    st->last_cap = cap;
+    return plan;
+  }
+
+  if (!st->initialized || st->last_cap != cap || now_ns >= st->anchor_ns + full_ns * 2LL) {
+    const i64 min_next = (st->last_display_ns > 0 && now_ns - st->last_display_ns < full_ns)
+                             ? (st->last_display_ns + half_ns)
+                             : now_ns;
+    plan.gen_target_ns = now_ns >= min_next ? now_ns : min_next;
+    plan.real_target_ns = plan.gen_target_ns + half_ns;
+  } else if (now_ns <= st->anchor_ns + half_ns) {
+    plan.gen_target_ns = st->anchor_ns + half_ns;
+    plan.real_target_ns = st->anchor_ns + full_ns;
+  } else {
+    const i64 min_next = (st->last_display_ns > 0) ? (st->last_display_ns + half_ns) : now_ns;
+    plan.gen_target_ns = now_ns >= min_next ? now_ns : min_next;
+    plan.real_target_ns = plan.gen_target_ns + half_ns;
+  }
+  st->anchor_ns = plan.real_target_ns;
+  st->initialized = true;
+  st->last_cap = cap;
+  return plan;
+}
+
+static inline void trt_tfx_pacer_record_display(trt_tfx_pacer_state* st, i64 displayed_ns) {
+  if (!st) return;
+  if (st->last_display_ns > 0 && st->target_interval_ns > 0 && displayed_ns >= st->last_display_ns) {
+    const double dt_ms = static_cast<double>(displayed_ns - st->last_display_ns) / 1e6;
+    const double target_ms = static_cast<double>(st->target_interval_ns) / 1e6;
+    const double err_ms = std::fabs(dt_ms - target_ms);
+    ++st->display_samples;
+    st->sum_jitter_ms += err_ms;
+    if (err_ms > st->max_jitter_ms) st->max_jitter_ms = err_ms;
+  }
+  st->last_display_ns = displayed_ns;
+}
+
+static inline void trt_tfx_pace_until(std::chrono::steady_clock::time_point target) {
+  auto now = std::chrono::steady_clock::now();
+  if (target <= now) return;
+  const auto margin = std::chrono::nanoseconds(TRT_TFX_PACER_SPIN_MARGIN_NS);
+  if (target - now > margin) {
+    std::this_thread::sleep_until(target - margin);
+  }
+  while (std::chrono::steady_clock::now() < target) {
+    std::this_thread::yield();
+  }
 }
 
 static inline u32 trt_tfx_fg_pyramid_levels(u32 src_w, u32 src_h) {

@@ -166,7 +166,10 @@
    "https://www.pcgamingwiki.com/wiki/Celeste"
   ],
   "tfx_upscale": false,
-  "tfx_mode": "integer"
+  "tfx_mode": "integer",
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "60fps-native FNA/MonoGame pixel-art title; stays ungenerated"
  },
  {
   "game": "Content Warning",
@@ -234,7 +237,10 @@
    "https://lutris.net/api/installers/cuphead",
    "telemetry-2026-12-06"
   ],
-  "tfx_upscale": false
+  "tfx_upscale": false,
+  "tfx_fg_enabled": true,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "30fps-capped D3D11 prototype (frame_rate_cap=30 at 1280x720 on Series S; 2D layered scene -> flow-only)"
  },
  {
   "game": "Dead Cells",
@@ -581,7 +587,10 @@
   "aliases": [
    "Risk of Rain ii"
   ],
-  "tfx_upscale": false
+  "tfx_upscale": false,
+  "tfx_fg_enabled": true,
+  "tfx_fg_depth": "depth",
+  "tfx_fg_reason": "3D Unity Mono D3D11 title (depth-buffer available); adaptive FG falls back cleanly if late-stage GPU headroom drops"
  },
  {
   "game": "Rivals of Aether 2",
@@ -868,6 +877,9 @@
   "tfx_mode": "fsr1",
   "tfx_internal_width": 1280,
   "tfx_internal_height": 720,
+  "tfx_fg_enabled": true,
+  "tfx_fg_depth": "depth",
+  "tfx_fg_reason": "TEST FIXTURE — 30fps D3D11 depth-enabled FG + forced headroom-drop fallback verification",
   "anticheat": "none",
   "notes": "TEST FIXTURE — synthetic title used by tests/test_engine_synthesizer.cpp section 26, not a real game",
   "source_urls": [

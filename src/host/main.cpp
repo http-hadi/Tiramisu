@@ -2008,7 +2008,9 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
   }
   longan::settings_set_game_needs_tfx(
       synth_prof.needs_tfx_upscale, synth_prof.needs_tfx_mode,
-      synth_prof.needs_tfx_internal_width, synth_prof.needs_tfx_internal_height);
+      synth_prof.needs_tfx_internal_width, synth_prof.needs_tfx_internal_height,
+      synth_prof.needs_tfx_fg_enabled, synth_prof.needs_tfx_fg_depth,
+      synth_prof.needs_tfx_fg_reason);
   apply_bridge_launch_settings();
 
   struct launch_environment {
@@ -2474,6 +2476,7 @@ const wchar_t* k_bg_style_choices[8] = {
     L"Waves", L"Gradient", L"Solid", L"Aurora",
     L"Starfield", L"Particles", L"Plasma", L"Neon Grid"};
 const wchar_t* k_tfx_mode_choices[4] = {L"auto", L"fsr1", L"integer", L"rcas"};
+const wchar_t* k_tfx_fg_choices[3] = {L"off", L"auto", L"on"};
 const wchar_t* k_tfx_res_choices[4] = {
     L"720p (1280x720)", L"900p (1600x900)", L"540p (960x540)", L"Native (0x0)"};
 
@@ -2671,6 +2674,17 @@ void sync_settings_rows() {
   g_set_rows[i].is_int = true;
   swprintf(g_set_rows[i].value, 64, L"%d", s.tfx_sharpness);
   ++i;
+  // 33 TFX Frame Generation
+  wcscpy(g_set_rows[i].label, L"TFX Frame Generation");
+  g_set_rows[i].is_bool = false; g_set_rows[i].is_choice = true;
+  g_set_rows[i].is_int = false;
+  {
+    int fi = 0;
+    for (int k = 0; k < 3; ++k)
+      if (wcscmp(k_tfx_fg_choices[k], u82ws(s.tfx_frame_gen).c_str()) == 0) fi = k;
+    wcscpy(g_set_rows[i].value, k_tfx_fg_choices[fi]);
+  }
+  ++i;
   g_set_rows[longan::k_feedback_setting_row] = {};
   wcscpy(g_set_rows[i].label, L"Send feedback");
   wcscpy(g_set_rows[i].value, L"Open");
@@ -2747,6 +2761,10 @@ void apply_settings_rows() {
       else if (wcscmp(r.value, k_tfx_res_choices[3]) == 0) { s.tfx_internal_width = 0; s.tfx_internal_height = 0; }
     } else if (i == 32) {
       s.tfx_sharpness = _wtoi(r.value);
+    } else if (i == 33) {
+      if (wcscmp(r.value, L"auto") == 0) s.tfx_frame_gen = "auto";
+      else if (wcscmp(r.value, L"on") == 0) s.tfx_frame_gen = "on";
+      else s.tfx_frame_gen = "off";
     }
   }
   if (!s.crash_report) longan::telemetry_purge_queue(g_local_state);
@@ -2817,6 +2835,7 @@ bool edit_setting_row(int dir) {
     else if (g_set_selected == 23) { list = k_bg_style_choices; count = 8; }
     else if (g_set_selected == 30) { list = k_tfx_mode_choices; count = 4; }
     else if (g_set_selected == 31) { list = k_tfx_res_choices; count = 4; }
+    else if (g_set_selected == 33) { list = k_tfx_fg_choices; count = 3; }
     int cur = 0;
     for (int k = 0; k < count; ++k)
       if (wcscmp(r.value, list[k]) == 0) cur = k;

@@ -1813,6 +1813,86 @@ int main() {
     trt_needs_live_reset_for_test();
   }
 
+  // ---- Phase 3: Data-driven TFX Frame Generation profiles ------------------
+  {
+    trt_game_needs cuphead{}, celeste{}, ror2{}, tfx_test{};
+    CHECK(trt_game_needs_lookup("Cuphead", nullptr, &cuphead) && cuphead.found &&
+              cuphead.tfx_fg_enabled && cuphead.tfx_fg_depth &&
+              strcmp(cuphead.tfx_fg_depth, "flow-only") == 0 &&
+              cuphead.tfx_fg_reason && cuphead.tfx_fg_reason[0] != '\0',
+          "tfx-fg-profiles: Cuphead seeded enabled (flow-only) with reason");
+    CHECK(trt_game_needs_lookup("Celeste", nullptr, &celeste) && celeste.found &&
+              !celeste.tfx_fg_enabled && celeste.tfx_fg_depth &&
+              strcmp(celeste.tfx_fg_depth, "flow-only") == 0 &&
+              celeste.tfx_fg_reason && strstr(celeste.tfx_fg_reason, "60fps") != nullptr,
+          "tfx-fg-profiles: Celeste seeded disabled (60fps FNA) with reason");
+    CHECK(trt_game_needs_lookup("Risk of Rain 2", nullptr, &ror2) && ror2.found &&
+              ror2.tfx_fg_enabled && ror2.tfx_fg_depth &&
+              strcmp(ror2.tfx_fg_depth, "depth") == 0 &&
+              ror2.tfx_fg_reason && ror2.tfx_fg_reason[0] != '\0',
+          "tfx-fg-profiles: Risk of Rain 2 seeded enabled (depth) with reason");
+    CHECK(trt_game_needs_lookup("TFX Test Game", nullptr, &tfx_test) && tfx_test.found &&
+              tfx_test.tfx_fg_enabled && tfx_test.tfx_fg_depth &&
+              strcmp(tfx_test.tfx_fg_depth, "depth") == 0,
+          "tfx-fg-profiles: TFX Test Game seeded enabled (depth)");
+
+    // Live validation accepts valid tfx_fg_* fields and rejects invalid depth token
+    CHECK(trt_needs_live_validate(
+              R"([{"game":"FGValid","tfx_fg_enabled":true,"tfx_fg_depth":"depth","tfx_fg_reason":"verified 30fps"}])"),
+          "tfx-fg-profiles: live feed accepts valid tfx_fg_enabled/depth/reason");
+    CHECK(!trt_needs_live_validate(
+              R"([{"game":"FGBadDepth","tfx_fg_enabled":true,"tfx_fg_depth":"stereo"}])"),
+          "tfx-fg-profiles: live feed rejects invalid tfx_fg_depth value");
+
+    // Profile synthesizer propagates tfx_fg fields and writes "tfx_fg" block into profile.json
+    const std::string cup_dir = "tests/out/test_synth_tfx_cuphead";
+    mkdir(cup_dir.c_str(), 0755);
+    const std::string cup_exe = cup_dir + "/Cuphead.exe";
+    make_pe_with_imports(cup_exe, 0x20b, {"UnityPlayer.dll", "d3d11.dll"});
+    trt_engine_profile cup_prof{};
+    CHECK(trt_synthesize_engine(cup_dir.c_str(), "Cuphead.exe", &cup_prof) &&
+              cup_prof.needs_tfx_fg_enabled &&
+              cup_prof.needs_tfx_fg_depth == "flow-only" &&
+              !cup_prof.needs_tfx_fg_reason.empty(),
+          "tfx-fg-profiles: Cuphead synthesized profile enables TFX FG (flow-only)");
+    std::string cup_json;
+    {
+      FILE* f = fopen((cup_dir + "/.tiramisu/profile.json").c_str(), "rb");
+      CHECK(f != nullptr, "tfx-fg-profiles: Cuphead profile.json written");
+      if (f) {
+        char buf[8192];
+        size_t nread = fread(buf, 1, sizeof(buf) - 1, f);
+        buf[nread] = 0;
+        cup_json = buf;
+        fclose(f);
+      }
+    }
+    CHECK(cup_json.find("\"tfx_fg\": { \"enabled\": true, \"depth\": \"flow-only\"") !=
+              std::string::npos,
+          "tfx-fg-profiles: profile.json records tfx_fg metadata without breaking tfx block");
+
+    const std::string cel_dir = "tests/out/test_synth_tfx_celeste";
+    mkdir(cel_dir.c_str(), 0755);
+    const std::string cel_exe = cel_dir + "/Celeste.exe";
+    make_pe_with_imports(cel_exe, 0x20b, {"mscoree.dll"});
+    trt_engine_profile cel_prof{};
+    CHECK(trt_synthesize_engine(cel_dir.c_str(), "Celeste.exe", &cel_prof) &&
+              !cel_prof.needs_tfx_fg_enabled &&
+              cel_prof.needs_tfx_fg_depth == "flow-only" &&
+              cel_prof.needs_tfx_fg_reason.find("60fps") != std::string::npos,
+          "tfx-fg-profiles: Celeste synthesized profile keeps TFX FG disabled");
+
+    const std::string ror_dir = "tests/out/test_synth_tfx_ror2";
+    mkdir(ror_dir.c_str(), 0755);
+    const std::string ror_exe = ror_dir + "/Risk of Rain 2.exe";
+    make_pe_with_imports(ror_exe, 0x20b, {"UnityPlayer.dll", "d3d11.dll"});
+    trt_engine_profile ror_prof{};
+    CHECK(trt_synthesize_engine(ror_dir.c_str(), "Risk of Rain 2.exe", &ror_prof) &&
+              ror_prof.needs_tfx_fg_enabled &&
+              ror_prof.needs_tfx_fg_depth == "depth",
+          "tfx-fg-profiles: Risk of Rain 2 synthesized profile records depth mode");
+  }
+
   printf("ALL ENGINE SYNTHESIZER CHECKS PASSED CLEANLY.\n");
   return 0;
 }

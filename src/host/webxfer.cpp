@@ -3306,6 +3306,7 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
       return false;
     }
     const bool saved = settings_write_user_profile(profile, text);
+    if (saved) settings_reload_if_active_profile(game, profile);
     respond(s, saved ? "200 OK" : "500 Server Error", "text/plain",
             saved ? "Saved. Settings apply on the next launch." : "Could not write game settings");
     return false;
@@ -4069,6 +4070,23 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     return false;
   }
   if (url_path == "/api/settings" && strcmp(method, "GET") == 0) {
+    const std::string game_q = url_decode(query_param(query, "game"), false);
+    if (!game_q.empty()) {
+      std::string name;
+      if (!sanitize_game_name(game_q, &name)) {
+        respond(s, "400 Bad Request", "text/plain", "Invalid game name");
+        return false;
+      }
+      const auto game = find_game_dir(name);
+      if (game.empty()) {
+        respond(s, "404 Not Found", "text/plain", "Game not found");
+        return false;
+      }
+      const auto profile = settings_title_profile_dir(g_local_state_dir, game);
+      respond(s, "200 OK", "application/json",
+              dashboard_settings_json(settings_get_for_game(game, profile)));
+      return false;
+    }
     respond(s, "200 OK", "application/json", dashboard_settings_json(settings_get_global()));
     return false;
   }
@@ -4077,6 +4095,27 @@ bool handle_one_request(sock_t s, bool* out_keep_alive) {
     if (is_chunked || content_len > 8192 ||
         !recv_exact_all(s, pre, pre_len, content_len, &body)) {
       respond(s, "400 Bad Request", "text/plain", "Invalid settings request");
+      return false;
+    }
+    const std::string game_q = url_decode(query_param(query, "game"), false);
+    if (!game_q.empty()) {
+      std::string name;
+      if (!sanitize_game_name(game_q, &name)) {
+        respond(s, "400 Bad Request", "text/plain", "Invalid game name");
+        return false;
+      }
+      const auto game = find_game_dir(name);
+      if (game.empty()) {
+        respond(s, "404 Not Found", "text/plain", "Game not found");
+        return false;
+      }
+      const auto profile = settings_title_profile_dir(g_local_state_dir, game);
+      if (!settings_apply_game_dashboard(body, game, profile)) {
+        respond(s, "400 Bad Request", "text/plain", "Invalid settings object");
+        return false;
+      }
+      log_line("settings: updated per-game dashboard override");
+      respond(s, "200 OK", "application/json", "{\"saved\":true}");
       return false;
     }
     auto st = settings_get_global();

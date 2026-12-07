@@ -38,6 +38,10 @@ int trt_settings_tfx_sharpness_int(void);
 int trt_settings_tfx_disable_depth_int(void);
 int trt_settings_tfx_disable_hud_int(void);
 int trt_settings_tfx_disable_camera_int(void);
+int trt_settings_tfx_frame_gen_int(void);
+int trt_settings_tfx_profile_fg_int(void);
+int trt_settings_tfx_profile_depth_int(void);
+const char* trt_settings_tfx_profile_reason_str(void);
 int trt_settings_frame_rate_cap_int(void);
 int trt_settings_vsync_int(void);
 }
@@ -96,6 +100,14 @@ int main() {
         "trt_settings_tfx_disable_hud_int is exported with C linkage");
   CHECK(&trt_settings_tfx_disable_camera_int != nullptr,
         "trt_settings_tfx_disable_camera_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_frame_gen_int != nullptr,
+        "trt_settings_tfx_frame_gen_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_profile_fg_int != nullptr,
+        "trt_settings_tfx_profile_fg_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_profile_depth_int != nullptr,
+        "trt_settings_tfx_profile_depth_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_profile_reason_str != nullptr,
+        "trt_settings_tfx_profile_reason_str is exported with C linkage");
   CHECK(&trt_settings_frame_rate_cap_int != nullptr,
         "trt_settings_frame_rate_cap_int is exported with C linkage");
   CHECK(&trt_settings_vsync_int != nullptr,
@@ -121,7 +133,10 @@ int main() {
   s.tfx_sharpness = 65;
   s.tfx_disable_depth = true;
   s.tfx_disable_hud = true;
+  CHECK(trt_settings_tfx_frame_gen_int() == 0,
+        "tfx_frame_gen defaults to off (0) before store");
   s.tfx_disable_camera = true;
+  s.tfx_frame_gen = "auto";
   s.frame_rate_cap = 30;
   s.vsync = false;
   longan::settings_store(s, root);
@@ -156,6 +171,20 @@ int main() {
             trt_settings_tfx_disable_hud_int() == 1 &&
             trt_settings_tfx_disable_camera_int() == 1,
         "tfx_disable_depth/hud/camera=true reach the D3D bridge");
+  CHECK(trt_settings_tfx_frame_gen_int() == 1,
+        "tfx_frame_gen=auto reaches the D3D bridge as code 1");
+  s.tfx_frame_gen = "on";
+  longan::settings_store(s, root);
+  CHECK(trt_settings_tfx_frame_gen_int() == 2,
+        "tfx_frame_gen=on reaches the D3D bridge as code 2");
+  longan::settings_set_game_needs_tfx(
+      true, "fsr1", 1280, 720, true, "depth", "30fps-locked with depth buffer");
+  CHECK(trt_settings_tfx_profile_fg_int() == 1 &&
+            trt_settings_tfx_profile_depth_int() == 1 &&
+            std::string(trt_settings_tfx_profile_reason_str()) ==
+                "30fps-locked with depth buffer",
+        "TFX profile FG enabled/depth/reason reach D3D bridge C getters");
+  longan::settings_set_game_needs_tfx(false, "auto", 1280, 720);
   CHECK(trt_settings_frame_rate_cap_int() == 30 && trt_settings_vsync_int() == 0,
         "frame_rate_cap=30 and vsync=0 reach the D3D bridge");
 

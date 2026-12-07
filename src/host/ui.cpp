@@ -192,7 +192,7 @@ const settings_section k_settings_sections[] = {
     {L"Input", L"Default controls, cursor speed and controller response.", {0, 1, 2, 3, 15}},
     {L"Display",
      L"Frame pacing, render targets, TFX upscaling and on-screen indicators.",
-     {12, 13, 18, 19, 29, 30, 31, 32, 9, 10}},
+     {12, 13, 18, 19, 29, 30, 31, 32, 33, 9, 10}},
     {L"Appearance", L"Dashboard colors, backgrounds and animation settings.", {26, 22, 23, 24, 25}},
     {L"Audio", L"Audio latency and decoding options for compatible games.", {16, 20}},
     {L"Console", L"Steam, the LAN dashboard and the in-game overlay.", {7, 8, 11, 27}},
@@ -244,6 +244,7 @@ constexpr const wchar_t* k_setting_help[] = {
     L"Selects TFX scaling path: auto, fsr1, integer (pixel-art), or rcas (native sharpen).",
     L"Sets the internal render resolution override when TFX upscaling is active (720p default).",
     L"Adjusts TFX RCAS sharpening intensity from 0 (soft) to 100 (maximum crispness).",
+    L"Controls TFX Frame Generation per game: off (default), auto (adaptive), or on (forced).",
     L"Opens a form for feature requests and bug reports.",
 };
 
@@ -5830,6 +5831,15 @@ overlay_action ui_overlay_click(int x, int y) {
 
 // Present-hook path: runs on the guest thread right after the host prepare
 // step has the guest frame in the backbuffer, before the real Present.
+void ui_set_swapchain(void* swapchain_v) {
+  std::lock_guard<std::mutex> lk(g_overlay_draw_mu);
+  auto* next = static_cast<IDXGISwapChain1*>(swapchain_v);
+  if (g_swap == next) return;
+  if (g_swap) { g_swap->Release(); g_swap = nullptr; }
+  g_swap = next;
+  if (g_swap) g_swap->AddRef();
+}
+
 void ui_overlay_composite() {
   if (!g_overlay.open || !g_ctx || !g_swap) return;
   std::lock_guard<std::mutex> lk(g_overlay_draw_mu);

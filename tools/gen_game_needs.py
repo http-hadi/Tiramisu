@@ -105,6 +105,13 @@ def main() -> int:
         if (type(tfx_w) is not int or tfx_w < 0 or tfx_w > 3840 or
                 type(tfx_h) is not int or tfx_h < 0 or tfx_h > 2160):
             raise ValueError(f"tfx internal dimensions for {r['game']} are invalid")
+        tfx_fg_enabled = r.get("tfx_fg_enabled", False)
+        if type(tfx_fg_enabled) is not bool:
+            raise ValueError(f"tfx_fg_enabled for {r['game']} must be boolean")
+        tfx_fg_depth = str(r.get("tfx_fg_depth") or "flow-only").lower()
+        if tfx_fg_depth not in ("depth", "flow-only", "unknown"):
+            raise ValueError(f"tfx_fg_depth {tfx_fg_depth!r} for {r['game']} is invalid")
+        tfx_fg_reason = str(r.get("tfx_fg_reason") or "")
         feed.append(
             {
                 "game": r["game"],
@@ -123,6 +130,9 @@ def main() -> int:
                 "tfx_mode": tfx_mode,
                 "tfx_internal_width": tfx_w,
                 "tfx_internal_height": tfx_h,
+                "tfx_fg_enabled": tfx_fg_enabled,
+                "tfx_fg_depth": tfx_fg_depth,
+                "tfx_fg_reason": tfx_fg_reason,
             }
         )
         overrides = [str(x) for x in r.get("dll_overrides", [])]
@@ -134,7 +144,7 @@ def main() -> int:
             if "=" not in e:
                 raise ValueError(f"env_flags entry {e!r} for {r['game']} must be 'KEY=VALUE'")
         rows.append(
-            "  {%s, %s, %s, %s, %d, %s, %s, %s, %u, %s, %s, %s, %s, %d, %s, %u, %u},"
+            "  {%s, %s, %s, %s, %d, %s, %s, %s, %u, %s, %s, %s, %s, %d, %s, %u, %u, %d, %s, %s},"
             % (
                 cstr(key),
                 cstr(r.get("engine_detail") or ""),
@@ -153,6 +163,9 @@ def main() -> int:
                 cstr(tfx_mode),
                 tfx_w,
                 tfx_h,
+                1 if tfx_fg_enabled else 0,
+                cstr(tfx_fg_depth),
+                cstr(tfx_fg_reason),
             )
         )
     with open(out_path, "w") as f:
@@ -161,7 +174,8 @@ def main() -> int:
         f.write("// Fields: key, engine_detail, scripting, name, anticheat,\n")
         f.write("//         runtimes, shims, notes, appid, sources, normalized aliases,\n")
         f.write("//         dll_overrides ('module:bridge' csv), env_flags ('KEY=VALUE' csv),\n")
-        f.write("//         tfx_upscale, tfx_mode, tfx_internal_width, tfx_internal_height.\n")
+        f.write("//         tfx_upscale, tfx_mode, tfx_internal_width, tfx_internal_height,\n")
+        f.write("//         tfx_fg_enabled, tfx_fg_depth, tfx_fg_reason.\n")
         f.write("static const trt_needs_row k_game_needs[] = {\n")
         f.write("\n".join(rows))
         f.write("\n};\n")
@@ -183,7 +197,7 @@ def main() -> int:
         engine_records = json.load(open(engine_path))
         f.write("\n// General engine requirement profiles, keyed by\n")
         f.write("// trt_engine_type. Fields: engine_type, runtimes (csv),\n")
-        f.write("// shims (csv of module:bridge), notes.\n")
+        f.write("// shims (csv of module:bridge), notes, tfx_fg_enabled, tfx_fg_depth, tfx_fg_reason.\n")
         f.write("static const trt_engine_needs_row k_engine_needs[] = {\n")
         for r in engine_records:
             et = ENGINE_TYPES[r["engine"]]
@@ -192,13 +206,20 @@ def main() -> int:
                 for pair in RUNTIME_SHIMS.get(rt, "").split(","):
                     if pair and pair not in shims:
                         shims.append(pair)
+            eng_fg = bool(r.get("tfx_fg_enabled", False))
+            eng_depth = str(r.get("tfx_fg_depth") or "flow-only").lower()
+            if eng_depth not in ("depth", "flow-only", "unknown"):
+                raise ValueError(f"tfx_fg_depth {eng_depth!r} for engine {r['engine']} is invalid")
             f.write(
-                "  {%d, %s, %s, %s},\n"
+                "  {%d, %s, %s, %s, %d, %s, %s},\n"
                 % (
                     et,
                     cstr(",".join(r.get("runtimes", []))),
                     cstr(",".join(shims)),
                     cstr(r.get("notes") or ""),
+                    1 if eng_fg else 0,
+                    cstr(eng_depth),
+                    cstr(r.get("tfx_fg_reason") or ""),
                 )
             )
         f.write("};\n")

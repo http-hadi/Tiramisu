@@ -144,6 +144,10 @@ struct trt_engine_profile {
   std::string needs_tfx_mode = "auto";
   int needs_tfx_internal_width = 0;   // 0 = use host/global default (1280x720)
   int needs_tfx_internal_height = 0;
+  // TFX Phase 3 per-game frame-generation profile (data-driven, off by default globally).
+  bool needs_tfx_fg_enabled = false;
+  std::string needs_tfx_fg_depth = "flow-only";  // "depth" | "flow-only" | "unknown"
+  std::string needs_tfx_fg_reason;
   // Writable per-title directory for launch evidence on read-only media.
   std::string report_dir;
   // Missing imports for which the loader may offer a fail-visible fallback.
@@ -175,6 +179,9 @@ struct trt_game_needs {
   const char* tfx_mode = nullptr;       // "auto" | "fsr1" | "integer" | "rcas"
   uint32_t tfx_internal_width = 0;
   uint32_t tfx_internal_height = 0;
+  bool tfx_fg_enabled = false;
+  const char* tfx_fg_depth = nullptr;   // "depth" | "flow-only" | "unknown"
+  const char* tfx_fg_reason = nullptr;
 };
 
 struct trt_mounted_launch {

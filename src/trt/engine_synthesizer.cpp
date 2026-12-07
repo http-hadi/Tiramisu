@@ -252,6 +252,9 @@ struct trt_needs_row {
   const char* tfx_mode;
   uint32_t tfx_internal_width;
   uint32_t tfx_internal_height;
+  int tfx_fg_enabled;
+  const char* tfx_fg_depth;
+  const char* tfx_fg_reason;
 };
 struct trt_runtime_row {
   const char* runtime;
@@ -262,6 +265,9 @@ struct trt_engine_needs_row {
   const char* runtimes;  // comma-separated runtime ids
   const char* shims;     // comma-separated module:bridge pairs
   const char* notes;
+  int tfx_fg_enabled;
+  const char* tfx_fg_depth;
+  const char* tfx_fg_reason;
 };
 #include "gen_game_needs.inc"
 
@@ -336,6 +342,9 @@ extern "C" bool trt_game_needs_lookup_for_app(uint32_t appid, const char* game_n
   out->tfx_mode = (hit->tfx_mode && hit->tfx_mode[0]) ? hit->tfx_mode : "auto";
   out->tfx_internal_width = hit->tfx_internal_width;
   out->tfx_internal_height = hit->tfx_internal_height;
+  out->tfx_fg_enabled = hit->tfx_fg_enabled != 0;
+  out->tfx_fg_depth = (hit->tfx_fg_depth && hit->tfx_fg_depth[0]) ? hit->tfx_fg_depth : "flow-only";
+  out->tfx_fg_reason = hit->tfx_fg_reason ? hit->tfx_fg_reason : "";
   return true;
 }
 
@@ -384,6 +393,11 @@ bool write_profile_json(const std::string& base_dir,
           p->needs_tfx_upscale ? "true" : "false",
           json_escape(p->needs_tfx_mode.empty() ? "auto" : p->needs_tfx_mode).c_str(),
           p->needs_tfx_internal_width, p->needs_tfx_internal_height);
+  fprintf(pf,
+          "  \"tfx_fg\": { \"enabled\": %s, \"depth\": \"%s\", \"reason\": \"%s\" },\n",
+          p->needs_tfx_fg_enabled ? "true" : "false",
+          json_escape(p->needs_tfx_fg_depth.empty() ? "flow-only" : p->needs_tfx_fg_depth).c_str(),
+          json_escape(p->needs_tfx_fg_reason).c_str());
   fprintf(pf, "  \"payload_complete\": %s,\n", p->payload_complete ? "true" : "false");
   fprintf(pf, "  \"missing_payload\": [");
   for (size_t i = 0; i < p->missing_payload.size(); ++i) {
@@ -463,10 +477,14 @@ bool write_profile_json(const std::string& base_dir,
     fprintf(pf, "%s\"%s\"", i ? ", " : "", json_escape(p->needs_env_flags[i]).c_str());
   }
   fprintf(pf, "], \"tfx_upscale\": %s, \"tfx_mode\": \"%s\", "
-              "\"tfx_internal_width\": %d, \"tfx_internal_height\": %d},\n",
+              "\"tfx_internal_width\": %d, \"tfx_internal_height\": %d, "
+              "\"tfx_fg_enabled\": %s, \"tfx_fg_depth\": \"%s\", \"tfx_fg_reason\": \"%s\"},\n",
           p->needs_tfx_upscale ? "true" : "false",
           json_escape(p->needs_tfx_mode.empty() ? "auto" : p->needs_tfx_mode).c_str(),
-          p->needs_tfx_internal_width, p->needs_tfx_internal_height);
+          p->needs_tfx_internal_width, p->needs_tfx_internal_height,
+          p->needs_tfx_fg_enabled ? "true" : "false",
+          json_escape(p->needs_tfx_fg_depth.empty() ? "flow-only" : p->needs_tfx_fg_depth).c_str(),
+          json_escape(p->needs_tfx_fg_reason).c_str());
   fprintf(pf, "  \"synthesized_modules\": [");
   for (size_t i = 0; i < p->synthesized_modules.size(); ++i) {
     fprintf(pf, "%s\"%s\"", i ? ", " : "",
@@ -1834,6 +1852,13 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     if (engine.engine_type != static_cast<int>(out_profile->engine_type)) continue;
     append_csv(engine.runtimes, out_profile->needs_runtimes);
     append_csv(engine.shims, out_profile->needs_bridge_hints);
+    out_profile->needs_tfx_fg_enabled = (engine.tfx_fg_enabled != 0);
+    if (engine.tfx_fg_depth && engine.tfx_fg_depth[0]) {
+      out_profile->needs_tfx_fg_depth = engine.tfx_fg_depth;
+    }
+    if (engine.tfx_fg_reason && engine.tfx_fg_reason[0]) {
+      out_profile->needs_tfx_fg_reason = engine.tfx_fg_reason;
+    }
     break;
   }
   trt_game_needs needs;
@@ -1846,6 +1871,18 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     append_csv(needs.shims, out_profile->needs_bridge_hints);
     append_csv(needs.dll_overrides, out_profile->needs_dll_overrides);
     append_csv(needs.env_flags, out_profile->needs_env_flags);
+    if (needs.tfx_fg_reason && needs.tfx_fg_reason[0]) {
+      out_profile->needs_tfx_fg_enabled = needs.tfx_fg_enabled;
+      out_profile->needs_tfx_fg_depth =
+          (needs.tfx_fg_depth && needs.tfx_fg_depth[0]) ? needs.tfx_fg_depth : "flow-only";
+      out_profile->needs_tfx_fg_reason = needs.tfx_fg_reason;
+    } else if (needs.tfx_fg_enabled) {
+      out_profile->needs_tfx_fg_enabled = true;
+      if (needs.tfx_fg_depth && needs.tfx_fg_depth[0]) {
+        out_profile->needs_tfx_fg_depth = needs.tfx_fg_depth;
+      }
+      out_profile->needs_tfx_fg_reason = "enabled in game-needs profile";
+    }
     // Per-game DLL overrides reach the mount as shims: "module:bridge".
     // A module with a real bridge already registered is left alone by
     // load_shims_if_needed (never overrides a real bridge); a module

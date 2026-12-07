@@ -79,6 +79,7 @@ struct host_settings {
   bool tfx_disable_depth = false;      // Phase 2 Dispatch A: force flow-only disocclusion
   bool tfx_disable_hud = false;        // Phase 2 Dispatch A: disable HUD compositing
   bool tfx_disable_camera = false;     // Phase 2 Dispatch B: disable global camera compensation
+  std::string tfx_frame_gen = "off";   // Phase 3: off (default) | auto (profile+adaptive) | on (force on)
 
   // ---- mod support ----
   std::string mod_profile;             // active mod profile name (e.g. "default")
@@ -152,7 +153,18 @@ void settings_clear_profile();
 // Apply per-game TFX defaults mined from data/game-needs.json underneath user
 // profile overrides (tiramisu.profile.ini / title.json).
 void settings_set_game_needs_tfx(bool upscale, const std::string& mode,
-                                 int internal_width, int internal_height);
+                                 int internal_width, int internal_height,
+                                 bool fg_enabled = false,
+                                 const std::string& fg_depth = "flow-only",
+                                 const std::string& fg_reason = "");
+// Per-game dashboard settings read/write (live when the title is active).
+host_settings settings_get_for_game(const std::string& game_dir,
+                                    const std::string& user_profile_dir);
+bool settings_apply_game_dashboard(std::string_view input,
+                                   const std::string& game_dir,
+                                   const std::string& user_profile_dir);
+void settings_reload_if_active_profile(const std::string& game_dir,
+                                       const std::string& user_profile_dir);
 std::string settings_title_profile_dir(const std::string& local_state,
                                       const std::string& source_path);
 std::string settings_read_user_profile(const std::string& profile_dir);
@@ -202,6 +214,7 @@ extern "C" int trt_settings_texture_quality_int();
 // them weakly without breaking standalone offline tests that omit settings.cpp.
 bool trt_settings_tfx_upscale();
 std::string trt_settings_tfx_mode();
+std::string trt_settings_tfx_frame_gen();
 int trt_settings_tfx_internal_width();
 int trt_settings_tfx_internal_height();
 int trt_settings_tfx_sharpness();
@@ -213,6 +226,10 @@ extern "C" int trt_settings_tfx_sharpness_int();
 extern "C" int trt_settings_tfx_disable_depth_int();
 extern "C" int trt_settings_tfx_disable_hud_int();
 extern "C" int trt_settings_tfx_disable_camera_int();
+extern "C" int trt_settings_tfx_frame_gen_int();
+extern "C" int trt_settings_tfx_profile_fg_int();
+extern "C" int trt_settings_tfx_profile_depth_int();
+extern "C" const char* trt_settings_tfx_profile_reason_str();
 
 } // namespace longan
 

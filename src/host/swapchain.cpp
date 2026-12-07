@@ -45,6 +45,7 @@ namespace longan {
 // ui.cpp: composites the in-game overlay into the backbuffer (Present hook).
 void ui_overlay_composite();
 bool ui_overlay_is_open();
+void ui_set_swapchain(void* swapchain_v);
 
 namespace {
 winrt::com_ptr<IUnknown> g_window;
@@ -633,6 +634,10 @@ HRESULT resize_d3d11_backbuffers(u32 width, u32 height, u32 format) {
 
 void release_tfx_easu_target();
 void release_tfx_fg_targets();
+HANDLE g_tfx_waitable_handle = nullptr;
+bool g_tfx_waitable_active = false;
+void close_tfx_waitable_handle();
+bool ensure_tfx_waitable_swapchain(bool want_waitable);
 
 void release_guest_backbuffer() {
   g_active_buffer_serial = 0;
@@ -652,6 +657,7 @@ int TRT_GUEST_ABI configure_d3d11_swapchain(u32 width, u32 height, u32 format,
                                           u32 buffer_count, u32 swap_effect,
                                           u32 sample_count, u32 sample_quality) {
   if (!g_swap || !g_device || !width || !height) return E_INVALIDARG;
+  ensure_tfx_waitable_swapchain(trt_gpu_tfx_fg_is_active() != 0);
   const bool tfx_scaled = trt_gpu_tfx_is_enabled() != 0 && (width != g_w || height != g_h);
   const u32 swap_w = tfx_scaled ? g_w : width;
   const u32 swap_h = tfx_scaled ? g_h : height;
@@ -1578,6 +1584,88 @@ struct d3d11_tfx_fg_pipe {
   bool logged_camera_active = false;
 } g_tfx_fg;
 
+// Non-blocking D3D11 GPU timestamp query ring for TFX FG + upscale cost (Phase 3 adaptive headroom).
+constexpr u32 kTfxTimingSlots = 3u;
+struct tfx_timing_slot {
+  winrt::com_ptr<ID3D11Query> disjoint;
+  winrt::com_ptr<ID3D11Query> ts_begin;
+  winrt::com_ptr<ID3D11Query> ts_end;
+  bool pending = false;
+  float wall_ms = 0.0f;
+};
+struct tfx_timing_ring {
+  tfx_timing_slot slots[kTfxTimingSlots];
+  u32 cursor = 0u;
+  bool init_attempted = false;
+  bool supported = false;
+  float last_fg_gpu_ms = 0.0f;
+  std::chrono::steady_clock::time_point last_present_end{};
+} g_tfx_timing;
+
+void reset_tfx_timing_ring() {
+  for (auto& s : g_tfx_timing.slots) {
+    s.disjoint = nullptr;
+    s.ts_begin = nullptr;
+    s.ts_end = nullptr;
+    s.pending = false;
+    s.wall_ms = 0.0f;
+  }
+  g_tfx_timing.cursor = 0u;
+  g_tfx_timing.init_attempted = false;
+  g_tfx_timing.supported = false;
+  g_tfx_timing.last_fg_gpu_ms = 0.0f;
+  g_tfx_timing.last_present_end = {};
+}
+
+bool ensure_tfx_timing_ring() {
+  if (g_tfx_timing.supported) return true;
+  if (g_tfx_timing.init_attempted || !g_device) return false;
+  g_tfx_timing.init_attempted = true;
+  const D3D11_QUERY_DESC dq{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+  const D3D11_QUERY_DESC tq{D3D11_QUERY_TIMESTAMP, 0};
+  for (auto& s : g_tfx_timing.slots) {
+    if (FAILED(g_device->CreateQuery(&dq, s.disjoint.put())) ||
+        FAILED(g_device->CreateQuery(&tq, s.ts_begin.put())) ||
+        FAILED(g_device->CreateQuery(&tq, s.ts_end.put()))) {
+      reset_tfx_timing_ring();
+      g_tfx_timing.init_attempted = true;
+      return false;
+    }
+  }
+  g_tfx_timing.supported = true;
+  return true;
+}
+
+void poll_tfx_timing_ring() {
+  if (!g_tfx_timing.supported || !g_ctx) return;
+  for (u32 off = 1u; off <= kTfxTimingSlots; ++off) {
+    auto& s = g_tfx_timing.slots[(g_tfx_timing.cursor + off) % kTfxTimingSlots];
+    if (!s.pending) continue;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+    const HRESULT hr0 = g_ctx->GetData(s.disjoint.get(), &dj, sizeof(dj),
+                                       D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (hr0 == S_FALSE) break;
+    if (FAILED(hr0)) {
+      s.pending = false;
+      continue;
+    }
+    UINT64 t0 = 0, t1 = 0;
+    const HRESULT hr1 = g_ctx->GetData(s.ts_begin.get(), &t0, sizeof(t0),
+                                       D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    const HRESULT hr2 = g_ctx->GetData(s.ts_end.get(), &t1, sizeof(t1),
+                                       D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (hr1 == S_FALSE || hr2 == S_FALSE) break;
+    s.pending = false;
+    if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && !dj.Disjoint && dj.Frequency > 0 && t1 >= t0) {
+      const float gpu_ms =
+          static_cast<float>(static_cast<double>(t1 - t0) * 1000.0 /
+                             static_cast<double>(dj.Frequency));
+      g_tfx_timing.last_fg_gpu_ms = gpu_ms;
+      trt_gpu_report_tfx_timing(gpu_ms, -1.0f);
+    }
+  }
+}
+
 bool compile_tfx_cs(const char* macro_name, winrt::com_ptr<ID3D11ComputeShader>& out_cs) {
   tfx_shader_include incl;
   const D3D_SHADER_MACRO macros[] = {{macro_name, "1"}, {nullptr, nullptr}};
@@ -2277,6 +2365,7 @@ void release_tfx_fg_targets() {
   g_tfx_fg.frame_idx = 0;
   g_tfx_fg.logged_active = false;
   g_tfx_fg.logged_camera_active = false;
+  reset_tfx_timing_ring();
 }
 
 void TRT_GUEST_ABI capture_tfx_pre_hud() {
@@ -2457,6 +2546,9 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
     return (int)E_FAIL;
   }
 
+  const auto tfx_wall_start = std::chrono::steady_clock::now();
+  tfx_timing_slot* timing_slot = nullptr;
+
   const auto budget = trt_tfx_estimate_memory(
       eff.pass, sd.Width, sd.Height, dd.Width, dd.Height, bpp, src_has_srv,
       sample_count, fg_requested,
@@ -2485,6 +2577,15 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
         g_ctx->SwapDeviceContextState(guest_state.get(), nullptr);
         begin_guest_draw_sample();
         return (int)S_FALSE;
+      }
+      poll_tfx_timing_ring();
+      if (ensure_tfx_timing_ring()) {
+        auto& cand = g_tfx_timing.slots[g_tfx_timing.cursor];
+        if (!cand.pending) {
+          timing_slot = &cand;
+          g_ctx->Begin(timing_slot->disjoint.get());
+          g_ctx->End(timing_slot->ts_begin.get());
+        }
       }
       const bool curr_depth_ok =
           (desc->depth_enabled != 0u && desc->depth_resource != nullptr)
@@ -2540,6 +2641,10 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
                                     g_tfx_fg.frame_idx, is_srgb,
                                     depth_active, depth_inverted, cb_hud,
                                     camera_req, cam_hud_rects, cam_hud_count, &cam_res)) {
+        if (timing_slot) {
+          g_ctx->End(timing_slot->disjoint.get());
+          timing_slot->pending = false;
+        }
         g_ctx->ClearState();
         g_ctx->SwapDeviceContextState(guest_state.get(), nullptr);
         draw_guest_pointer();
@@ -2688,6 +2793,24 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
   g_ctx->ClearState();
   g_ctx->SwapDeviceContextState(guest_state.get(), nullptr);
 
+  if (timing_slot) {
+    g_ctx->End(timing_slot->ts_end.get());
+    g_ctx->End(timing_slot->disjoint.get());
+    timing_slot->pending = true;
+    timing_slot->wall_ms =
+        std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tfx_wall_start)
+            .count();
+    g_tfx_timing.cursor = (g_tfx_timing.cursor + 1u) % kTfxTimingSlots;
+    if (!g_tfx_timing.supported) {
+      trt_gpu_report_tfx_timing(timing_slot->wall_ms, -1.0f);
+    }
+  } else if (fg_requested && desc->frame_gen_stage == TRT_TFX_FG_STAGE_INTERPOLATE) {
+    const float wall_ms =
+        std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tfx_wall_start)
+            .count();
+    trt_gpu_report_tfx_timing(wall_ms, -1.0f);
+  }
+
   if (ok && g_tfx_pipe.logged_pass != eff.pass) {
     g_tfx_pipe.logged_pass = eff.pass;
     char line[192];
@@ -2770,6 +2893,13 @@ void publish_gpu_hooks() {
   hooks.composite_overlay = &composite_overlay;
   hooks.upscale_d3d11_present = &upscale_d3d11_present;
   hooks.capture_tfx_pre_hud = &capture_tfx_pre_hud;
+  hooks.wait_tfx_present_slot = [](u32 timeout_ms) -> int TRT_GUEST_ABI {
+    if (!g_tfx_waitable_active || !g_tfx_waitable_handle) return 1;
+    const DWORD wait_rc = WaitForSingleObjectEx(g_tfx_waitable_handle, timeout_ms, TRUE);
+    if (wait_rc == WAIT_OBJECT_0) return 0;
+    if (wait_rc == WAIT_TIMEOUT) return 1;
+    return -1;
+  };
   hooks.d3d11on12_create = [](void* dev, u32 flags, const void* levels,
                               u32 count, void* const* queues, u32 num_queues,
                               u32 node_mask, void** out_dev, void** out_ctx,
@@ -2828,8 +2958,17 @@ void install_overlay_present_detour(IDXGISwapChain* sc) {
   longan::log_line("swapchain: overlay present detour installed");
 }
 
-HRESULT create_d3d11_corewindow_swapchain() {
+void close_tfx_waitable_handle() {
+  if (g_tfx_waitable_handle) {
+    CloseHandle(g_tfx_waitable_handle);
+    g_tfx_waitable_handle = nullptr;
+  }
+  g_tfx_waitable_active = false;
+}
+
+HRESULT create_d3d11_corewindow_swapchain(bool waitable_fg = false) {
   if (!g_device || !g_factory || !g_window) return E_FAIL;
+  close_tfx_waitable_handle();
   g_rtv = nullptr;
   g_swap3 = nullptr;
   g_swap = nullptr;
@@ -2839,21 +2978,39 @@ HRESULT create_d3d11_corewindow_swapchain() {
   sc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
   sc.SampleDesc.Count = 1;
   sc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-  sc.BufferCount = 2;
+  sc.BufferCount = waitable_fg ? 3u : 2u;
   sc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-  sc.Flags = 0;
-  const HRESULT hr = g_factory->CreateSwapChainForCoreWindow(
+  sc.Flags = waitable_fg ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;
+  HRESULT hr = g_factory->CreateSwapChainForCoreWindow(
       g_device.get(), g_window.get(), &sc, nullptr, g_swap.put());
+  if (FAILED(hr) && waitable_fg) {
+    // Graceful fallback if driver rejects waitable CoreWindow swapchain.
+    waitable_fg = false;
+    sc.BufferCount = 2u;
+    sc.Flags = 0u;
+    hr = g_factory->CreateSwapChainForCoreWindow(
+        g_device.get(), g_window.get(), &sc, nullptr, g_swap.put());
+  }
   if (FAILED(hr)) return hr;
   g_backbuffer_width = sc.Width;
   g_backbuffer_height = sc.Height;
   g_backbuffer_format = sc.Format;
   g_swap3 = g_swap.try_as<IDXGISwapChain3>();
+  if (waitable_fg && g_swap3) {
+    g_swap3->SetMaximumFrameLatency(2u);
+    HANDLE h = g_swap3->GetFrameLatencyWaitableObject();
+    if (h) {
+      g_tfx_waitable_handle = h;
+      g_tfx_waitable_active = true;
+      longan::log_line("tfx: CoreWindow waitable swapchain active (latency=2, buffers=3)");
+    }
+  }
   winrt::com_ptr<ID3D11Texture2D> back;
   HRESULT buffer_hr = g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), back.put_void());
   if (SUCCEEDED(buffer_hr))
     buffer_hr = g_device->CreateRenderTargetView(back.get(), nullptr, g_rtv.put());
   if (FAILED(buffer_hr)) {
+    close_tfx_waitable_handle();
     g_swap3 = nullptr;
     g_swap = nullptr;
   }
@@ -2862,6 +3019,21 @@ HRESULT create_d3d11_corewindow_swapchain() {
   // 0.2.19.0 good -> 0.2.25.0 bad; isolation and multithread toggles
   // exonerated). Kept inert until the interaction is understood.
   return buffer_hr;
+}
+
+bool ensure_tfx_waitable_swapchain(bool want_waitable) {
+  if (g_in_d3d12 || !g_device || !g_factory || !g_window) return false;
+  if (want_waitable == g_tfx_waitable_active) return true;
+  unbind_launcher_target();
+  longan::ui_set_swapchain(nullptr);
+  g_rtv = nullptr;
+  g_swap3 = nullptr;
+  g_swap = nullptr;
+  if (g_ctx) g_ctx->Flush();
+  const HRESULT hr = create_d3d11_corewindow_swapchain(want_waitable);
+  longan::ui_set_swapchain(g_swap.get());
+  publish_gpu_hooks();
+  return SUCCEEDED(hr);
 }
 } // namespace
 
@@ -3160,7 +3332,9 @@ void swapchain_restore_d3d11() {
   if (!g_in_d3d12) return;
   g_d3d12_swap = nullptr;
   g_in_d3d12 = false;
-  create_d3d11_corewindow_swapchain();
+  ui_set_swapchain(nullptr);
+  create_d3d11_corewindow_swapchain(false);
+  ui_set_swapchain(g_swap.get());
   publish_gpu_hooks();
 }
 
@@ -3169,6 +3343,9 @@ void swapchain_restore_launcher_format() {
   if (g_guest_backbuffer) release_guest_backbuffer();
   release_tfx_easu_target();
   release_tfx_fg_targets();
+  if (g_tfx_waitable_active) {
+    ensure_tfx_waitable_swapchain(false);
+  }
   if (g_rtv && g_backbuffer_width == g_w && g_backbuffer_height == g_h &&
       g_backbuffer_format == DXGI_FORMAT_B8G8R8A8_UNORM)
     return;
@@ -3253,6 +3430,7 @@ void swapchain_shutdown() {
   g_blit_pipe = {};
   g_tfx_pipe = {};
   release_tfx_fg_targets();
+  close_tfx_waitable_handle();
   g_tfx_fg = {};
   trt_gpu_set_tfx_allocated_bytes(0);
   d3d9_rt::shutdown();

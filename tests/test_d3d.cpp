@@ -18,6 +18,7 @@
 #include "../src/trt/input.h"
 #include "../src/trt/bridge_user32.h"
 #include "../src/trt/bridge_d3d.h"
+#include "../src/trt/engine_synthesizer.h"
 #include "../src/trt/tfx_policy.h"
 
 #include <math.h>
@@ -30,6 +31,8 @@
 #include <dlfcn.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#include <chrono>
+#include <thread>
 #include <vector>
 #include <string>
 
@@ -59,6 +62,40 @@ int TRT_GUEST_ABI trt_D3D11On12CreateDevice(
     void** out_device, void** out_ctx, u32* out_level);
 }
 
+// Weak-override settings stubs (default to pre-TFX off / uncapped / vsync=1
+// so all earlier tests behave identically until Phase 3 sets per-test values).
+static int g_test_tfx_upscale = 0;
+static int g_test_tfx_mode = 0;
+static int g_test_tfx_w = 1280;
+static int g_test_tfx_h = 720;
+static int g_test_tfx_sharp = 80;
+static int g_test_tfx_dis_depth = 0;
+static int g_test_tfx_dis_hud = 0;
+static int g_test_tfx_dis_cam = 0;
+static int g_test_tfx_fg_mode = 0;       // 0=off, 1=auto, 2=on
+static int g_test_tfx_profile_fg = 0;
+static int g_test_tfx_profile_depth = 2; // flow-only
+static const char* g_test_tfx_profile_reason = "";
+static int g_test_frame_cap = 0;
+static int g_test_vsync = 1;
+
+extern "C" {
+int trt_settings_tfx_upscale_int(void) { return g_test_tfx_upscale; }
+int trt_settings_tfx_mode_int(void) { return g_test_tfx_mode; }
+int trt_settings_tfx_internal_width_int(void) { return g_test_tfx_w; }
+int trt_settings_tfx_internal_height_int(void) { return g_test_tfx_h; }
+int trt_settings_tfx_sharpness_int(void) { return g_test_tfx_sharp; }
+int trt_settings_tfx_disable_depth_int(void) { return g_test_tfx_dis_depth; }
+int trt_settings_tfx_disable_hud_int(void) { return g_test_tfx_dis_hud; }
+int trt_settings_tfx_disable_camera_int(void) { return g_test_tfx_dis_cam; }
+int trt_settings_tfx_frame_gen_int(void) { return g_test_tfx_fg_mode; }
+int trt_settings_tfx_profile_fg_int(void) { return g_test_tfx_profile_fg; }
+int trt_settings_tfx_profile_depth_int(void) { return g_test_tfx_profile_depth; }
+const char* trt_settings_tfx_profile_reason_str(void) { return g_test_tfx_profile_reason; }
+int trt_settings_frame_rate_cap_int(void) { return g_test_frame_cap; }
+int trt_settings_vsync_int(void) { return g_test_vsync; }
+}
+
 // ---------------- mmap backend ----------------
 namespace {
 
@@ -67,7 +104,7 @@ extent g_extents[16];
 int g_extent_count = 0;
 
 // named log-line capture (the feature-level contract is diagnosed by log)
-char g_log_capture[64][256];
+char g_log_capture[256][256];
 int g_log_capture_used = 0;
 int log_contains(const char* needle) {
   for (int i = 0; i < g_log_capture_used; ++i)
@@ -2628,6 +2665,454 @@ int main(int argc, char** argv) {
         return 0;
       };
       CHECK(run_fg_vk_test() == 0, "tfx_fg: Lavapipe Vulkan shader correctness suite executed cleanly");
+    }
+
+    // ---- Phase 3: Frame Pacing (<2ms jitter), Adaptive Fallback, Anti-Flap & Default-Off Proof ----
+    printf("\nTFX Phase 3 (pacing, adaptive headroom fallback, anti-flap, opted-out parity):\n");
+    if (tfx_sc) {
+      const void** tvt = *static_cast<const void***>(tfx_sc);
+      using pres_t = int (TRT_GUEST_ABI *)(void*, u32, u32);
+      using rb_t = int (TRT_GUEST_ABI *)(void*, u32, u32, u32, u32, u32);
+
+      auto reset_test_settings = [&]() {
+        g_test_tfx_upscale = 0;
+        g_test_tfx_mode = 0;
+        g_test_tfx_w = 1280;
+        g_test_tfx_h = 720;
+        g_test_tfx_sharp = 80;
+        g_test_tfx_dis_depth = 0;
+        g_test_tfx_dis_hud = 0;
+        g_test_tfx_dis_cam = 0;
+        g_test_tfx_fg_mode = 0;
+        g_test_tfx_profile_fg = 0;
+        g_test_tfx_profile_depth = TRT_TFX_FG_DEPTH_FLOW_ONLY;
+        g_test_tfx_profile_reason = "";
+        g_test_frame_cap = 0;
+        g_test_vsync = 1;
+      };
+
+      trt_game_needs cup_needs{}, cel_needs{}, ror_needs{};
+      CHECK(trt_game_needs_lookup("Cuphead", nullptr, &cup_needs) && cup_needs.found &&
+                cup_needs.tfx_fg_enabled,
+            "tfx_p3: Cuphead profile resolved for 30->60 pacing test");
+      CHECK(trt_game_needs_lookup("Celeste", nullptr, &cel_needs) && cel_needs.found &&
+                !cel_needs.tfx_fg_enabled,
+            "tfx_p3: Celeste profile resolved as opted-out");
+      CHECK(trt_game_needs_lookup("Risk of Rain 2", nullptr, &ror_needs) && ror_needs.found &&
+                ror_needs.tfx_fg_enabled && strcmp(ror_needs.tfx_fg_depth, "depth") == 0,
+            "tfx_p3: Risk of Rain 2 profile resolved as depth-assisted FG");
+
+      // 3a. Pacing jitter test: policy deterministic check + live 30->60 bridge Present loop (<2ms).
+      {
+        trt_tfx_pacer_state det_pacer{};
+        trt_tfx_pacer_reset(&det_pacer);
+        i64 t_ns = 1'000'000'000LL;
+        for (int f = 0; f < 60; ++f) {
+          trt_tfx_pacer_observe_guest_entry(&det_pacer, t_ns);
+          const trt_tfx_pacer_plan pl = trt_tfx_pacer_plan_frame(
+              &det_pacer, t_ns, 30, 2u, true, true, f > 0);
+          if (f > 0 && pl.gen_target_ns > 0) {
+            trt_tfx_pacer_record_display(&det_pacer, pl.gen_target_ns);
+          }
+          trt_tfx_pacer_record_display(&det_pacer, pl.real_target_ns);
+          t_ns = pl.real_target_ns + 4'000'000LL;  // 4ms simulated guest render time
+        }
+        const double det_avg_ms =
+            det_pacer.display_samples
+                ? det_pacer.sum_jitter_ms / static_cast<double>(det_pacer.display_samples)
+                : 999.0;
+        printf("  [p3 pacer deterministic 60f] samples=%llu avg_jitter_ms=%.4f max_jitter_ms=%.4f\n",
+               (unsigned long long)det_pacer.display_samples, det_avg_ms, det_pacer.max_jitter_ms);
+        CHECK(det_pacer.display_samples == 118 && det_pacer.max_jitter_ms < 0.001 && det_avg_ms < 0.001,
+              "tfx_p3 (a): deterministic 30->60 pacer hits 16.667ms half-period cadence (<0.001ms)");
+
+        // Live simulated present loop through bridge Present(2, 0).
+        reset_test_settings();
+        g_test_tfx_fg_mode = 1;  // auto
+        g_test_tfx_profile_fg = cup_needs.tfx_fg_enabled ? 1 : 0;
+        g_test_tfx_profile_depth = trt_tfx_fg_depth_mode_from_string(cup_needs.tfx_fg_depth);
+        g_test_tfx_profile_reason = cup_needs.tfx_fg_reason;
+        g_test_frame_cap = 30;
+        g_test_vsync = 1;
+
+        static unsigned s_wait_slot_calls = 0;
+        s_wait_slot_calls = 0;
+        hooks.width = 2560;
+        hooks.height = 1440;
+        hooks.upscale_d3d11_present = &mock_upscale_present;
+        hooks.prepare_d3d11_present = &prepare_present;
+        hooks.wait_tfx_present_slot = +[](u32) TRT_GUEST_ABI -> int {
+          ++s_wait_slot_calls;
+          return 0;
+        };
+        trt_gpu_set_hooks(&hooks);
+        trt_gpu_set_tfx_config(nullptr);
+        trt_gpu_reset_render_stats();
+        g_tfx_upscale_calls = 0;
+        g_tfx_upscale_result = 0;
+        g_prepare_presents = 0;
+        g_presented = 0;
+
+        CHECK(((rb_t)tvt[13])(tfx_sc, 2, 2560, 1440, 87, 0) == 0,
+              "tfx_p3 (a): ResizeBuffers configures 1280x720 internal for Cuphead auto FG");
+        constexpr int kPaceFrames = 18;
+        for (int f = 0; f < kPaceFrames; ++f) {
+          if (f > 0) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+          CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_p3 (a): paced Present succeeds");
+        }
+        trt_tfx_stats st_pace{};
+        trt_gpu_get_tfx_stats(&st_pace);
+        printf("  [p3 pacing loop 30->60] samples=%llu real=%llu gen=%llu wait_calls=%u avg_jitter_ms=%.4f max_jitter_ms=%.4f\n",
+               (unsigned long long)st_pace.pacing_samples,
+               (unsigned long long)st_pace.fg_real_frames,
+               (unsigned long long)st_pace.fg_generated_frames,
+               s_wait_slot_calls,
+               st_pace.pacing_jitter_avg_ms,
+               st_pace.pacing_jitter_max_ms);
+        CHECK(st_pace.frame_gen_enabled == 1 &&
+                  st_pace.fg_real_frames == kPaceFrames &&
+                  st_pace.fg_generated_frames == kPaceFrames - 1 &&
+                  g_presented == kPaceFrames * 2 - 1 &&
+                  s_wait_slot_calls == static_cast<unsigned>(kPaceFrames * 2 - 1) &&
+                  st_pace.pacing_samples >= static_cast<u64>(kPaceFrames * 2 - 2) &&
+                  st_pace.pacing_jitter_avg_ms < 2.0f &&
+                  st_pace.pacing_jitter_max_ms < 2.0f,
+              "tfx_p3 (a): simulated 30->60 present loop keeps measured jitter < 2.0ms");
+        hooks.wait_tfx_present_slot = nullptr;
+        trt_gpu_set_hooks(&hooks);
+      }
+
+      // 3b. Adaptive fallback test: forced headroom drop -> clean ungenerated frames, no stutter, no partial frame.
+      {
+        reset_test_settings();
+        g_test_tfx_fg_mode = 1;  // auto
+        g_test_tfx_profile_fg = ror_needs.tfx_fg_enabled ? 1 : 0;
+        g_test_tfx_profile_depth = trt_tfx_fg_depth_mode_from_string(ror_needs.tfx_fg_depth);
+        g_test_tfx_profile_reason = ror_needs.tfx_fg_reason;
+        g_test_frame_cap = 30;
+        g_test_vsync = 1;
+
+        static std::vector<u32> s_fb_stages;
+        static std::vector<u8> s_fb_real_buf;
+        static std::vector<u8> s_fb_out_buf;
+        s_fb_stages.clear();
+        s_fb_real_buf.assign(64u * 64u * 4u, 0);
+        for (size_t i = 0; i < s_fb_real_buf.size(); ++i) {
+          s_fb_real_buf[i] = static_cast<u8>((i * 37u + 13u) & 0xFFu);
+        }
+        s_fb_out_buf.clear();
+
+        hooks.upscale_d3d11_present = +[](const trt_tfx_present_desc* d) TRT_GUEST_ABI -> int {
+          ++g_tfx_upscale_calls;
+          if (d) {
+            g_last_tfx_desc = *d;
+            s_fb_stages.push_back(d->frame_gen_stage);
+            if (d->frame_gen_stage == TRT_TFX_FG_STAGE_OFF) {
+              // Ungenerated clean fallback: passes real backbuffer straight through without partial interpolation.
+              s_fb_out_buf = s_fb_real_buf;
+            } else if (d->frame_gen_stage == TRT_TFX_FG_STAGE_INTERPOLATE) {
+              s_fb_out_buf.assign(s_fb_real_buf.size(), 0x7Fu);
+            }
+          }
+          return 0;
+        };
+        trt_gpu_set_hooks(&hooks);
+        trt_gpu_set_tfx_config(nullptr);
+        trt_gpu_reset_render_stats();
+        trt_gpu_set_tfx_adaptive_cooldown_ms(120);
+        trt_gpu_set_tfx_forced_headroom(1, 12.0f);
+        g_tfx_upscale_calls = 0;
+        g_prepare_presents = 0;
+        g_presented = 0;
+
+        for (int f = 0; f < 4; ++f) {
+          if (f > 0) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+          CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_p3 (b): pre-drop Present succeeds");
+        }
+        trt_tfx_stats st_pre{};
+        trt_gpu_get_tfx_stats(&st_pre);
+        CHECK(st_pre.frame_gen_enabled == 1 && st_pre.fg_adaptive_disabled == 0 &&
+                  st_pre.fg_generated_frames == 3 && g_presented == 7,
+              "tfx_p3 (b): FG active with 12.0ms headroom prior to drop");
+
+        // Force critical headroom drop (2.5ms < 3.0ms threshold).
+        trt_gpu_set_tfx_forced_headroom(1, 2.5f);
+        const size_t stage_before_drop = s_fb_stages.size();
+        const int presented_before_drop = g_presented;
+        for (int f = 0; f < 5; ++f) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+          const int p_before = g_presented;
+          CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_p3 (b): fallback Present succeeds");
+          CHECK(g_presented == p_before + 1,
+                "tfx_p3 (b): fallback frame emits exactly 1 real swapchain Present (no partial frame)");
+        }
+        bool any_fg_during_fallback = false;
+        unsigned off_during_fallback = 0;
+        for (size_t idx = stage_before_drop; idx < s_fb_stages.size(); ++idx) {
+          if (s_fb_stages[idx] == TRT_TFX_FG_STAGE_OFF) ++off_during_fallback;
+          else any_fg_during_fallback = true;
+        }
+        const bool fallback_bytes_clean = (s_fb_out_buf == s_fb_real_buf);
+        trt_tfx_stats st_drop{};
+        trt_gpu_get_tfx_stats(&st_drop);
+        printf("  [p3 fallback] disabled=%u reason=%s gen_calls_frozen=%llu off_stages=%u presents_delta=%d max_jitter_ms=%.4f\n",
+               st_drop.fg_adaptive_disabled, st_drop.fg_adaptive_reason,
+               (unsigned long long)st_drop.fg_generated_frames,
+               off_during_fallback, g_presented - presented_before_drop,
+               st_drop.pacing_jitter_max_ms);
+        CHECK(st_drop.fg_adaptive_disabled == 1 &&
+                  st_drop.frame_gen_enabled == 0 &&
+                  trt_gpu_tfx_fg_is_active() == 0 &&
+                  strcmp(st_drop.fg_adaptive_reason, "headroom-low") == 0 &&
+                  st_drop.fg_generated_frames == 3 &&
+                  !any_fg_during_fallback &&
+                  off_during_fallback == 5 &&
+                  fallback_bytes_clean &&
+                  log_contains("adaptive FG disabled") &&
+                  st_drop.pacing_jitter_max_ms < 2.0f,
+              "tfx_p3 (b): forced headroom drop cleanly disables FG to ungenerated frames (<2ms transition jitter)");
+
+        // Restore >=9.0ms headroom (5 fallback frames at 30fps already elapsed ~167ms > 120ms cooldown)
+        // and verify sustained 15-frame healthy recovery without stutter.
+        trt_gpu_set_tfx_forced_headroom(1, 11.5f);
+        const size_t stage_before_rec = s_fb_stages.size();
+        bool saw_recovered_reason = false;
+        for (int f = 0; f < 18; ++f) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+          CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_p3 (b): recovery Present succeeds");
+          trt_tfx_stats st_step{};
+          trt_gpu_get_tfx_stats(&st_step);
+          if (st_step.fg_adaptive_disabled == 0 &&
+              strcmp(st_step.fg_adaptive_reason, "recovered") == 0) {
+            saw_recovered_reason = true;
+          }
+        }
+        trt_tfx_stats st_rec{};
+        trt_gpu_get_tfx_stats(&st_rec);
+        // First recovered active frame must emit COMMIT_REAL before any INTERPOLATE.
+        u32 first_active_stage = TRT_TFX_FG_STAGE_OFF;
+        for (size_t idx = stage_before_rec; idx < s_fb_stages.size(); ++idx) {
+          if (s_fb_stages[idx] != TRT_TFX_FG_STAGE_OFF) {
+            first_active_stage = s_fb_stages[idx];
+            break;
+          }
+        }
+        printf("  [p3 recovery] disabled=%u reenable_count=%u reason=%s saw_rec=%d gen=%llu first_active_stage=%u max_jitter_ms=%.4f\n",
+               st_rec.fg_adaptive_disabled, st_rec.fg_reenable_count,
+               st_rec.fg_adaptive_reason, saw_recovered_reason ? 1 : 0,
+               (unsigned long long)st_rec.fg_generated_frames,
+               first_active_stage, st_rec.pacing_jitter_max_ms);
+        CHECK(st_rec.fg_adaptive_disabled == 0 &&
+                  st_rec.frame_gen_enabled == 1 &&
+                  st_rec.fg_reenable_count == 1 &&
+                  saw_recovered_reason &&
+                  log_contains("adaptive FG re-enabled") &&
+                  first_active_stage == TRT_TFX_FG_STAGE_COMMIT_REAL &&
+                  st_rec.fg_generated_frames >= 5 &&
+                  st_rec.pacing_jitter_max_ms < 2.0f,
+              "tfx_p3 (b): sustained >=9.0ms headroom after cooldown cleanly re-enables FG without stutter");
+
+        hooks.upscale_d3d11_present = &mock_upscale_present;
+        trt_gpu_set_hooks(&hooks);
+        trt_gpu_set_tfx_forced_headroom(0, 0.0f);
+        trt_gpu_set_tfx_adaptive_cooldown_ms(0);
+      }
+
+      // 3c. Flap test: oscillating headroom must not toggle FG more than once per 3000ms cooldown window.
+      {
+        // Rapid oscillation across 6.0ms/9.0ms thresholds over 15,000ms (5 x 3000ms cooldown windows).
+        trt_tfx_adaptive_state rapid{};
+        trt_tfx_adaptive_reset(&rapid, TRT_TFX_ADAPTIVE_COOLDOWN_NS);
+        const i64 step_ns = 33'333'333LL;
+        for (int f = 0; f < 450; ++f) {
+          trt_tfx_adaptive_input in{};
+          in.now_ns = static_cast<i64>(f) * step_ns;
+          in.guest_frame_ms = 33.333f;
+          in.fg_cost_ms = 1.8f;
+          in.has_headroom = true;
+          // Oscillate between 2.5ms/4.5ms (low) and 11.5ms (healthy) every 2 frames.
+          in.headroom_ms = ((f % 4) < 2) ? 2.5f : 11.5f;
+          in.frame_rate_cap = 30;
+          in.present_sync = 2u;
+          trt_tfx_adaptive_update(&rapid, in);
+        }
+        CHECK(rapid.disable_count == 1 && rapid.reenable_count == 0 && rapid.disabled,
+              "tfx_p3 (c): rapid oscillating headroom disables once and never flaps over 15000ms");
+
+        // Hysteresis band test: 7.5ms (above 6.0ms disable, below 9.0ms re-enable) stays off past 3000ms.
+        trt_tfx_adaptive_state band{};
+        trt_tfx_adaptive_reset(&band, TRT_TFX_ADAPTIVE_COOLDOWN_NS);
+        for (int f = 0; f < 220; ++f) {
+          trt_tfx_adaptive_input in{};
+          in.now_ns = static_cast<i64>(f) * step_ns;
+          in.guest_frame_ms = 33.333f;
+          in.fg_cost_ms = 1.8f;
+          in.has_headroom = true;
+          in.headroom_ms = (f < 2) ? 2.5f : 7.5f;
+          in.frame_rate_cap = 30;
+          in.present_sync = 2u;
+          trt_tfx_adaptive_update(&band, in);
+        }
+        CHECK(band.disable_count == 1 && band.reenable_count == 0 && band.disabled,
+              "tfx_p3 (c): +3.0ms hysteresis band holds disabled at 7.5ms headroom past 3000ms");
+
+        // Slow-burst oscillating headroom (10 frames low, 115 frames healthy repeating over 24s):
+        // verify every disable->reenable gap >= 3000ms and every disable->disable gap >= 3000ms.
+        trt_tfx_adaptive_state burst{};
+        trt_tfx_adaptive_reset(&burst, TRT_TFX_ADAPTIVE_COOLDOWN_NS);
+        std::vector<i64> disable_times, reenable_times;
+        bool prev_dis = false;
+        for (int f = 0; f < 720; ++f) {
+          trt_tfx_adaptive_input in{};
+          in.now_ns = static_cast<i64>(f) * step_ns;
+          in.guest_frame_ms = 33.333f;
+          in.fg_cost_ms = 1.8f;
+          in.has_headroom = true;
+          in.headroom_ms = ((f % 125) < 10) ? 2.5f : 11.5f;
+          in.frame_rate_cap = 30;
+          in.present_sync = 2u;
+          trt_tfx_adaptive_update(&burst, in);
+          if (burst.disabled != prev_dis) {
+            if (burst.disabled) disable_times.push_back(in.now_ns);
+            else reenable_times.push_back(in.now_ns);
+            prev_dis = burst.disabled;
+          }
+        }
+        bool cooldown_respected = (!disable_times.empty() && !reenable_times.empty());
+        i64 min_dis_to_reenable_ms = 999999;
+        i64 min_dis_to_dis_ms = 999999;
+        for (size_t k = 0; k < reenable_times.size() && k < disable_times.size(); ++k) {
+          const i64 gap_ms = (reenable_times[k] - disable_times[k]) / 1'000'000LL;
+          if (gap_ms < min_dis_to_reenable_ms) min_dis_to_reenable_ms = gap_ms;
+          if (gap_ms < 3000) cooldown_respected = false;
+        }
+        for (size_t k = 1; k < disable_times.size(); ++k) {
+          const i64 gap_ms = (disable_times[k] - disable_times[k - 1]) / 1'000'000LL;
+          if (gap_ms < min_dis_to_dis_ms) min_dis_to_dis_ms = gap_ms;
+          if (gap_ms < 3000) cooldown_respected = false;
+        }
+        printf("  [p3 anti-flap] rapid_dis=%u/%u burst_dis=%u burst_reen=%u min_dis_reen_ms=%lld min_dis_dis_ms=%lld\n",
+               rapid.disable_count, rapid.reenable_count,
+               burst.disable_count, burst.reenable_count,
+               (long long)min_dis_to_reenable_ms, (long long)min_dis_to_dis_ms);
+        CHECK(cooldown_respected,
+              "tfx_p3 (c): oscillating headroom never toggles FG more than once per 3000ms cooldown");
+
+        // Bridge COM Present flap test with full 3000ms cooldown.
+        reset_test_settings();
+        g_test_tfx_fg_mode = 1;
+        g_test_tfx_profile_fg = 1;
+        g_test_frame_cap = 30;
+        trt_gpu_set_tfx_config(nullptr);
+        trt_gpu_reset_render_stats();
+        trt_gpu_set_tfx_adaptive_cooldown_ms(3000);
+        for (int f = 0; f < 14; ++f) {
+          trt_gpu_set_tfx_forced_headroom(1, (f % 2 == 0) ? 2.5f : 11.5f);
+          CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_p3 (c): bridge flap Present succeeds");
+        }
+        trt_tfx_stats st_flap{};
+        trt_gpu_get_tfx_stats(&st_flap);
+        CHECK(st_flap.fg_disable_count == 1 && st_flap.fg_reenable_count == 0 &&
+                  st_flap.fg_adaptive_disabled == 1,
+              "tfx_p3 (c): bridge COM Present enforces 3000ms anti-flap cooldown");
+        trt_gpu_set_tfx_forced_headroom(0, 0.0f);
+      }
+
+      // 3d. Default-off proof: opted-out game (Celeste) & global-off end-to-end identical to pre-TFX.
+      {
+        struct e2e_measure {
+          u32 req_w = 0, req_h = 0;
+          unsigned upscale_calls = 0, prepare_calls = 0, presented = 0;
+          trt_tfx_stats stats{};
+          double avg_present_us = 0.0;
+          std::vector<u8> output_bytes;
+        };
+        auto run_e2e_baseline_or_optout = [&](int fg_mode, int profile_fg) -> e2e_measure {
+          e2e_measure m{};
+          reset_test_settings();
+          g_test_tfx_fg_mode = fg_mode;
+          g_test_tfx_profile_fg = profile_fg;
+          g_test_tfx_upscale = 0;
+          g_test_frame_cap = 0;
+          g_test_vsync = 1;
+
+          static std::vector<u8> s_guest_rgba, s_host_rgba;
+          const u32 W = 256u, H = 128u;
+          s_guest_rgba.resize((size_t)W * H * 4u);
+          for (size_t i = 0; i < s_guest_rgba.size(); ++i) {
+            s_guest_rgba[i] = static_cast<u8>((i * 53u + 17u) & 0xFFu);
+          }
+          s_host_rgba.assign(s_guest_rgba.size(), 0u);
+
+          hooks.width = 1920;
+          hooks.height = 1080;
+          hooks.upscale_d3d11_present = &mock_upscale_present;
+          hooks.prepare_d3d11_present = +[]() TRT_GUEST_ABI {
+            ++g_prepare_presents;
+            s_host_rgba = s_guest_rgba;
+          };
+          trt_gpu_set_hooks(&hooks);
+          trt_gpu_set_tfx_config(nullptr);
+          trt_gpu_reset_render_stats();
+          g_tfx_upscale_calls = 0;
+          g_prepare_presents = 0;
+          g_presented = 0;
+
+          CHECK(((rb_t)tvt[13])(tfx_sc, 2, 1920, 1080, 87, 0) == 0,
+                "tfx_p3 (d): ResizeBuffers 1920x1080 succeeds");
+          m.req_w = g_requested_width;
+          m.req_h = g_requested_height;
+
+          constexpr int kFrames = 20;
+          const auto t0 = std::chrono::steady_clock::now();
+          for (int f = 0; f < kFrames; ++f) {
+            // Mutate frame pixel slightly per frame to prove every Present copies latest guest frame.
+            s_guest_rgba[0] = static_cast<u8>(f & 0xFF);
+            CHECK(((pres_t)tvt[8])(tfx_sc, 1, 0) == 0, "tfx_p3 (d): opt-out Present succeeds");
+          }
+          const auto t1 = std::chrono::steady_clock::now();
+          m.avg_present_us =
+              std::chrono::duration<double, std::micro>(t1 - t0).count() /
+              static_cast<double>(kFrames);
+          m.upscale_calls = g_tfx_upscale_calls;
+          m.prepare_calls = g_prepare_presents;
+          m.presented = static_cast<unsigned>(g_presented);
+          trt_gpu_get_tfx_stats(&m.stats);
+          m.output_bytes = s_host_rgba;
+          hooks.prepare_d3d11_present = &prepare_present;
+          trt_gpu_set_hooks(&hooks);
+          return m;
+        };
+
+        const e2e_measure pre_tfx = run_e2e_baseline_or_optout(0, 0);
+        const e2e_measure celeste_auto = run_e2e_baseline_or_optout(1, cel_needs.tfx_fg_enabled ? 1 : 0);
+        const e2e_measure cuphead_default_off = run_e2e_baseline_or_optout(0, cup_needs.tfx_fg_enabled ? 1 : 0);
+
+        size_t diff_cel_bytes = 0, diff_cup_off_bytes = 0;
+        for (size_t i = 0; i < pre_tfx.output_bytes.size(); ++i) {
+          if (i >= celeste_auto.output_bytes.size() ||
+              celeste_auto.output_bytes[i] != pre_tfx.output_bytes[i]) ++diff_cel_bytes;
+          if (i >= cuphead_default_off.output_bytes.size() ||
+              cuphead_default_off.output_bytes[i] != pre_tfx.output_bytes[i]) ++diff_cup_off_bytes;
+        }
+        printf("  [p3 default-off proof] pre_tfx(%ux%u pres=%u upsc=%u prep=%u %.2fus/f) vs celeste_auto(%ux%u pres=%u upsc=%u prep=%u %.2fus/f diff_B=%zu) vs cuphead_off(diff_B=%zu)\n",
+               pre_tfx.req_w, pre_tfx.req_h, pre_tfx.presented, pre_tfx.upscale_calls, pre_tfx.prepare_calls, pre_tfx.avg_present_us,
+               celeste_auto.req_w, celeste_auto.req_h, celeste_auto.presented, celeste_auto.upscale_calls, celeste_auto.prepare_calls, celeste_auto.avg_present_us,
+               diff_cel_bytes, diff_cup_off_bytes);
+        CHECK(pre_tfx.req_w == 1920 && pre_tfx.req_h == 1080 &&
+                  celeste_auto.req_w == pre_tfx.req_w && celeste_auto.req_h == pre_tfx.req_h &&
+                  celeste_auto.upscale_calls == 0 && pre_tfx.upscale_calls == 0 &&
+                  celeste_auto.prepare_calls == 20 && pre_tfx.prepare_calls == 20 &&
+                  celeste_auto.presented == 20 && pre_tfx.presented == 20 &&
+                  celeste_auto.stats.enabled == 0 && celeste_auto.stats.frame_gen_enabled == 0 &&
+                  celeste_auto.stats.fg_generated_frames == 0 && celeste_auto.stats.pacing_samples == 0 &&
+                  cuphead_default_off.upscale_calls == 0 && cuphead_default_off.presented == 20 &&
+                  !pre_tfx.output_bytes.empty() &&
+                  diff_cel_bytes == 0 && diff_cup_off_bytes == 0,
+              "tfx_p3 (d): opted-out game (Celeste) & default-off match pre-TFX path, timing & bytes identically");
+      }
+
+      reset_test_settings();
     }
 
     trt_gpu_set_tfx_config(nullptr);

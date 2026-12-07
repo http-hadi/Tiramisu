@@ -552,6 +552,7 @@ dialog::backdrop { background: #080b08d9; }
   "['frame_rate_cap','Frame rate cap (0=off, 30, 60, 120)','int',null],"
   "['resolution_scale','Resolution scale % (50-200)','int',null],"
   "['tfx_upscale','TFX Upscaling (FSR 1 / Integer / RCAS)','bool',null],"
+  "['tfx_frame_gen','TFX Frame Generation (off / auto / on)','choice',['off','auto','on']],"
   "['tfx_mode','TFX Upscale mode','choice',['auto','fsr1','integer','rcas']],"
   "['tfx_internal_width','TFX internal width (0=native, 1280=720p)','int',null],"
   "['tfx_internal_height','TFX internal height (0=native, 720=720p)','int',null],"
