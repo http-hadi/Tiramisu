@@ -2611,6 +2611,22 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
             sym_eq(symbol, "SetThreadStackGuarantee") ||
             sym_eq(symbol, "EncodePointer") || sym_eq(symbol, "DecodePointer")) P(0x1);
         if (sym_eq(symbol, "GetThreadTimes") || sym_eq(symbol, "GetProcessTimes")) P(0x1C);
+        // Time APIs take a FILETIME/SYSTEMTIME out-pointer as arg 0 (or
+        // args 0-2). Without an explicit entry the mask falls through to the
+        // page-mapped heuristic, which misses a buffer the guest allocated
+        // but never touched -- and the bridge then receives the raw guest VA
+        // and writes the FILETIME through it (Undertale, issue #12).
+        if (sym_eq(symbol, "GetSystemTimeAsFileTime") ||
+            sym_eq(symbol, "GetSystemTimePreciseAsFileTime") ||
+            sym_eq(symbol, "GetSystemTime") || sym_eq(symbol, "GetLocalTime") ||
+            sym_eq(symbol, "QueryPerformanceCounter") ||
+            sym_eq(symbol, "QueryPerformanceFrequency") ||
+            sym_eq(symbol, "GetTimeZoneInformation")) P(0x1);
+        if (sym_eq(symbol, "FileTimeToSystemTime") ||
+            sym_eq(symbol, "SystemTimeToFileTime") ||
+            sym_eq(symbol, "FileTimeToLocalFileTime") ||
+            sym_eq(symbol, "CompareFileTime")) P(0x3);
+        if (sym_eq(symbol, "GetSystemTimes")) P(0x7);
         if (sym_eq(symbol, "QueryThreadCycleTime")) P(0x2);
         if (sym_eq(symbol, "GetProcessAffinityMask")) P(0x6);
         if (sym_eq(symbol, "GetFileInformationByHandleEx")) P(0x8);

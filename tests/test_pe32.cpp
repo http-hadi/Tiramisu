@@ -15,6 +15,7 @@
 #include "../src/trt/trt.h"
 #include "../src/trt/images.h"
 #include "../src/trt/x86_cpu.h"
+#include "../src/trt/x86_32.h"
 #include "../src/trt/pe_exports.h"
 
 #include <stdio.h>
@@ -682,6 +683,70 @@ int main(int argc, char** argv) {
     x86_mem_free(&context);
   } else {
     CHECK(false, "the PE32 executable is ready to run");
+  }
+
+  printf("case: legacy trap path translates a cross-image guest pointer (issue #12)\n");
+  {
+    // Undertale crashed right after the KERNEL32.dll!GetSystemTimeAsFileTime
+    // trap: a DLL's DllMain passed a FILETIME* into another mapped image (a
+    // data import), the legacy translator only knew the running image's
+    // private window, and the raw guest VA reached the host bridge, which
+    // wrote the FILETIME through it (host fault at 0x1020efa8). The
+    // translator now falls back to the mapped-image table.
+    //
+    // The target is scratch space at the tail of the mapped sibling DLL's
+    // extent; the caller is a fabricated image at a free guest slot whose
+    // entry pushes that address and calls GetSystemTimeAsFileTime through a
+    // trap. The FILETIME must land in the sibling's host mapping.
+    trt_image* target = sibling;  // guest_lib32.dll at 0x10000000, unsealed (RW)
+    CHECK(target && target->size_of_image > 8, "sibling image has room for a scratch FILETIME");
+    if (target && target->size_of_image > 8) {
+      const u32 ft_va = target->guest_base + (u32)target->size_of_image - 8;
+      uint8_t* ft_host = target->base + target->size_of_image - 8;
+      memset(ft_host, 0, 8);
+      void* fn = trt_resolve_module(nullptr, "kernel32",
+                                    "GetSystemTimeAsFileTime", 0);
+      CHECK(fn != nullptr, "kernel32!GetSystemTimeAsFileTime resolves for the trap");
+      uint32_t trap_va = fn
+          ? trt_pe32_bind_dynamic("kernel32", "GetSystemTimeAsFileTime", 0, fn) : 0;
+      CHECK(trap_va != 0 && trt_pe32_is_trap(trap_va),
+            "trap bound for the cross-image call");
+      // A free guest slot for the fabricated caller image.
+      u32 dll2_base = 0x30000000u;
+      for (;;) {
+        const u32 end = trt_pe32_image_overlap_end(dll2_base, 0x10000);
+        if (!end) break;
+        dll2_base = (end + 0xFFFFu) & ~0xFFFFu;
+      }
+      const u32 iat_va = dll2_base + 0x1000;
+      // Guest entry code (built at runtime: addresses depend on the slot):
+      //   push ft_va; call dword ptr [iat_va]; add esp, 4;
+      //   mov eax, 0x5EED; ret
+      uint8_t code[20];
+      code[0] = 0x68; memcpy(code + 1, &ft_va, 4);
+      code[5] = 0xFF; code[6] = 0x15; memcpy(code + 7, &iat_va, 4);
+      code[11] = 0x83; code[12] = 0xC4; code[13] = 0x04;
+      code[14] = 0xB8; const u32 ok = 0x5EED; memcpy(code + 15, &ok, 4);
+      code[19] = 0xC3;
+      static uint8_t imgbuf2[0x10000];
+      memset(imgbuf2, 0, sizeof(imgbuf2));
+      memcpy(imgbuf2, code, sizeof(code));
+      memcpy(imgbuf2 + 0x1000, &trap_va, 4);
+      trt_image img2{};
+      img2.base = imgbuf2;
+      img2.size_of_image = 0x10000;
+      img2.guest_base = dll2_base;
+      img2.entry_rva = 0;
+      img2.is_pe32 = 1;
+      uint32_t eax = 0;
+      const int rc = trt_x86_run_cdecl(&img2, dll2_base, nullptr, 200000, &eax);
+      CHECK(rc == 1 && eax == 0x5EED,
+            "cross-image trap call returned normally (no host fault)");
+      uint64_t ft_written = 0;
+      memcpy(&ft_written, ft_host, 8);
+      CHECK(ft_written != 0,
+            "FILETIME landed in the sibling image's host mapping, not the raw guest VA");
+    }
   }
   trt_images_reset();
   trt_unmap(&be, caller);

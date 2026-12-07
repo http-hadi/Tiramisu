@@ -464,6 +464,20 @@ static int pe32_guest_va_for_host(const void* p, u32* out_va) {
   return 0;
 }
 
+// Translate a guest VA inside a mapped PE32 image to its host pointer.
+// Returns nullptr when the VA is not inside any PE32 image.
+extern "C" void* trt_pe32_guest_to_host(u32 guest_va) {
+  std::lock_guard<std::mutex> lk(g_pe32_mu);
+  for (int i = 0; i < g_pe32_extent_count; ++i) {
+    if (!g_pe32_extents[i].host_base) continue;
+    const u32 b = g_pe32_extents[i].guest_base;
+    const u64 e = (u64)b + g_pe32_extents[i].host_size;
+    if (guest_va >= b && (u64)guest_va < e)
+      return g_pe32_extents[i].host_base + (guest_va - b);
+  }
+  return nullptr;
+}
+
 extern "C" void trt_pe32_guest_reset(void) {
   std::lock_guard<std::mutex> lk(g_pe32_mu);
   for (int i = 0; i < g_pe32_extent_count; ++i) {

@@ -168,6 +168,12 @@ void trt_pe32_guest_reset(void);
 // End of the last loader-owned PE32 image range intersecting [base, base+size).
 // Zero means the range is free of images.
 u32 trt_pe32_image_overlap_end(u32 base, u32 size);
+// Host pointer for a guest VA inside a mapped PE32 image, or nullptr when
+// the VA is not inside any PE32 image. Inverse of pe32_guest_va_for_host:
+// bridges that receive a guest pointer into an image other than the one
+// currently executing (data imports and sibling exports bind to guest VAs,
+// not traps) need the shared mapping, not the running image's window.
+void* trt_pe32_guest_to_host(u32 guest_va);
 
 // Flip sections to final protections (code -> RX). Call once after
 // relocation/import/TLS writes are complete. Returns TRT_OK or TRT_ERR_SEAL.

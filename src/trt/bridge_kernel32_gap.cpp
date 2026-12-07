@@ -574,7 +574,12 @@ int TRT_STDCALL trt_FileTimeToSystemTime(const u64* ft, u16* st) {
   i64 t = (i64)(*ft) / 10000000ll;
   u16 ms = (u16)(((i64)(*ft) % 10000000ll) / 10000);
   i64 days = t / 86400; i64 secs = t % 86400;
-  days += 719468;
+  // Day of week: 1601-01-01 was a Monday (wDayOfWeek 0=Sunday).
+  const u16 dow = (u16)((days + 1) % 7);
+  // civil-from-days (Howard Hinnant's algorithm). Its epoch is 1970-01-01;
+  // FILETIME counts days since 1601-01-01, 134774 days earlier, so the
+  // shift is 719468 - 134774 = 584694 (see trt_GetSystemTime).
+  days += 584694;
   i64 era = (days >= 0 ? days : days - 146096) / 146097;
   i64 doe = days - era * 146097;
   i64 yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
@@ -584,7 +589,7 @@ int TRT_STDCALL trt_FileTimeToSystemTime(const u64* ft, u16* st) {
   i64 d = doy - (153*mp+2)/5 + 1;
   i64 m = mp < 10 ? mp+3 : mp-9;
   y += (m <= 2);
-  st[0] = (u16)y; st[1] = (u16)m; st[2] = (u16)(d - 1) % 7; st[3] = (u16)d;
+  st[0] = (u16)y; st[1] = (u16)m; st[2] = dow; st[3] = (u16)d;
   st[4] = (u16)(secs/3600); st[5] = (u16)((secs%3600)/60); st[6] = (u16)(secs%60);
   st[7] = ms;
   return 1;

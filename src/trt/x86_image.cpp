@@ -19,7 +19,11 @@ struct trap_ctx {
 
 static trt_resolver g_trap_rs{};
 
-typedef u64 (*host_call4)(u64, u64, u64, u64);
+// Bridges are TRT_STDCALL (ms_abi on clang/x64): a plain SysV function
+// pointer delivers args in RDI/RSI/RDX, so the callee reads whatever the
+// previous code left in RCX -- the same failure x86_call_fn already guards
+// against with TRT_BRIDGE_ABI. On Win64 this is a no-op (native ABI).
+typedef u64 (TRT_STDCALL *host_call4)(u64, u64, u64, u64);
 
 // A normal C call passes the first four integer args in the platform's ABI
 // registers (Win64: rcx/rdx/r8/r9; SysV: rdi/rsi/rdx/rcx), so the compiler
@@ -34,8 +38,21 @@ u64 call_host_bridge(u64 fn, trt_x86_ctx* c) {
       if (v && c->mem && c->mem_va >= 0x10000u &&
           v >= c->mem_va && v < c->mem_va + c->mem_size) {
         args[i] = (u64)(uintptr_t)(c->mem + (v - c->mem_va));
+      } else if (v) {
+        // Cross-image pointer (a data import or sibling export: the loader
+        // binds those to guest VAs, not traps). The running image's window
+        // does not cover it, so resolve it through the mapped-image table
+        // instead of handing the raw guest VA to the host bridge -- the
+        // bridge would write through it and fault on the guest address
+        // (Undertale: host write to 0x1020efa8 right after the
+        // GetSystemTimeAsFileTime trap). Integers/handles fall through
+        // untouched when no image owns the address.
+        if (void* host = trt_pe32_guest_to_host(v))
+          args[i] = (u64)(uintptr_t)host;
+        else
+          args[i] = v;  // zero-extended, like a 32-bit push
       } else {
-        args[i] = v;  // zero-extended, like a 32-bit push
+        args[i] = v;
       }
     }
   }

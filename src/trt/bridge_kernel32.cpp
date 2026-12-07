@@ -9524,8 +9524,14 @@ void TRT_STDCALL trt_GetSystemTime(u16* st) {
   i64 t = (i64)ft / 10000000ll;                    // whole seconds
   u16 ms = (u16)(((i64)ft % 10000000ll) / 10000);
   i64 days = t / 86400; i64 secs = t % 86400;
-  // civil-from-days (Howard Hinnant's algorithm)
-  days += 719468;
+  // Day of week: 1601-01-01 was a Monday (wDayOfWeek 0=Sunday).
+  const u16 dow = (u16)((days + 1) % 7);
+  // civil-from-days (Howard Hinnant's algorithm). Its epoch is 1970-01-01;
+  // FILETIME counts days since 1601-01-01, which is 134774 days earlier, so
+  // the shift is 719468 - 134774 = 584694. (719468 here used to give year
+  // ~2395 for "now"; the reverse conversion in SystemTimeToFileTime already
+  // adds the 134774 back.)
+  days += 584694;
   i64 era = (days >= 0 ? days : days - 146096) / 146097;
   i64 doe = days - era * 146097;
   i64 yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
@@ -9536,7 +9542,7 @@ void TRT_STDCALL trt_GetSystemTime(u16* st) {
   i64 m = mp < 10 ? mp+3 : mp-9;
   y += (m <= 2);
   u16 w[8];
-  w[0] = (u16)y; w[1] = (u16)m; w[2] = (u16)(d - 1) % 7 + 0; w[3] = (u16)d;
+  w[0] = (u16)y; w[1] = (u16)m; w[2] = dow; w[3] = (u16)d;
   w[4] = (u16)(secs/3600); w[5] = (u16)((secs%3600)/60); w[6] = (u16)(secs%60);
   w[7] = ms;
   for (int i = 0; i < 8; ++i) st[i] = w[i];

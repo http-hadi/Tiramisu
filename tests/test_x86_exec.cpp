@@ -397,6 +397,167 @@ int main() {
         CHECK(nargs == 0, "IsThreadAFiber takes 0 args");
     }
 
+    printf("== issue #12 (Undertale): time-API out-pointers to untouched buffers ==\n");
+    setup(&ctx);
+    {
+        // Undertale crashed right after the KERNEL32.dll!GetSystemTimeAsFileTime
+        // trap: the host wrote the FILETIME through the raw guest VA 0x1020efa8
+        // (just past the 0x1ff000 image at 0x10000000). These out-pointer APIs
+        // now carry explicit ptr-mask entries, so the translation never
+        // depends on the page-mapped heuristic -- and the buffers below are
+        // deliberately never touched before the call.
+        trt_modules_register_defaults();
+        trt_bridge_register_kernel32();
+        int nargs = -1, cdecl_call = -1;
+        uint32_t r = 0;
+        // GetSystemTimeAsFileTime at the exact issue address.
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020EFA8);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "GetSystemTimeAsFileTime", &nargs, &cdecl_call);
+        CHECK(r == 1, "GetSystemTimeAsFileTime returns TRUE");
+        CHECK(nargs == 1 && cdecl_call == 0, "GetSystemTimeAsFileTime stdcall arity 1");
+        uint64_t ft = 0;
+        memcpy(&ft, ctx.mem.base + 0x1020EFA8, 8);
+        CHECK(ft != 0, "FILETIME written to the untouched guest buffer (issue #12)");
+        // GetSystemTimePreciseAsFileTime, same shape.
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F000);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "GetSystemTimePreciseAsFileTime", &nargs, &cdecl_call);
+        CHECK(r == 1, "GetSystemTimePreciseAsFileTime returns TRUE");
+        uint64_t ft_precise = 0;
+        memcpy(&ft_precise, ctx.mem.base + 0x1020F000, 8);
+        CHECK(ft_precise != 0, "precise FILETIME written to the untouched guest buffer");
+        // GetSystemTime / GetLocalTime write a SYSTEMTIME (16 bytes).
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F100);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "GetSystemTime", &nargs, &cdecl_call);
+        uint16_t year = x86_mem_read16(&ctx, 0x1020F100);
+        CHECK(year >= 2025 && year <= 2100, "GetSystemTime wrote a sane SYSTEMTIME year");
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F200);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "GetLocalTime", &nargs, &cdecl_call);
+        year = x86_mem_read16(&ctx, 0x1020F200);
+        CHECK(year >= 2025 && year <= 2100, "GetLocalTime wrote a sane SYSTEMTIME year");
+        // QueryPerformanceCounter / QueryPerformanceFrequency (8-byte outs).
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F300);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "QueryPerformanceCounter", &nargs, &cdecl_call);
+        uint64_t qpc = 0;
+        memcpy(&qpc, ctx.mem.base + 0x1020F300, 8);
+        CHECK(qpc != 0, "QueryPerformanceCounter wrote its counter value");
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F400);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "QueryPerformanceFrequency", &nargs, &cdecl_call);
+        uint64_t qpf = 0;
+        memcpy(&qpf, ctx.mem.base + 0x1020F400, 8);
+        CHECK(qpf != 0, "QueryPerformanceFrequency wrote its frequency value");
+        // FileTimeToSystemTime: FILETIME in, SYSTEMTIME out.
+        x86_mem_write32(&ctx, 0x1020F500, (uint32_t)ft);
+        x86_mem_write32(&ctx, 0x1020F504, (uint32_t)(ft >> 32));
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F500);
+        x86_mem_write32(&ctx, ctx.regs.esp + 8, 0x1020F510);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "FileTimeToSystemTime", &nargs, &cdecl_call);
+        CHECK(r == 1, "FileTimeToSystemTime returns TRUE");
+        year = x86_mem_read16(&ctx, 0x1020F510);
+        CHECK(year >= 2025 && year <= 2100, "FileTimeToSystemTime converted the year");
+        // SystemTimeToFileTime: SYSTEMTIME in, FILETIME out.
+        const uint16_t st_in[8] = {2026, 6, 1, 15, 12, 34, 56, 0};
+        for (int i = 0; i < 8; ++i)
+            x86_mem_write16(&ctx, 0x1020F520 + (uint32_t)(i * 2), st_in[i]);
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F520);
+        x86_mem_write32(&ctx, ctx.regs.esp + 8, 0x1020F530);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "SystemTimeToFileTime", &nargs, &cdecl_call);
+        CHECK(r == 1, "SystemTimeToFileTime returns TRUE");
+        uint64_t ft_back = 0;
+        memcpy(&ft_back, ctx.mem.base + 0x1020F530, 8);
+        CHECK(ft_back != 0, "SystemTimeToFileTime wrote a FILETIME");
+        // Round-trip: the FILETIME just produced must convert back to the
+        // same date (this caught a real bug: the forward conversion used
+        // Hinnant's 1970 epoch shift on 1601-based days, yielding ~2395).
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F530);
+        x86_mem_write32(&ctx, ctx.regs.esp + 8, 0x1020F580);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "FileTimeToSystemTime", &nargs, &cdecl_call);
+        CHECK(r == 1, "round-trip FileTimeToSystemTime returns TRUE");
+        CHECK(x86_mem_read16(&ctx, 0x1020F580) == 2026 &&
+                  x86_mem_read16(&ctx, 0x1020F582) == 6 &&
+                  x86_mem_read16(&ctx, 0x1020F586) == 15 &&
+                  x86_mem_read16(&ctx, 0x1020F588) == 12 &&
+                  x86_mem_read16(&ctx, 0x1020F58A) == 34 &&
+                  x86_mem_read16(&ctx, 0x1020F58C) == 56,
+              "round-trip SYSTEMTIME is 2026-06-15 12:34:56 again");
+        CHECK(x86_mem_read16(&ctx, 0x1020F584) == 1,
+              "round-trip wDayOfWeek is Monday (2026-06-15)");
+        // FileTimeToLocalFileTime: FILETIME in, FILETIME out.
+        x86_mem_write32(&ctx, 0x1020F540, (uint32_t)ft);
+        x86_mem_write32(&ctx, 0x1020F544, (uint32_t)(ft >> 32));
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F540);
+        x86_mem_write32(&ctx, ctx.regs.esp + 8, 0x1020F550);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "FileTimeToLocalFileTime", &nargs, &cdecl_call);
+        CHECK(r == 1, "FileTimeToLocalFileTime returns TRUE");
+        uint64_t ft_local = 0;
+        memcpy(&ft_local, ctx.mem.base + 0x1020F550, 8);
+        CHECK(ft_local != 0, "FileTimeToLocalFileTime wrote a FILETIME");
+        // CompareFileTime: two FILETIME* ins, LONG out.
+        x86_mem_write32(&ctx, 0x1020F560, 100);
+        x86_mem_write32(&ctx, 0x1020F564, 0);
+        x86_mem_write32(&ctx, 0x1020F570, 200);
+        x86_mem_write32(&ctx, 0x1020F574, 0);
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F560);
+        x86_mem_write32(&ctx, ctx.regs.esp + 8, 0x1020F570);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "CompareFileTime", &nargs, &cdecl_call);
+        CHECK(r == 0xFFFFFFFFu, "CompareFileTime(100, 200) returns -1");
+        CHECK(nargs == 2, "CompareFileTime takes 2 args");
+        // GetTimeZoneInformation: 172-byte struct out, zeroed by the bridge.
+        x86_mem_write32(&ctx, 0x1020F600, 0xDEADBEEF);
+        ctx.regs.esp = 0x0010E000;
+        x86_mem_write32(&ctx, ctx.regs.esp, 0xDEADBEEF);
+        x86_mem_write32(&ctx, ctx.regs.esp + 4, 0x1020F600);
+        nargs = -1; cdecl_call = -1;
+        r = x86_dispatch_import(&ctx, -1, "kernel32",
+                                "GetTimeZoneInformation", &nargs, &cdecl_call);
+        CHECK(r == 0, "GetTimeZoneInformation returns TIME_ZONE_ID_UNKNOWN (0)");
+        CHECK(x86_mem_read32(&ctx, 0x1020F600) == 0,
+              "GetTimeZoneInformation zeroed the struct through the translated pointer");
+    }
+
     printf("== 32-bit runtime loader: LoadLibrary -> GetProcAddress -> CALL ==\n");
     {
         // The host registers the bridge modules at boot; a bare interpreter
