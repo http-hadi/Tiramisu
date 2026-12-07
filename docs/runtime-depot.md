@@ -16,13 +16,14 @@ Steam AppID selects the matching record in `data/game-needs.json`. Installs
 without an AppID can match by title, alias or executable name. An unrecognized
 AppID keeps the observed PE profile without inheriting a different game’s notes.
 
-The catalog incorporates the Steam and Lutris research snapshot on Mineplex,
-with reviewed PCGamingWiki and SteamDB references. The generated table retains
-the links and combines engine defaults with title-specific runtime and bridge
-hints alongside the detected imports. A Windows or Wine recipe can describe a different game
-build, and its runtime names alone do not establish a requirement for this
-install. The console consumes these records as data. It provisions only files
-listed in the hash-pinned runtime depot catalog.
+The catalog incorporates the Mineplex research snapshot as 39 unique titles,
+with references to Steam, Lutris, UMU Protonfixes, PCGamingWiki and SteamDB.
+The generated table retains the links and combines engine defaults with
+title-specific runtime and bridge hints alongside the detected imports. A
+Windows or Wine recipe can describe a different game build, and its runtime
+names alone do not establish a requirement for this install. The console
+consumes these records as data. It provisions only files listed in the
+hash-pinned runtime depot catalog.
 
 The launch report, preflight verdict and selected image’s import diagnostics
 are written under `LocalState/profiles/<title-key>/.tiramisu` during Play.
@@ -103,7 +104,7 @@ isolation require platform support beyond a DLL catalog.
 
 ## Validation
 
-The mounted launch changes passed 302 synthesizer checks and 444 runtime
+The integrated build passed 318 synthesizer checks and 444 runtime
 regression checks. They cover an overridden PE32 executable, a materialized
 disc executable, explicit AppID matching and the separate writable reports.
 The Microsoft archive staged ten approved DLLs. An independent verifier
