@@ -1531,11 +1531,16 @@ struct d3d11_tfx_fg_pipe {
   winrt::com_ptr<ID3D11Buffer> cb_of_spd;
   winrt::com_ptr<ID3D11Buffer> cb_fi;
   winrt::com_ptr<ID3D11Buffer> cb_fi_spd;
+  winrt::com_ptr<ID3D11Buffer> cb_fi_hud;
   winrt::com_ptr<ID3D11SamplerState> linear_clamp;
 
   tfx_fg_tex prev_real;
   tfx_fg_tex fi_raw;
   tfx_fg_tex gen_tex;
+  tfx_fg_tex prev_depth;
+  tfx_fg_tex curr_depth;
+  tfx_fg_tex pre_hud_prev;
+  tfx_fg_tex pre_hud_curr;
   tfx_fg_tex luma[2][kTfxFgMaxLevels];
   tfx_fg_tex of_a[kTfxFgMaxLevels];
   tfx_fg_tex of_b[kTfxFgMaxLevels];
@@ -1545,6 +1550,7 @@ struct d3d11_tfx_fg_pipe {
   tfx_fg_tex scd_output;
   tfx_fg_tex of_mv_x;
   tfx_fg_tex of_mv_y;
+  winrt::com_ptr<ID3D11Texture2D> of_staging;
   winrt::com_ptr<ID3D11Texture2D> inpaint_pyr_tex;
   winrt::com_ptr<ID3D11ShaderResourceView> inpaint_pyr_srv;
   winrt::com_ptr<ID3D11UnorderedAccessView> inpaint_pyr_uav[kTfxFgInpaintMips];
@@ -1553,12 +1559,23 @@ struct d3d11_tfx_fg_pipe {
   u32 levels = 0;
   u32 inpaint_mips = 0;
   DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+  u32 depth_w = 0, depth_h = 0;
+  DXGI_FORMAT depth_tex_fmt = DXGI_FORMAT_UNKNOWN;
+  DXGI_FORMAT depth_srv_fmt = DXGI_FORMAT_UNKNOWN;
+  bool has_prev_depth = false;
+  bool logged_depth_active = false;
+  bool logged_depth_unsupported = false;
+  u32 pre_hud_w = 0, pre_hud_h = 0;
+  DXGI_FORMAT pre_hud_fmt = DXGI_FORMAT_UNKNOWN;
+  bool has_prev_pre_hud = false;
+  bool has_curr_pre_hud = false;
   int curr_luma_slot = 0;
   u32 frame_idx = 0;
   bool has_prev = false;
   bool init_attempted = false;
   bool ready = false;
   bool logged_active = false;
+  bool logged_camera_active = false;
 } g_tfx_fg;
 
 bool compile_tfx_cs(const char* macro_name, winrt::com_ptr<ID3D11ComputeShader>& out_cs) {
@@ -1610,7 +1627,8 @@ bool ensure_d3d11_tfx_fg_pipe() {
   if (!create_dyn_cbuf(sizeof(trt_tfx_fg_cb_of), g_tfx_fg.cb_of) ||
       !create_dyn_cbuf(sizeof(trt_tfx_fg_cb_of_spd), g_tfx_fg.cb_of_spd) ||
       !create_dyn_cbuf(sizeof(trt_tfx_fg_cb_fi), g_tfx_fg.cb_fi) ||
-      !create_dyn_cbuf(sizeof(trt_tfx_fg_cb_fi_spd), g_tfx_fg.cb_fi_spd))
+      !create_dyn_cbuf(sizeof(trt_tfx_fg_cb_fi_spd), g_tfx_fg.cb_fi_spd) ||
+      !create_dyn_cbuf(sizeof(trt_tfx_fg_cb_fi_hud), g_tfx_fg.cb_fi_hud))
     return false;
 
   D3D11_SAMPLER_DESC sd{};
@@ -1668,9 +1686,9 @@ bool fg_write_cb(ID3D11Buffer* buf, const T& data) {
 }
 
 void fg_unbind_cs() {
-  ID3D11ShaderResourceView* null_srvs[8] = {};
+  ID3D11ShaderResourceView* null_srvs[11] = {};
   ID3D11UnorderedAccessView* null_uavs[6] = {};
-  g_ctx->CSSetShaderResources(0, 8, null_srvs);
+  g_ctx->CSSetShaderResources(0, 11, null_srvs);
   g_ctx->CSSetUnorderedAccessViews(0, 6, null_uavs, nullptr);
 }
 
@@ -1683,10 +1701,163 @@ void fg_clear_scd() {
   if (g_tfx_fg.scd_output.uav) g_ctx->ClearUnorderedAccessViewUint(g_tfx_fg.scd_output.uav.get(), zero_u);
 }
 
+bool ensure_tfx_depth_targets(u32 w, u32 h, DXGI_FORMAT tex_fmt, DXGI_FORMAT srv_fmt) {
+  if (g_tfx_fg.prev_depth.tex && g_tfx_fg.curr_depth.tex &&
+      g_tfx_fg.depth_w == w && g_tfx_fg.depth_h == h &&
+      g_tfx_fg.depth_tex_fmt == tex_fmt && g_tfx_fg.depth_srv_fmt == srv_fmt) {
+    return true;
+  }
+  g_tfx_fg.prev_depth.reset();
+  g_tfx_fg.curr_depth.reset();
+  g_tfx_fg.depth_w = 0;
+  g_tfx_fg.depth_h = 0;
+  g_tfx_fg.depth_tex_fmt = DXGI_FORMAT_UNKNOWN;
+  g_tfx_fg.depth_srv_fmt = DXGI_FORMAT_UNKNOWN;
+  g_tfx_fg.has_prev_depth = false;
+  if (!create_fg_tex2d(w, h, tex_fmt, srv_fmt, DXGI_FORMAT_UNKNOWN, false, g_tfx_fg.prev_depth) ||
+      !create_fg_tex2d(w, h, tex_fmt, srv_fmt, DXGI_FORMAT_UNKNOWN, false, g_tfx_fg.curr_depth)) {
+    g_tfx_fg.prev_depth.reset();
+    g_tfx_fg.curr_depth.reset();
+    return false;
+  }
+  g_tfx_fg.depth_w = w;
+  g_tfx_fg.depth_h = h;
+  g_tfx_fg.depth_tex_fmt = tex_fmt;
+  g_tfx_fg.depth_srv_fmt = srv_fmt;
+  return true;
+}
+
+bool ensure_tfx_pre_hud_targets(u32 w, u32 h, DXGI_FORMAT fmt) {
+  if (g_tfx_fg.pre_hud_prev.tex && g_tfx_fg.pre_hud_curr.tex &&
+      g_tfx_fg.pre_hud_w == w && g_tfx_fg.pre_hud_h == h &&
+      g_tfx_fg.pre_hud_fmt == fmt) {
+    return true;
+  }
+  g_tfx_fg.pre_hud_prev.reset();
+  g_tfx_fg.pre_hud_curr.reset();
+  g_tfx_fg.pre_hud_w = 0;
+  g_tfx_fg.pre_hud_h = 0;
+  g_tfx_fg.pre_hud_fmt = DXGI_FORMAT_UNKNOWN;
+  g_tfx_fg.has_prev_pre_hud = false;
+  g_tfx_fg.has_curr_pre_hud = false;
+  const DXGI_FORMAT srv_fmt = srv_format_for(fmt);
+  if (!create_fg_tex2d(w, h, fmt, srv_fmt, DXGI_FORMAT_UNKNOWN, false, g_tfx_fg.pre_hud_prev) ||
+      !create_fg_tex2d(w, h, fmt, srv_fmt, DXGI_FORMAT_UNKNOWN, false, g_tfx_fg.pre_hud_curr)) {
+    g_tfx_fg.pre_hud_prev.reset();
+    g_tfx_fg.pre_hud_curr.reset();
+    return false;
+  }
+  g_tfx_fg.pre_hud_w = w;
+  g_tfx_fg.pre_hud_h = h;
+  g_tfx_fg.pre_hud_fmt = fmt;
+  return true;
+}
+
+bool extract_tfx_depth_texture(const trt_tfx_present_desc* desc,
+                               winrt::com_ptr<ID3D11Texture2D>& out_tex,
+                               UINT& out_subresource, u32& out_mip) {
+  out_tex = nullptr;
+  out_subresource = 0;
+  out_mip = 0;
+  if (!desc || !desc->depth_enabled || !desc->depth_resource) return false;
+  auto* unk = static_cast<IUnknown*>(desc->depth_resource);
+  if (desc->depth_is_dsv) {
+    winrt::com_ptr<ID3D11DepthStencilView> dsv;
+    if (FAILED(unk->QueryInterface(__uuidof(ID3D11DepthStencilView), dsv.put_void())) || !dsv) {
+      return false;
+    }
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvd{};
+    dsv->GetDesc(&dsvd);
+    winrt::com_ptr<ID3D11Resource> res;
+    dsv->GetResource(res.put());
+    if (!res) return false;
+    out_tex = res.try_as<ID3D11Texture2D>();
+    if (!out_tex) return false;
+    D3D11_TEXTURE2D_DESC dtd{};
+    out_tex->GetDesc(&dtd);
+    if (dsvd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D) {
+      out_mip = dsvd.Texture2D.MipSlice;
+      out_subresource = D3D11CalcSubresource(dsvd.Texture2D.MipSlice, 0u, dtd.MipLevels);
+    } else if (dsvd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY) {
+      out_mip = dsvd.Texture2DArray.MipSlice;
+      out_subresource = D3D11CalcSubresource(dsvd.Texture2DArray.MipSlice,
+                                            dsvd.Texture2DArray.FirstArraySlice,
+                                            dtd.MipLevels);
+    } else {
+      out_tex = nullptr;
+      return false;
+    }
+    return true;
+  }
+  return SUCCEEDED(unk->QueryInterface(__uuidof(ID3D11Texture2D), out_tex.put_void())) && out_tex != nullptr;
+}
+
+bool capture_tfx_depth_into(const trt_tfx_present_desc* desc, bool into_prev) {
+  winrt::com_ptr<ID3D11Texture2D> guest_depth;
+  UINT sub = 0;
+  u32 mip = 0;
+  if (!extract_tfx_depth_texture(desc, guest_depth, sub, mip)) return false;
+  D3D11_TEXTURE2D_DESC dtd{};
+  guest_depth->GetDesc(&dtd);
+  const u32 mip_w = std::max(1u, dtd.Width >> mip);
+  const u32 mip_h = std::max(1u, dtd.Height >> mip);
+  u32 copy_tex_fmt = 0u, copy_srv_fmt = 0u;
+  if (!trt_tfx_depth_copy_and_srv_formats(static_cast<u32>(dtd.Format), &copy_tex_fmt, &copy_srv_fmt) &&
+      !trt_tfx_depth_copy_and_srv_formats(desc->depth_format, &copy_tex_fmt, &copy_srv_fmt)) {
+    if (!g_tfx_fg.logged_depth_unsupported) {
+      g_tfx_fg.logged_depth_unsupported = true;
+      char line[160];
+      snprintf(line, sizeof(line),
+               "tfx: unsupported depth format=%u (%ux%u) -> flow-only disocclusion",
+               static_cast<unsigned>(dtd.Format), mip_w, mip_h);
+      longan::log_line(line);
+    }
+    return false;
+  }
+  if (dtd.SampleDesc.Count > 1u || !mip_w || !mip_h) {
+    if (!g_tfx_fg.logged_depth_unsupported) {
+      g_tfx_fg.logged_depth_unsupported = true;
+      char line[160];
+      snprintf(line, sizeof(line),
+               "tfx: MSAA/empty depth (%ux%u samples=%u) -> flow-only disocclusion",
+               mip_w, mip_h, dtd.SampleDesc.Count);
+      longan::log_line(line);
+    }
+    return false;
+  }
+  if (!ensure_tfx_depth_targets(mip_w, mip_h,
+                                static_cast<DXGI_FORMAT>(copy_tex_fmt),
+                                static_cast<DXGI_FORMAT>(copy_srv_fmt))) {
+    return false;
+  }
+  ID3D11Texture2D* dst = into_prev ? g_tfx_fg.prev_depth.tex.get() : g_tfx_fg.curr_depth.tex.get();
+  g_ctx->CopySubresourceRegion(dst, 0u, 0u, 0u, 0u, guest_depth.get(), sub, nullptr);
+  return true;
+}
+
 bool ensure_tfx_fg_targets(u32 w, u32 h, DXGI_FORMAT fmt, bool is_fp16, bool is_srgb) {
   if (g_tfx_fg.prev_real.tex && g_tfx_fg.w == w && g_tfx_fg.h == h && g_tfx_fg.fmt == fmt)
     return true;
+  // Preserve pre_hud snapshots captured during frame 0 prior to target init
+  // when dimensions and format match.
+  tfx_fg_tex saved_pre_hud_prev = std::move(g_tfx_fg.pre_hud_prev);
+  tfx_fg_tex saved_pre_hud_curr = std::move(g_tfx_fg.pre_hud_curr);
+  const u32 saved_ph_w = g_tfx_fg.pre_hud_w;
+  const u32 saved_ph_h = g_tfx_fg.pre_hud_h;
+  const DXGI_FORMAT saved_ph_fmt = g_tfx_fg.pre_hud_fmt;
+  const bool saved_has_prev_ph = g_tfx_fg.has_prev_pre_hud;
+  const bool saved_has_curr_ph = g_tfx_fg.has_curr_pre_hud;
   release_tfx_fg_targets();
+  if (saved_ph_w == w && saved_ph_h == h && saved_ph_fmt == fmt &&
+      saved_pre_hud_prev.tex && saved_pre_hud_curr.tex) {
+    g_tfx_fg.pre_hud_prev = std::move(saved_pre_hud_prev);
+    g_tfx_fg.pre_hud_curr = std::move(saved_pre_hud_curr);
+    g_tfx_fg.pre_hud_w = saved_ph_w;
+    g_tfx_fg.pre_hud_h = saved_ph_h;
+    g_tfx_fg.pre_hud_fmt = saved_ph_fmt;
+    g_tfx_fg.has_prev_pre_hud = saved_has_prev_ph;
+    g_tfx_fg.has_curr_pre_hud = saved_has_curr_ph;
+  }
 
   const DXGI_FORMAT prev_srv_fmt = srv_format_for(fmt);
   const DXGI_FORMAT gen_tex_fmt = is_fp16 ? DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -1728,6 +1899,21 @@ bool ensure_tfx_fg_targets(u32 w, u32 h, DXGI_FORMAT fmt, bool is_fp16, bool is_
       !create_fg_tex2d(of_w, of_h, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, true, g_tfx_fg.of_mv_y)) {
     release_tfx_fg_targets();
     return false;
+  }
+  {
+    D3D11_TEXTURE2D_DESC stgd{};
+    stgd.Width = of_w;
+    stgd.Height = of_h;
+    stgd.MipLevels = 1;
+    stgd.ArraySize = 1;
+    stgd.Format = DXGI_FORMAT_R32_UINT;
+    stgd.SampleDesc.Count = 1;
+    stgd.Usage = D3D11_USAGE_STAGING;
+    stgd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(g_device->CreateTexture2D(&stgd, nullptr, g_tfx_fg.of_staging.put()))) {
+      release_tfx_fg_targets();
+      return false;
+    }
   }
 
   const u32 pyr_w = w / 2u ? w / 2u : 1u;
@@ -1852,10 +2038,18 @@ bool tfx_fg_prepare_luma_and_scd(ID3D11ShaderResourceView* color_srv, int slot,
   return true;
 }
 
-bool tfx_fg_run_interpolation(ID3D11ShaderResourceView* curr_srv, int curr_slot,
-                              int prev_slot, u32 w, u32 h, u32 levels,
-                              u32 frame_idx, bool output_srgb_encode) {
-  if (!tfx_fg_prepare_luma_and_scd(curr_srv, curr_slot, w, h, levels, frame_idx))
+bool tfx_fg_run_interpolation(ID3D11ShaderResourceView* of_prev_srv,
+                              ID3D11ShaderResourceView* of_curr_srv,
+                              ID3D11ShaderResourceView* real_prev_srv,
+                              ID3D11ShaderResourceView* real_curr_srv,
+                              ID3D11ShaderResourceView* hud_mask_srv,
+                              int curr_slot, int prev_slot, u32 w, u32 h,
+                              u32 levels, u32 frame_idx, bool output_srgb_encode,
+                              bool depth_enabled, bool depth_inverted,
+                              const trt_tfx_fg_cb_fi_hud& cb_hud,
+                              bool camera_enabled, const trt_tfx_rect* hud_rects,
+                              u32 hud_rect_count, trt_tfx_camera_result* out_cam) {
+  if (!tfx_fg_prepare_luma_and_scd(of_curr_srv, curr_slot, w, h, levels, frame_idx))
     return false;
 
   const u32 of_w = (w + 7u) / 8u;
@@ -1930,17 +2124,42 @@ bool tfx_fg_run_interpolation(ID3D11ShaderResourceView* curr_srv, int curr_slot,
     }
   }
 
+  // Derive dominant global camera motion in bridge from level-0 optical flow.
+  trt_tfx_camera_result cam_res{};
+  if (camera_enabled && g_tfx_fg.of_staging && g_tfx_fg.of_b[0].tex) {
+    g_ctx->CopyResource(g_tfx_fg.of_staging.get(), g_tfx_fg.of_b[0].tex.get());
+    D3D11_MAPPED_SUBRESOURCE of_map{};
+    if (SUCCEEDED(g_ctx->Map(g_tfx_fg.of_staging.get(), 0u, D3D11_MAP_READ, 0u, &of_map)) &&
+        of_map.pData) {
+      trt_gpu_derive_tfx_camera_from_of(
+          static_cast<const u32*>(of_map.pData), of_w, of_h, w, h, of_map.RowPitch,
+          hud_rects, hud_rect_count, 0, 0, &cam_res);
+      g_ctx->Unmap(g_tfx_fg.of_staging.get(), 0u);
+    } else {
+      trt_gpu_derive_tfx_camera_from_of(
+          nullptr, of_w, of_h, w, h, 0u, hud_rects, hud_rect_count, 0, 0, &cam_res);
+    }
+  } else {
+    trt_gpu_derive_tfx_camera_from_of(
+        nullptr, of_w, of_h, w, h, 0u, hud_rects, hud_rect_count,
+        camera_enabled ? 0 : 1, 0, &cam_res);
+  }
+  if (out_cam) *out_cam = cam_res;
+
   // Frame Interpolation constants
   const trt_tfx_fg_cb_fi cb_fi = trt_tfx_fg_fill_cb_fi(
-      w, h, frame_idx, false, 0u, output_srgb_encode);
+      w, h, frame_idx, false, 0u, output_srgb_encode,
+      depth_enabled, depth_inverted, cb_hud.hud_enabled != 0u,
+      cam_res.active != 0u, cam_res.mv_uv_x, cam_res.mv_uv_y);
   if (!fg_write_cb(g_tfx_fg.cb_fi.get(), cb_fi)) return false;
   const u32 fi_wg_x = (w + 63u) / 64u;
   const u32 fi_wg_y = (h + 63u) / 64u;
   trt_tfx_fg_cb_fi_spd cb_fi_spd{g_tfx_fg.inpaint_mips, fi_wg_x * fi_wg_y, 0u, 0u};
   if (!fg_write_cb(g_tfx_fg.cb_fi_spd.get(), cb_fi_spd)) return false;
+  if (!fg_write_cb(g_tfx_fg.cb_fi_hud.get(), cb_hud)) return false;
 
-  ID3D11Buffer* fi_cbs[2] = {g_tfx_fg.cb_fi.get(), g_tfx_fg.cb_fi_spd.get()};
-  g_ctx->CSSetConstantBuffers(0, 2, fi_cbs);
+  ID3D11Buffer* fi_cbs[3] = {g_tfx_fg.cb_fi.get(), g_tfx_fg.cb_fi_spd.get(), g_tfx_fg.cb_fi_hud.get()};
+  g_ctx->CSSetConstantBuffers(0, 3, fi_cbs);
   ID3D11SamplerState* samp = g_tfx_fg.linear_clamp.get();
   g_ctx->CSSetSamplers(0, 1, &samp);
 
@@ -1950,53 +2169,59 @@ bool tfx_fg_run_interpolation(ID3D11ShaderResourceView* curr_srv, int curr_slot,
   g_ctx->ClearUnorderedAccessViewUint(g_tfx_fg.of_mv_x.uav.get(), zero_u);
   g_ctx->ClearUnorderedAccessViewUint(g_tfx_fg.of_mv_y.uav.get(), zero_u);
   g_ctx->CSSetShader(g_tfx_fg.cs_of_vector_field.get(), nullptr, 0);
-  ID3D11ShaderResourceView* vf_srvs[8] = {
-      g_tfx_fg.prev_real.srv.get(), curr_srv, g_tfx_fg.of_b[0].srv.get(),
+  ID3D11ShaderResourceView* vf_srvs[11] = {
+      of_prev_srv, of_curr_srv, g_tfx_fg.of_b[0].srv.get(),
       nullptr, nullptr, nullptr, nullptr, g_tfx_fg.scd_output.srv.get(),
+      nullptr, nullptr, nullptr,
   };
   ID3D11UnorderedAccessView* vf_uavs[2] = {
       g_tfx_fg.of_mv_x.uav.get(), g_tfx_fg.of_mv_y.uav.get(),
   };
-  g_ctx->CSSetShaderResources(0, 8, vf_srvs);
+  g_ctx->CSSetShaderResources(0, 11, vf_srvs);
   g_ctx->CSSetUnorderedAccessViews(0, 2, vf_uavs, nullptr);
   g_ctx->Dispatch((of_w + 7u) / 8u, (of_h + 7u) / 8u, 1u);
 
-  // 9. Frame Interpolation (prev_real + curr -> fi_raw)
+  // 9. Frame Interpolation (prev_real + curr [+ depth] -> fi_raw)
   fg_unbind_cs();
   g_ctx->CSSetShader(g_tfx_fg.cs_frame_interp.get(), nullptr, 0);
-  ID3D11ShaderResourceView* fi_srvs[8] = {
-      g_tfx_fg.prev_real.srv.get(), curr_srv, g_tfx_fg.of_b[0].srv.get(),
+  ID3D11ShaderResourceView* fi_srvs[11] = {
+      of_prev_srv, of_curr_srv, g_tfx_fg.of_b[0].srv.get(),
       g_tfx_fg.of_mv_x.srv.get(), g_tfx_fg.of_mv_y.srv.get(), nullptr, nullptr,
       g_tfx_fg.scd_output.srv.get(),
+      depth_enabled ? g_tfx_fg.prev_depth.srv.get() : nullptr,
+      depth_enabled ? g_tfx_fg.curr_depth.srv.get() : nullptr,
+      nullptr,
   };
   ID3D11UnorderedAccessView* fi_uav = g_tfx_fg.fi_raw.uav.get();
-  g_ctx->CSSetShaderResources(0, 8, fi_srvs);
+  g_ctx->CSSetShaderResources(0, 11, fi_srvs);
   g_ctx->CSSetUnorderedAccessViews(0, 1, &fi_uav, nullptr);
   g_ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
 
   // 10. Inpainting Pyramid (fi_raw -> inpaint_pyr mips)
   fg_unbind_cs();
   g_ctx->CSSetShader(g_tfx_fg.cs_inpaint_pyr.get(), nullptr, 0);
-  ID3D11ShaderResourceView* pyr_srvs[8] = {
-      nullptr, nullptr, nullptr, nullptr, nullptr, g_tfx_fg.fi_raw.srv.get(), nullptr, nullptr,
+  ID3D11ShaderResourceView* pyr_srvs[11] = {
+      nullptr, nullptr, nullptr, nullptr, nullptr, g_tfx_fg.fi_raw.srv.get(),
+      nullptr, nullptr, nullptr, nullptr, nullptr,
   };
   ID3D11UnorderedAccessView* ip_uavs[6] = {};
   for (u32 m = 0; m < g_tfx_fg.inpaint_mips && m < kTfxFgInpaintMips; ++m) {
     ip_uavs[m] = g_tfx_fg.inpaint_pyr_uav[m].get();
   }
-  g_ctx->CSSetShaderResources(0, 8, pyr_srvs);
+  g_ctx->CSSetShaderResources(0, 11, pyr_srvs);
   g_ctx->CSSetUnorderedAccessViews(0, 6, ip_uavs, nullptr);
   g_ctx->Dispatch(fi_wg_x, fi_wg_y, 1u);
 
-  // 11. Inpainting composite (fi_raw + inpaint_pyr -> gen_tex)
+  // 11. Inpainting + HUD composite (fi_raw + inpaint_pyr [+ HUD nearest] -> gen_tex)
   fg_unbind_cs();
   g_ctx->CSSetShader(g_tfx_fg.cs_inpainting.get(), nullptr, 0);
-  ID3D11ShaderResourceView* inp_srvs[8] = {
-      nullptr, nullptr, nullptr, nullptr, nullptr,
+  ID3D11ShaderResourceView* inp_srvs[11] = {
+      real_prev_srv, real_curr_srv, nullptr, nullptr, nullptr,
       g_tfx_fg.fi_raw.srv.get(), g_tfx_fg.inpaint_pyr_srv.get(), nullptr,
+      nullptr, nullptr, hud_mask_srv,
   };
   ID3D11UnorderedAccessView* gen_uav = g_tfx_fg.gen_tex.uav.get();
-  g_ctx->CSSetShaderResources(0, 8, inp_srvs);
+  g_ctx->CSSetShaderResources(0, 11, inp_srvs);
   g_ctx->CSSetUnorderedAccessViews(0, 1, &gen_uav, nullptr);
   g_ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
   fg_unbind_cs();
@@ -2010,6 +2235,10 @@ void release_tfx_fg_targets() {
   g_tfx_fg.prev_real.reset();
   g_tfx_fg.fi_raw.reset();
   g_tfx_fg.gen_tex.reset();
+  g_tfx_fg.prev_depth.reset();
+  g_tfx_fg.curr_depth.reset();
+  g_tfx_fg.pre_hud_prev.reset();
+  g_tfx_fg.pre_hud_curr.reset();
   for (u32 s = 0; s < 2; ++s) {
     for (u32 l = 0; l < kTfxFgMaxLevels; ++l) g_tfx_fg.luma[s][l].reset();
   }
@@ -2023,6 +2252,7 @@ void release_tfx_fg_targets() {
   g_tfx_fg.scd_output.reset();
   g_tfx_fg.of_mv_x.reset();
   g_tfx_fg.of_mv_y.reset();
+  g_tfx_fg.of_staging = nullptr;
   for (u32 m = 0; m < kTfxFgInpaintMips; ++m) g_tfx_fg.inpaint_pyr_uav[m] = nullptr;
   g_tfx_fg.inpaint_pyr_srv = nullptr;
   g_tfx_fg.inpaint_pyr_tex = nullptr;
@@ -2031,9 +2261,57 @@ void release_tfx_fg_targets() {
   g_tfx_fg.levels = 0;
   g_tfx_fg.inpaint_mips = 0;
   g_tfx_fg.fmt = DXGI_FORMAT_UNKNOWN;
+  g_tfx_fg.depth_w = 0;
+  g_tfx_fg.depth_h = 0;
+  g_tfx_fg.depth_tex_fmt = DXGI_FORMAT_UNKNOWN;
+  g_tfx_fg.depth_srv_fmt = DXGI_FORMAT_UNKNOWN;
+  g_tfx_fg.has_prev_depth = false;
+  g_tfx_fg.logged_depth_active = false;
+  g_tfx_fg.logged_depth_unsupported = false;
+  g_tfx_fg.pre_hud_w = 0;
+  g_tfx_fg.pre_hud_h = 0;
+  g_tfx_fg.pre_hud_fmt = DXGI_FORMAT_UNKNOWN;
+  g_tfx_fg.has_prev_pre_hud = false;
+  g_tfx_fg.has_curr_pre_hud = false;
   g_tfx_fg.has_prev = false;
   g_tfx_fg.frame_idx = 0;
   g_tfx_fg.logged_active = false;
+  g_tfx_fg.logged_camera_active = false;
+}
+
+void TRT_GUEST_ABI capture_tfx_pre_hud() {
+  if (!g_swap || !g_ctx || !g_device) return;
+  winrt::com_ptr<ID3D11Texture2D> back;
+  if (FAILED(g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), back.put_void())) || !back) return;
+  ID3D11Texture2D* present_source = nullptr;
+  u32 sample_count = 1u;
+  resolve_guest_present_source(back.get(), present_source, sample_count);
+  if (!present_source) return;
+  D3D11_TEXTURE2D_DESC sd{};
+  present_source->GetDesc(&sd);
+  if (!sd.Width || !sd.Height) return;
+
+  ID3D11Texture2D* copy_src = present_source;
+  winrt::com_ptr<ID3D11RenderTargetView> cur_rtv;
+  winrt::com_ptr<ID3D11Texture2D> rtv_tex;
+  g_ctx->OMGetRenderTargets(1, cur_rtv.put(), nullptr);
+  if (cur_rtv) {
+    winrt::com_ptr<ID3D11Resource> res;
+    cur_rtv->GetResource(res.put());
+    rtv_tex = res.try_as<ID3D11Texture2D>();
+    if (rtv_tex && rtv_tex.get() != g_guest_backbuffer.get() && rtv_tex.get() != back.get()) {
+      D3D11_TEXTURE2D_DESC rtd{};
+      rtv_tex->GetDesc(&rtd);
+      if (rtd.Width == sd.Width && rtd.Height == sd.Height &&
+          rtd.ArraySize == 1u && rtd.SampleDesc.Count == 1u &&
+          formats_copy_compatible(rtd.Format, sd.Format)) {
+        copy_src = rtv_tex.get();
+      }
+    }
+  }
+  if (!ensure_tfx_pre_hud_targets(sd.Width, sd.Height, sd.Format)) return;
+  g_ctx->CopyResource(g_tfx_fg.pre_hud_curr.tex.get(), copy_src);
+  g_tfx_fg.has_curr_pre_hud = true;
 }
 
 // In-game overlay composite: ui.cpp draws the menu into the backbuffer the
@@ -2181,7 +2459,9 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
 
   const auto budget = trt_tfx_estimate_memory(
       eff.pass, sd.Width, sd.Height, dd.Width, dd.Height, bpp, src_has_srv,
-      sample_count, fg_requested);
+      sample_count, fg_requested,
+      fg_requested && desc->depth_enabled != 0u,
+      fg_requested && desc->hud_enabled != 0u);
   trt_gpu_set_tfx_allocated_bytes(budget.total_bytes);
 
   winrt::com_ptr<ID3DDeviceContextState> guest_state;
@@ -2206,9 +2486,60 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
         begin_guest_draw_sample();
         return (int)S_FALSE;
       }
-      if (!tfx_fg_run_interpolation(src_srv.get(), curr_slot, prev_slot,
+      const bool curr_depth_ok =
+          (desc->depth_enabled != 0u && desc->depth_resource != nullptr)
+              ? capture_tfx_depth_into(desc, false)
+              : false;
+      const bool depth_active = curr_depth_ok && g_tfx_fg.has_prev_depth;
+      const bool depth_inverted = (desc->depth_inverted != 0u);
+
+      trt_tfx_fg_cb_fi_hud cb_hud{};
+      ID3D11ShaderResourceView* hud_mask_srv = nullptr;
+      const bool use_pre_hud_of =
+          (desc->hud_enabled != 0u && desc->hud_pre_captured != 0u &&
+           g_tfx_fg.has_prev_pre_hud && g_tfx_fg.has_curr_pre_hud &&
+           g_tfx_fg.pre_hud_prev.srv && g_tfx_fg.pre_hud_curr.srv);
+      ID3D11ShaderResourceView* of_prev_srv =
+          use_pre_hud_of ? g_tfx_fg.pre_hud_prev.srv.get() : g_tfx_fg.prev_real.srv.get();
+      ID3D11ShaderResourceView* of_curr_srv =
+          use_pre_hud_of ? g_tfx_fg.pre_hud_curr.srv.get() : src_srv.get();
+
+      if (desc->hud_enabled != 0u) {
+        cb_hud.hud_enabled = 1u;
+        cb_hud.hud_nearest = desc->hud_nearest ? 1u : 0u;
+        const u32 rc = desc->hud_rect_count > TRT_TFX_MAX_HUD_RECTS
+                           ? TRT_TFX_MAX_HUD_RECTS
+                           : desc->hud_rect_count;
+        cb_hud.hud_rect_count = rc;
+        for (u32 r = 0u; r < rc; ++r) {
+          cb_hud.hud_rects[r][0] = desc->hud_rects[r].x;
+          cb_hud.hud_rects[r][1] = desc->hud_rects[r].y;
+          cb_hud.hud_rects[r][2] = desc->hud_rects[r].width;
+          cb_hud.hud_rects[r][3] = desc->hud_rects[r].height;
+        }
+        if (desc->hud_pre_captured != 0u) {
+          if (cb_hud.hud_nearest == 0u && g_tfx_fg.has_curr_pre_hud && g_tfx_fg.pre_hud_curr.srv) {
+            cb_hud.hud_use_mask_tex = 1u;
+            hud_mask_srv = g_tfx_fg.pre_hud_curr.srv.get();
+          } else if (cb_hud.hud_nearest == 1u && g_tfx_fg.has_prev_pre_hud && g_tfx_fg.pre_hud_prev.srv) {
+            cb_hud.hud_use_mask_tex = 1u;
+            hud_mask_srv = g_tfx_fg.pre_hud_prev.srv.get();
+          }
+        }
+      }
+
+      trt_tfx_camera_result cam_res{};
+      const bool camera_req = (desc->camera_enabled != 0u);
+      const trt_tfx_rect* cam_hud_rects = (desc->hud_enabled != 0u) ? desc->hud_rects : nullptr;
+      const u32 cam_hud_count = (desc->hud_enabled != 0u) ? cb_hud.hud_rect_count : 0u;
+      if (!tfx_fg_run_interpolation(of_prev_srv, of_curr_srv,
+                                    g_tfx_fg.prev_real.srv.get(), src_srv.get(),
+                                    hud_mask_srv,
+                                    curr_slot, prev_slot,
                                     sd.Width, sd.Height, g_tfx_fg.levels,
-                                    g_tfx_fg.frame_idx, is_srgb)) {
+                                    g_tfx_fg.frame_idx, is_srgb,
+                                    depth_active, depth_inverted, cb_hud,
+                                    camera_req, cam_hud_rects, cam_hud_count, &cam_res)) {
         g_ctx->ClearState();
         g_ctx->SwapDeviceContextState(guest_state.get(), nullptr);
         draw_guest_pointer();
@@ -2216,6 +2547,24 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
         return (int)E_FAIL;
       }
       upscale_srv = g_tfx_fg.gen_tex.srv.get();
+      if (cam_res.active != 0u && !g_tfx_fg.logged_camera_active) {
+        g_tfx_fg.logged_camera_active = true;
+        char cline[192];
+        snprintf(cline, sizeof(cline),
+                 "tfx: FG camera motion active (mv=(%.2f,%.2f)px inliers=%.0f%%)",
+                 cam_res.mv_px_x, cam_res.mv_px_y, cam_res.inlier_ratio * 100.0f);
+        longan::log_line(cline);
+      }
+      if (depth_active && !g_tfx_fg.logged_depth_active) {
+        g_tfx_fg.logged_depth_active = true;
+        char dline[192];
+        snprintf(dline, sizeof(dline),
+                 "tfx: FG depth disocclusion active (%ux%u fmt=%s z=%s)",
+                 g_tfx_fg.depth_w, g_tfx_fg.depth_h,
+                 trt_tfx_depth_format_name(desc->depth_format),
+                 depth_inverted ? "reversed" : "standard");
+        longan::log_line(dline);
+      }
       if (!g_tfx_fg.logged_active) {
         g_tfx_fg.logged_active = true;
         char line[192];
@@ -2227,15 +2576,38 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
       }
     } else {
       // TRT_TFX_FG_STAGE_COMMIT_REAL: seed warmup luma/SCD on frame 0, or promote
-      // current frame's luma + pixel buffer to previous-frame history.
+      // current frame's luma + pixel/depth/pre-HUD buffers to previous-frame history.
+      const bool commit_pre_hud =
+          (desc->hud_enabled != 0u && desc->hud_pre_captured != 0u &&
+           g_tfx_fg.has_curr_pre_hud && g_tfx_fg.pre_hud_curr.srv &&
+           g_tfx_fg.pre_hud_prev.tex);
+      ID3D11ShaderResourceView* commit_luma_srv =
+          commit_pre_hud ? g_tfx_fg.pre_hud_curr.srv.get() : src_srv.get();
       if (!g_tfx_fg.has_prev) {
-        tfx_fg_prepare_luma_and_scd(src_srv.get(), prev_slot, sd.Width, sd.Height,
+        tfx_fg_prepare_luma_and_scd(commit_luma_srv, prev_slot, sd.Width, sd.Height,
                                     g_tfx_fg.levels, 0u);
         g_tfx_fg.curr_luma_slot = curr_slot;
       } else {
         g_tfx_fg.curr_luma_slot = prev_slot;
       }
       g_ctx->CopyResource(g_tfx_fg.prev_real.tex.get(), sample_tex);
+      if (desc->depth_enabled != 0u && desc->depth_resource != nullptr) {
+        if (g_tfx_fg.has_prev && g_tfx_fg.curr_depth.tex && g_tfx_fg.prev_depth.tex) {
+          g_ctx->CopyResource(g_tfx_fg.prev_depth.tex.get(), g_tfx_fg.curr_depth.tex.get());
+          g_tfx_fg.has_prev_depth = true;
+        } else {
+          g_tfx_fg.has_prev_depth = capture_tfx_depth_into(desc, true);
+        }
+      } else {
+        g_tfx_fg.has_prev_depth = false;
+      }
+      if (commit_pre_hud) {
+        g_ctx->CopyResource(g_tfx_fg.pre_hud_prev.tex.get(), g_tfx_fg.pre_hud_curr.tex.get());
+        g_tfx_fg.has_prev_pre_hud = true;
+      } else {
+        g_tfx_fg.has_prev_pre_hud = false;
+      }
+      g_tfx_fg.has_curr_pre_hud = false;
       g_tfx_fg.has_prev = true;
       ++g_tfx_fg.frame_idx;
     }
@@ -2397,6 +2769,7 @@ void publish_gpu_hooks() {
   hooks.prepare_d3d11_present = &prepare_d3d11_present;
   hooks.composite_overlay = &composite_overlay;
   hooks.upscale_d3d11_present = &upscale_d3d11_present;
+  hooks.capture_tfx_pre_hud = &capture_tfx_pre_hud;
   hooks.d3d11on12_create = [](void* dev, u32 flags, const void* levels,
                               u32 count, void* const* queues, u32 num_queues,
                               u32 node_mask, void** out_dev, void** out_ctx,

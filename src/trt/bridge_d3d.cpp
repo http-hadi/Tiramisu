@@ -27,10 +27,13 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 
 extern "C" int trt_user32_client_size(void* hwnd, i32* width, i32* height);
 extern "C" int TRT_STDCALL trt_SetWindowPos(void* hwnd, void* after, i32 x, i32 y,
@@ -45,6 +48,9 @@ extern "C" int trt_settings_tfx_mode_int(void) __attribute__((weak));
 extern "C" int trt_settings_tfx_internal_width_int(void) __attribute__((weak));
 extern "C" int trt_settings_tfx_internal_height_int(void) __attribute__((weak));
 extern "C" int trt_settings_tfx_sharpness_int(void) __attribute__((weak));
+extern "C" int trt_settings_tfx_disable_depth_int(void) __attribute__((weak));
+extern "C" int trt_settings_tfx_disable_hud_int(void) __attribute__((weak));
+extern "C" int trt_settings_tfx_disable_camera_int(void) __attribute__((weak));
 extern "C" int trt_settings_frame_rate_cap_int(void) __attribute__((weak));
 extern "C" int trt_settings_vsync_int(void) __attribute__((weak));
 #endif
@@ -175,9 +181,747 @@ trt_tfx_config g_tfx_override{};
 trt_tfx_stats g_tfx_stats{};
 std::atomic<u64> g_tfx_allocated_bytes{0};
 std::atomic<bool> g_fg_has_prev{false};
+std::atomic<bool> g_tfx_track_active{false};
+std::atomic<bool> g_tfx_hud_disabled{false};
+bool g_tfx_camera_reported = false;
+int g_tfx_camera_log_state = 0;  // 0=unlogged, 1=active, 2=fallback
 std::mutex g_guest_pacer_mu;
 std::chrono::steady_clock::time_point g_guest_pacer_anchor{};
 int g_guest_pacer_cap = 0;
+
+struct tfx_tex2d_info {
+  u32 width = 0;
+  u32 height = 0;
+  u32 format = 0;
+  u32 bind_flags = 0;
+  u32 sample_count = 1;
+};
+
+struct tfx_dsv_info {
+  void* resource = nullptr;
+  u32 width = 0;
+  u32 height = 0;
+  u32 dsv_format = 0;
+  u32 tex_format = 0;
+  u32 bind_flags = 0;
+  u32 sample_count = 1;
+};
+
+struct tfx_rtv_info {
+  void* resource = nullptr;
+  u32 width = 0;
+  u32 height = 0;
+  u32 format = 0;
+};
+
+struct tfx_dss_info {
+  bool depth_enable = true;
+  bool depth_write = true;
+  u32 depth_func = 2u;  // D3D11_COMPARISON_LESS
+};
+
+struct tfx_frame_dsv_candidate {
+  void* dsv = nullptr;
+  void* resource = nullptr;
+  u32 width = 0;
+  u32 height = 0;
+  u32 dsv_format = 0;
+  u32 tex_format = 0;
+  u32 bind_flags = 0;
+  u32 color_draws = 0;
+  u32 total_draws = 0;
+  u32 reversed_z_votes = 0;
+  u32 std_z_votes = 0;
+  bool has_clear = false;
+  float clear_depth = 1.0f;
+};
+
+struct tfx_frame_snapshot {
+  void* depth_resource = nullptr;
+  u32 depth_is_dsv = 0;
+  u32 depth_width = 0;
+  u32 depth_height = 0;
+  u32 depth_format = 0;
+  u32 depth_enabled = 0;
+  u32 depth_identified = 0;
+  u32 depth_fallback_flow_only = 0;
+  u32 depth_draws = 0;
+  u32 depth_inverted = 0;
+  char depth_binding[48] = "none";
+  u32 hud_enabled = 0;
+  u32 hud_detected = 0;
+  u32 hud_draws = 0;
+  u32 hud_nearest = 0;
+  u32 hud_rect_count = 0;
+  trt_tfx_rect hud_rects[TRT_TFX_MAX_HUD_RECTS] = {};
+  u32 hud_pre_captured = 0;
+  u32 camera_enabled = 0;
+};
+
+struct tfx_draw_tracker_state {
+  std::unordered_map<void*, tfx_tex2d_info> textures;
+  std::unordered_map<void*, tfx_dsv_info> dsvs;
+  std::unordered_map<void*, tfx_rtv_info> rtvs;
+  std::unordered_map<void*, tfx_dss_info> dss;
+  std::unordered_map<void*, bool> blends;
+  std::unordered_map<void*, bool> rasterizers;
+
+  void* curr_rtvs[8] = {};
+  u32 curr_num_rtvs = 0;
+  void* curr_dsv = nullptr;
+  void* curr_dss = nullptr;
+  void* curr_blend = nullptr;
+  void* curr_rs = nullptr;
+  u32 curr_topology = 4u;  // D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+  bool curr_has_viewport = false;
+  i32 vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
+  bool curr_has_scissor = false;
+  i32 sc_l = 0, sc_t = 0, sc_r = 0, sc_b = 0;
+
+  u32 frame_draw_seq = 0;
+  u32 last_depth_tested_draw_seq = 0;
+  std::vector<tfx_frame_dsv_candidate> dsv_candidates;
+  u32 hud_draws = 0;
+  u32 hud_rect_count = 0;
+  trt_tfx_rect hud_rects[TRT_TFX_MAX_HUD_RECTS] = {};
+  bool hud_pre_captured = false;
+
+  void* logged_depth_res = nullptr;
+  u32 logged_depth_fmt = 0;
+  u32 logged_depth_w = 0;
+  u32 logged_depth_h = 0;
+  bool logged_depth_fallback = false;
+  bool logged_hud_active = false;
+  bool logged_camera_disabled = false;
+};
+
+std::mutex g_tfx_track_mu;
+tfx_draw_tracker_state g_tfx_track;
+
+inline bool tfx_tracking_needed() {
+  if (g_tfx_track_active.load(std::memory_order_relaxed)) return true;
+  if (g_tfx_override_set.load(std::memory_order_acquire)) return false;
+#if defined(__clang__) || defined(__GNUC__)
+  if (trt_settings_tfx_upscale_int && trt_settings_tfx_upscale_int() != 0) return true;
+#endif
+  return false;
+}
+
+inline bool tfx_hud_capture_allowed() {
+  if (g_tfx_hud_disabled.load(std::memory_order_relaxed)) return false;
+  if (g_tfx_override_set.load(std::memory_order_acquire)) return true;
+#if defined(__clang__) || defined(__GNUC__)
+  if (trt_settings_tfx_disable_hud_int && trt_settings_tfx_disable_hud_int() != 0) return false;
+#endif
+  return true;
+}
+
+void tfx_reset_frame_tracking_locked() {
+  g_tfx_track.frame_draw_seq = 0;
+  g_tfx_track.last_depth_tested_draw_seq = 0;
+  g_tfx_track.dsv_candidates.clear();
+  g_tfx_track.hud_draws = 0;
+  g_tfx_track.hud_rect_count = 0;
+  memset(g_tfx_track.hud_rects, 0, sizeof(g_tfx_track.hud_rects));
+  g_tfx_track.hud_pre_captured = false;
+}
+
+void tfx_reset_frame_and_log_state() {
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  g_tfx_track.logged_depth_res = nullptr;
+  g_tfx_track.logged_depth_fmt = 0;
+  g_tfx_track.logged_depth_w = 0;
+  g_tfx_track.logged_depth_h = 0;
+  g_tfx_track.logged_depth_fallback = false;
+  g_tfx_track.logged_hud_active = false;
+  g_tfx_track.logged_camera_disabled = false;
+  tfx_reset_frame_tracking_locked();
+}
+
+void tfx_reset_all_tracking() {
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  g_tfx_track.textures.clear();
+  g_tfx_track.dsvs.clear();
+  g_tfx_track.rtvs.clear();
+  g_tfx_track.dss.clear();
+  g_tfx_track.blends.clear();
+  g_tfx_track.rasterizers.clear();
+  memset(g_tfx_track.curr_rtvs, 0, sizeof(g_tfx_track.curr_rtvs));
+  g_tfx_track.curr_num_rtvs = 0;
+  g_tfx_track.curr_dsv = nullptr;
+  g_tfx_track.curr_dss = nullptr;
+  g_tfx_track.curr_blend = nullptr;
+  g_tfx_track.curr_rs = nullptr;
+  g_tfx_track.curr_topology = 4u;
+  g_tfx_track.curr_has_viewport = false;
+  g_tfx_track.curr_has_scissor = false;
+  g_tfx_track.logged_depth_res = nullptr;
+  g_tfx_track.logged_depth_fmt = 0;
+  g_tfx_track.logged_depth_w = 0;
+  g_tfx_track.logged_depth_h = 0;
+  g_tfx_track.logged_depth_fallback = false;
+  g_tfx_track.logged_hud_active = false;
+  g_tfx_track.logged_camera_disabled = false;
+  tfx_reset_frame_tracking_locked();
+}
+
+void tfx_track_clear_context_state() {
+  if (!tfx_tracking_needed()) return;
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  memset(g_tfx_track.curr_rtvs, 0, sizeof(g_tfx_track.curr_rtvs));
+  g_tfx_track.curr_num_rtvs = 0;
+  g_tfx_track.curr_dsv = nullptr;
+  g_tfx_track.curr_dss = nullptr;
+  g_tfx_track.curr_blend = nullptr;
+  g_tfx_track.curr_rs = nullptr;
+  g_tfx_track.curr_topology = 4u;
+  g_tfx_track.curr_has_viewport = false;
+  g_tfx_track.curr_has_scissor = false;
+}
+
+template <typename Map>
+void tfx_bound_map(Map& m) {
+  if (m.size() >= 16384u) m.clear();
+}
+
+void tfx_track_create_tex2d(void* tex, const void* raw_desc) {
+  if (!tex || !raw_desc) return;
+  const u32* d = static_cast<const u32*>(raw_desc);
+  tfx_tex2d_info info{};
+  info.width = d[0];
+  info.height = d[1];
+  info.format = d[4];
+  info.sample_count = d[5] ? d[5] : 1u;
+  info.bind_flags = d[8];
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  tfx_bound_map(g_tfx_track.textures);
+  g_tfx_track.textures[tex] = info;
+}
+
+void tfx_track_create_rtv(void* rtv, void* res, const void* raw_desc) {
+  if (!rtv) return;
+  tfx_rtv_info info{};
+  info.resource = res;
+  if (raw_desc) info.format = static_cast<const u32*>(raw_desc)[0];
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  if (res) {
+    auto it = g_tfx_track.textures.find(res);
+    if (it != g_tfx_track.textures.end()) {
+      info.width = it->second.width;
+      info.height = it->second.height;
+      if (!info.format) info.format = it->second.format;
+    }
+  }
+  tfx_bound_map(g_tfx_track.rtvs);
+  g_tfx_track.rtvs[rtv] = info;
+}
+
+void tfx_track_create_dsv(void* dsv, void* res, const void* raw_desc,
+                          u32 fallback_w = 0, u32 fallback_h = 0,
+                          u32 fallback_tex_fmt = 0, u32 fallback_bind = 0,
+                          u32 fallback_samples = 1) {
+  if (!dsv) return;
+  tfx_dsv_info info{};
+  info.resource = res;
+  info.width = fallback_w;
+  info.height = fallback_h;
+  info.tex_format = fallback_tex_fmt;
+  info.bind_flags = fallback_bind;
+  info.sample_count = fallback_samples ? fallback_samples : 1u;
+  if (raw_desc) info.dsv_format = static_cast<const u32*>(raw_desc)[0];
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  if (res) {
+    auto it = g_tfx_track.textures.find(res);
+    if (it != g_tfx_track.textures.end()) {
+      info.width = it->second.width;
+      info.height = it->second.height;
+      info.tex_format = it->second.format;
+      info.bind_flags = it->second.bind_flags;
+      info.sample_count = it->second.sample_count;
+    }
+  }
+  if (!info.dsv_format) info.dsv_format = info.tex_format;
+  tfx_bound_map(g_tfx_track.dsvs);
+  g_tfx_track.dsvs[dsv] = info;
+}
+
+void tfx_track_create_dss(void* dss, const void* raw_desc) {
+  if (!dss || !raw_desc) return;
+  const u32* d = static_cast<const u32*>(raw_desc);
+  tfx_dss_info info{};
+  info.depth_enable = (d[0] != 0);
+  info.depth_write = (d[1] != 0);
+  info.depth_func = d[2];
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  tfx_bound_map(g_tfx_track.dss);
+  g_tfx_track.dss[dss] = info;
+}
+
+void tfx_track_create_blend(void* bs, const void* raw_desc) {
+  if (!bs || !raw_desc) return;
+  const u32* d = static_cast<const u32*>(raw_desc);
+  const bool alpha_blend = (d[2] != 0);  // RenderTarget[0].BlendEnable
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  tfx_bound_map(g_tfx_track.blends);
+  g_tfx_track.blends[bs] = alpha_blend;
+}
+
+void tfx_track_create_rs(void* rs, const void* raw_desc) {
+  if (!rs || !raw_desc) return;
+  const u32* d = static_cast<const u32*>(raw_desc);
+  const bool scissor_en = (d[7] != 0);  // ScissorEnable
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  tfx_bound_map(g_tfx_track.rasterizers);
+  g_tfx_track.rasterizers[rs] = scissor_en;
+}
+
+void tfx_track_om_set_render_targets(u32 num_views, void* const* rtvs, void* dsv) {
+  if (!tfx_tracking_needed()) return;
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  memset(g_tfx_track.curr_rtvs, 0, sizeof(g_tfx_track.curr_rtvs));
+  const u32 n = num_views > 8u ? 8u : num_views;
+  g_tfx_track.curr_num_rtvs = n;
+  if (rtvs) {
+    for (u32 i = 0; i < n; ++i) g_tfx_track.curr_rtvs[i] = rtvs[i];
+  }
+  g_tfx_track.curr_dsv = dsv;
+}
+
+void tfx_track_om_set_dss(void* dss) {
+  if (!tfx_tracking_needed()) return;
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  g_tfx_track.curr_dss = dss;
+}
+
+void tfx_track_om_set_blend(void* bs) {
+  if (!tfx_tracking_needed()) return;
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  g_tfx_track.curr_blend = bs;
+}
+
+void tfx_track_rs_set_state(void* rs) {
+  if (!tfx_tracking_needed()) return;
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  g_tfx_track.curr_rs = rs;
+}
+
+void tfx_track_rs_set_viewports(u32 num_vp, const void* vps) {
+  if (!tfx_tracking_needed()) return;
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  if (num_vp > 0 && vps) {
+    const float* f = static_cast<const float*>(vps);
+    g_tfx_track.curr_has_viewport = true;
+    g_tfx_track.vp_x = static_cast<i32>(f[0]);
+    g_tfx_track.vp_y = static_cast<i32>(f[1]);
+    g_tfx_track.vp_w = static_cast<i32>(f[2]);
+    g_tfx_track.vp_h = static_cast<i32>(f[3]);
+  } else {
+    g_tfx_track.curr_has_viewport = false;
+  }
+}
+
+void tfx_track_rs_set_scissors(u32 num_rects, const void* rects) {
+  if (!tfx_tracking_needed()) return;
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  if (num_rects > 0 && rects) {
+    const i32* r = static_cast<const i32*>(rects);
+    g_tfx_track.curr_has_scissor = true;
+    g_tfx_track.sc_l = r[0];
+    g_tfx_track.sc_t = r[1];
+    g_tfx_track.sc_r = r[2];
+    g_tfx_track.sc_b = r[3];
+  } else {
+    g_tfx_track.curr_has_scissor = false;
+  }
+}
+
+void tfx_track_ia_set_topology(u32 topology) {
+  if (!tfx_tracking_needed()) return;
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  g_tfx_track.curr_topology = topology;
+}
+
+void tfx_track_clear_dsv(void* dsv, u32 clear_flags, float depth_val) {
+  if (!tfx_tracking_needed() || !dsv || !(clear_flags & 1u /*D3D11_CLEAR_DEPTH*/)) return;
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+  for (auto& c : g_tfx_track.dsv_candidates) {
+    if (c.dsv == dsv) {
+      c.has_clear = true;
+      c.clear_depth = depth_val;
+      return;
+    }
+  }
+  auto it = g_tfx_track.dsvs.find(dsv);
+  if (it != g_tfx_track.dsvs.end()) {
+    tfx_frame_dsv_candidate cand{};
+    cand.dsv = dsv;
+    cand.resource = it->second.resource;
+    cand.width = it->second.width;
+    cand.height = it->second.height;
+    cand.dsv_format = it->second.dsv_format;
+    cand.tex_format = it->second.tex_format;
+    cand.bind_flags = it->second.bind_flags;
+    cand.has_clear = true;
+    cand.clear_depth = depth_val;
+    g_tfx_track.dsv_candidates.push_back(cand);
+  }
+}
+
+// Forward-declare _WIN32 DSV lazy resolver (defined under #if defined(_WIN32)).
+#if defined(_WIN32)
+bool tfx_win32_inspect_dsv(void* dsv, tfx_dsv_info* out);
+bool tfx_win32_inspect_rtv(void* rtv, tfx_rtv_info* out);
+#endif
+
+void tfx_record_hud_rect_locked(i32 x, i32 y, i32 w, i32 h) {
+  if (w <= 0 || h <= 0) return;
+  for (u32 i = 0; i < g_tfx_track.hud_rect_count; ++i) {
+    const auto& r = g_tfx_track.hud_rects[i];
+    if (r.x == x && r.y == y && r.width == w && r.height == h) return;
+    // If new rect is fully contained in an existing one, skip.
+    if (x >= r.x && y >= r.y && (x + w) <= (r.x + r.width) && (y + h) <= (r.y + r.height))
+      return;
+  }
+  if (g_tfx_track.hud_rect_count < TRT_TFX_MAX_HUD_RECTS) {
+    g_tfx_track.hud_rects[g_tfx_track.hud_rect_count++] = {x, y, w, h};
+  } else {
+    // Merge into bounding box of last slot to keep all HUD draws covered.
+    auto& r = g_tfx_track.hud_rects[TRT_TFX_MAX_HUD_RECTS - 1];
+    const i32 x0 = std::min(r.x, x);
+    const i32 y0 = std::min(r.y, y);
+    const i32 x1 = std::max(r.x + r.width, x + w);
+    const i32 y1 = std::max(r.y + r.height, y + h);
+    r = {x0, y0, x1 - x0, y1 - y0};
+  }
+}
+
+void tfx_track_draw_call(u32 vertex_or_index_count, bool is_indexed, bool is_indirect) {
+  if (!tfx_tracking_needed()) return;
+  bool need_pre_hud_capture = false;
+  {
+    std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+    const u32 seq = ++g_tfx_track.frame_draw_seq;
+
+    bool has_color_rt = false;
+    void* rtv0 = nullptr;
+    for (u32 i = 0; i < g_tfx_track.curr_num_rtvs; ++i) {
+      if (g_tfx_track.curr_rtvs[i]) {
+        has_color_rt = true;
+        rtv0 = g_tfx_track.curr_rtvs[i];
+        break;
+      }
+    }
+
+    // Resolve depth-stencil state (default D3D11 DSS has DepthEnable=TRUE, DepthFunc=LESS).
+    bool depth_enable = true;
+    u32 depth_func = 2u;  // LESS
+    if (g_tfx_track.curr_dss) {
+      auto dit = g_tfx_track.dss.find(g_tfx_track.curr_dss);
+      if (dit != g_tfx_track.dss.end()) {
+        depth_enable = dit->second.depth_enable;
+        depth_func = dit->second.depth_func;
+      }
+    }
+    const bool depth_bound = (g_tfx_track.curr_dsv != nullptr);
+    const bool depth_test_active = depth_bound && depth_enable;
+
+    // Record depth candidate if a DSV is bound across this draw.
+    if (depth_bound) {
+      tfx_dsv_info dinfo{};
+      bool have_dinfo = false;
+      auto it = g_tfx_track.dsvs.find(g_tfx_track.curr_dsv);
+      if (it != g_tfx_track.dsvs.end()) {
+        dinfo = it->second;
+        have_dinfo = true;
+      }
+#if defined(_WIN32)
+      else if (tfx_win32_inspect_dsv(g_tfx_track.curr_dsv, &dinfo)) {
+        tfx_bound_map(g_tfx_track.dsvs);
+        g_tfx_track.dsvs[g_tfx_track.curr_dsv] = dinfo;
+        have_dinfo = true;
+      }
+#endif
+      if (have_dinfo) {
+        tfx_frame_dsv_candidate* found = nullptr;
+        for (auto& c : g_tfx_track.dsv_candidates) {
+          if (c.dsv == g_tfx_track.curr_dsv) {
+            found = &c;
+            break;
+          }
+        }
+        if (!found) {
+          tfx_frame_dsv_candidate nc{};
+          nc.dsv = g_tfx_track.curr_dsv;
+          nc.resource = dinfo.resource;
+          nc.width = dinfo.width;
+          nc.height = dinfo.height;
+          nc.dsv_format = dinfo.dsv_format;
+          nc.tex_format = dinfo.tex_format;
+          nc.bind_flags = dinfo.bind_flags;
+          g_tfx_track.dsv_candidates.push_back(nc);
+          found = &g_tfx_track.dsv_candidates.back();
+        }
+        ++found->total_draws;
+        if (has_color_rt) ++found->color_draws;
+        if (depth_test_active) {
+          if (depth_func == 5u /*GREATER*/ || depth_func == 7u /*GREATER_EQUAL*/) {
+            ++found->reversed_z_votes;
+          } else if (depth_func == 2u /*LESS*/ || depth_func == 4u /*LESS_EQUAL*/) {
+            ++found->std_z_votes;
+          }
+        }
+      }
+      if (depth_test_active && has_color_rt) {
+        g_tfx_track.last_depth_tested_draw_seq = seq;
+      }
+    }
+
+    // HUD / UI draw classification:
+    //   1. Writing to a color render target matching scene dimensions
+    //   2. No active depth test (!depth_test_active)
+    //   3. 2D quad geometry (4/6/quad-batch vertices or indices, excluding 3-vtx fullscreen triangle)
+    //   4. Late in the frame (after depth-tested draws, or bounded sub-rect / late alpha-blended quad)
+    const u32 target_w = g_d3d11_width.load(std::memory_order_relaxed)
+                             ? g_d3d11_width.load(std::memory_order_relaxed)
+                             : (g_hooks.width ? g_hooks.width : 1280u);
+    const u32 target_h = g_d3d11_height.load(std::memory_order_relaxed)
+                             ? g_d3d11_height.load(std::memory_order_relaxed)
+                             : (g_hooks.height ? g_hooks.height : 720u);
+
+    bool rt_matches_target = has_color_rt;
+    if (rtv0) {
+      tfx_rtv_info rinfo{};
+      bool have_rt = false;
+      auto rit = g_tfx_track.rtvs.find(rtv0);
+      if (rit != g_tfx_track.rtvs.end()) {
+        rinfo = rit->second;
+        have_rt = true;
+      }
+#if defined(_WIN32)
+      else if (tfx_win32_inspect_rtv(rtv0, &rinfo)) {
+        tfx_bound_map(g_tfx_track.rtvs);
+        g_tfx_track.rtvs[rtv0] = rinfo;
+        have_rt = true;
+      }
+#endif
+      if (have_rt && rinfo.width > 0 && rinfo.height > 0) {
+        rt_matches_target = (rinfo.width == target_w && rinfo.height == target_h);
+      }
+    }
+
+    bool scissor_en = false;
+    if (g_tfx_track.curr_rs) {
+      auto sit = g_tfx_track.rasterizers.find(g_tfx_track.curr_rs);
+      if (sit != g_tfx_track.rasterizers.end()) scissor_en = sit->second;
+    }
+    bool alpha_blend = false;
+    if (g_tfx_track.curr_blend) {
+      auto bit = g_tfx_track.blends.find(g_tfx_track.curr_blend);
+      if (bit != g_tfx_track.blends.end()) alpha_blend = bit->second;
+    }
+
+    i32 rx = 0, ry = 0, rw = static_cast<i32>(target_w), rh = static_cast<i32>(target_h);
+    bool has_bounded_rect = false;
+    if (scissor_en && g_tfx_track.curr_has_scissor) {
+      const i32 l = std::max<i32>(0, g_tfx_track.sc_l);
+      const i32 t = std::max<i32>(0, g_tfx_track.sc_t);
+      const i32 r = std::min<i32>(static_cast<i32>(target_w), g_tfx_track.sc_r);
+      const i32 b = std::min<i32>(static_cast<i32>(target_h), g_tfx_track.sc_b);
+      if (r > l && b > t) {
+        rx = l; ry = t; rw = r - l; rh = b - t;
+        has_bounded_rect = (static_cast<u64>(rw) * static_cast<u64>(rh) <
+                            static_cast<u64>(target_w) * static_cast<u64>(target_h) * 65ULL / 100ULL);
+      }
+    } else if (g_tfx_track.curr_has_viewport && g_tfx_track.vp_w > 0 && g_tfx_track.vp_h > 0) {
+      const i32 l = std::max<i32>(0, g_tfx_track.vp_x);
+      const i32 t = std::max<i32>(0, g_tfx_track.vp_y);
+      const i32 r = std::min<i32>(static_cast<i32>(target_w), g_tfx_track.vp_x + g_tfx_track.vp_w);
+      const i32 b = std::min<i32>(static_cast<i32>(target_h), g_tfx_track.vp_y + g_tfx_track.vp_h);
+      if (r > l && b > t) {
+        rx = l; ry = t; rw = r - l; rh = b - t;
+        has_bounded_rect = (static_cast<u64>(rw) * static_cast<u64>(rh) <
+                            static_cast<u64>(target_w) * static_cast<u64>(target_h) * 65ULL / 100ULL);
+      }
+    }
+
+    const u32 topo = g_tfx_track.curr_topology;
+    const bool is_quad_topo = (topo == 4u /*TRIANGLELIST*/ || topo == 5u /*TRIANGLESTRIP*/ || topo == 0u);
+    bool is_quad_count = false;
+    if (!is_indirect && is_quad_topo) {
+      if (is_indexed) {
+        is_quad_count = (vertex_or_index_count >= 6u && (vertex_or_index_count % 6u == 0u)) ||
+                        (topo == 5u && vertex_or_index_count >= 4u);
+      } else if (topo == 5u /*TRIANGLESTRIP*/) {
+        is_quad_count = (vertex_or_index_count >= 4u && (vertex_or_index_count % 2u == 0u));
+      } else {
+        is_quad_count = (vertex_or_index_count == 4u) ||
+                        (vertex_or_index_count >= 6u &&
+                         (vertex_or_index_count % 6u == 0u || vertex_or_index_count % 4u == 0u));
+      }
+    } else if (is_indirect && has_bounded_rect) {
+      is_quad_count = true;
+    }
+
+    const bool after_depth_pass =
+        (g_tfx_track.last_depth_tested_draw_seq > 0u && seq > g_tfx_track.last_depth_tested_draw_seq);
+    const bool late_no_depth =
+        after_depth_pass || has_bounded_rect || (seq > 1u && alpha_blend);
+
+    if (rt_matches_target && !depth_test_active && is_quad_count && late_no_depth) {
+      ++g_tfx_track.hud_draws;
+      if (has_bounded_rect) {
+        tfx_record_hud_rect_locked(rx, ry, rw, rh);
+      } else if (!g_tfx_track.hud_pre_captured && g_tfx_track.hud_rect_count == 0 &&
+                 alpha_blend && g_hooks.capture_tfx_pre_hud && tfx_hud_capture_allowed()) {
+        g_tfx_track.hud_pre_captured = true;
+        need_pre_hud_capture = true;
+      }
+    }
+  }
+  if (need_pre_hud_capture && g_hooks.capture_tfx_pre_hud) {
+    g_hooks.capture_tfx_pre_hud();
+  }
+}
+
+tfx_frame_snapshot tfx_finalize_frame_tracking(const trt_tfx_config& cfg) {
+  tfx_frame_snapshot snap{};
+  const bool fg_active = trt_tfx_fg_active(cfg);
+  const bool depth_allowed = fg_active && !cfg.disable_depth;
+  const bool hud_allowed = fg_active && !cfg.disable_hud;
+
+  std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+
+  // 1. Identify main scene depth-stencil view:
+  //    depth-format texture, prefer bound alongside color RTV, largest pixel area, most scene draws.
+  const tfx_frame_dsv_candidate* best = nullptr;
+  u64 best_area = 0;
+  bool best_has_color = false;
+  for (const auto& c : g_tfx_track.dsv_candidates) {
+    const bool depth_fmt_ok = trt_tfx_is_depth_format(c.dsv_format) ||
+                              trt_tfx_is_depth_format(c.tex_format) ||
+                              ((c.bind_flags & 0x40u /*D3D11_BIND_DEPTH_STENCIL*/) != 0u);
+    if (!depth_fmt_ok || !c.width || !c.height || c.total_draws == 0u) continue;
+    const bool has_color = c.color_draws > 0u;
+    const u64 area = static_cast<u64>(c.width) * static_cast<u64>(c.height);
+    bool better = false;
+    if (!best) {
+      better = true;
+    } else if (has_color != best_has_color) {
+      better = has_color;
+    } else if (area != best_area) {
+      better = (area > best_area);
+    } else if (c.color_draws != best->color_draws) {
+      better = (c.color_draws > best->color_draws);
+    } else if (c.total_draws != best->total_draws) {
+      better = (c.total_draws > best->total_draws);
+    }
+    if (better) {
+      best = &c;
+      best_area = area;
+      best_has_color = has_color;
+    }
+  }
+
+  if (depth_allowed && best) {
+    snap.depth_enabled = 1u;
+    snap.depth_identified = 1u;
+    snap.depth_fallback_flow_only = 0u;
+    snap.depth_resource = best->dsv ? best->dsv : best->resource;
+    snap.depth_is_dsv = best->dsv ? 1u : 0u;
+    snap.depth_width = best->width;
+    snap.depth_height = best->height;
+    snap.depth_format = trt_tfx_is_depth_format(best->dsv_format) ? best->dsv_format : best->tex_format;
+    snap.depth_draws = best->total_draws;
+    snap.depth_inverted = (best->reversed_z_votes > best->std_z_votes ||
+                           (best->has_clear && best->clear_depth < 0.25f))
+                              ? 1u
+                              : 0u;
+    snprintf(snap.depth_binding, sizeof(snap.depth_binding), "OMSetRenderTargets:DSV");
+#if defined(_WIN32)
+    if (snap.depth_resource) retain_com_object(snap.depth_resource);
+#endif
+    void* id_key = best->resource ? best->resource : best->dsv;
+    if (g_tfx_track.logged_depth_res != id_key ||
+        g_tfx_track.logged_depth_fmt != snap.depth_format ||
+        g_tfx_track.logged_depth_w != snap.depth_width ||
+        g_tfx_track.logged_depth_h != snap.depth_height) {
+      g_tfx_track.logged_depth_res = id_key;
+      g_tfx_track.logged_depth_fmt = snap.depth_format;
+      g_tfx_track.logged_depth_w = snap.depth_width;
+      g_tfx_track.logged_depth_h = snap.depth_height;
+      g_tfx_track.logged_depth_fallback = false;
+      char line[224];
+      snprintf(line, sizeof(line),
+               "tfx: depth view identified (binding=%s fmt=%u [%s] size=%ux%u draws=%u z=%s)",
+               snap.depth_binding, snap.depth_format,
+               trt_tfx_depth_format_name(snap.depth_format),
+               snap.depth_width, snap.depth_height, snap.depth_draws,
+               snap.depth_inverted ? "reversed" : "standard");
+      trt_core_log(line);
+    }
+  } else {
+    snap.depth_enabled = 0u;
+    snap.depth_identified = 0u;
+    snap.depth_fallback_flow_only = fg_active ? 1u : 0u;
+    snprintf(snap.depth_binding, sizeof(snap.depth_binding), "none");
+    if (fg_active && !g_tfx_track.logged_depth_fallback) {
+      g_tfx_track.logged_depth_fallback = true;
+      g_tfx_track.logged_depth_res = nullptr;
+      trt_core_log(cfg.disable_depth
+                       ? "tfx: depth disabled by config -> flow-only mode"
+                       : "tfx: no depth view identified -> falling back to flow-only disocclusion");
+    }
+  }
+
+  // 2. HUD detection summary
+  if (hud_allowed && g_tfx_track.hud_draws > 0u &&
+      (g_tfx_track.hud_rect_count > 0u || g_tfx_track.hud_pre_captured)) {
+    snap.hud_enabled = 1u;
+    snap.hud_detected = 1u;
+    snap.hud_draws = g_tfx_track.hud_draws;
+    snap.hud_nearest = 0u;  // curr_real (nearest & zero extra HUD latency)
+    snap.hud_rect_count = g_tfx_track.hud_rect_count;
+    memcpy(snap.hud_rects, g_tfx_track.hud_rects, sizeof(snap.hud_rects));
+    snap.hud_pre_captured = g_tfx_track.hud_pre_captured ? 1u : 0u;
+    if (!g_tfx_track.logged_hud_active) {
+      g_tfx_track.logged_hud_active = true;
+      char line[160];
+      snprintf(line, sizeof(line),
+               "tfx: HUD composite active (draws=%u rects=%u pre_cap=%u)",
+               snap.hud_draws, snap.hud_rect_count, snap.hud_pre_captured);
+      trt_core_log(line);
+    }
+  } else {
+    snap.hud_enabled = 0u;
+    snap.hud_detected = 0u;
+  }
+
+  // 3. Camera motion gate
+  if (fg_active && !cfg.disable_camera) {
+    snap.camera_enabled = 1u;
+  } else {
+    snap.camera_enabled = 0u;
+    if (fg_active && cfg.disable_camera && !g_tfx_track.logged_camera_disabled) {
+      g_tfx_track.logged_camera_disabled = true;
+      trt_core_log("tfx: camera motion disabled by config -> per-pixel flow mode");
+    }
+  }
+
+  tfx_reset_frame_tracking_locked();
+  return snap;
+}
+
+void tfx_release_snapshot_resources(const tfx_frame_snapshot& snap) {
+#if defined(_WIN32)
+  if (snap.depth_resource) {
+    const auto vt = *static_cast<const void***>(snap.depth_resource);
+    using rel_t = u32 (TRT_GUEST_ABI *)(void*);
+    if (vt && vt[2]) reinterpret_cast<rel_t>(const_cast<void*>(vt[2]))(snap.depth_resource);
+  }
+#else
+  (void)snap;
+#endif
+}
 
 void reset_guest_fg_and_pacer() {
   g_fg_has_prev.store(false, std::memory_order_release);
@@ -222,6 +966,15 @@ trt_tfx_config active_tfx_config() {
     if (s < 0) s = 0;
     if (s > 100) s = 100;
     cfg.sharpness = s;
+  }
+  if (trt_settings_tfx_disable_depth_int) {
+    cfg.disable_depth = trt_settings_tfx_disable_depth_int() != 0;
+  }
+  if (trt_settings_tfx_disable_hud_int) {
+    cfg.disable_hud = trt_settings_tfx_disable_hud_int() != 0;
+  }
+  if (trt_settings_tfx_disable_camera_int) {
+    cfg.disable_camera = trt_settings_tfx_disable_camera_int() != 0;
   }
 #endif
   return cfg;
@@ -298,6 +1051,7 @@ int configure_guest_swapchain(u32 width, u32 height, u32 fmt, u32 count,
   g_d3d11_buffer_count.store(effective_count);
   g_d3d11_stable_backbuffer.store(g_hooks.configure_d3d11_swapchain &&
       (trt_gpu_d3d11_uses_stable_backbuffer(effective_count, effect) || tfx_scaled));
+  tfx_reset_frame_and_log_state();
   reset_guest_fg_and_pacer();
   return 0;
 }
@@ -452,7 +1206,8 @@ int TRT_GUEST_ABI fake_sc_GetDevice(void* self, const void* riid, void** dev) {
   return *dev ? 0 : TRT_E_NOTIMPL;
 }
 trt_tfx_present_desc build_tfx_present_desc(
-    const trt_tfx_config& tfx_cfg, const trt_tfx_pass_plan& plan, u32 stage) {
+    const trt_tfx_config& tfx_cfg, const trt_tfx_pass_plan& plan, u32 stage,
+    const tfx_frame_snapshot* snap = nullptr) {
   trt_tfx_present_desc desc{};
   desc.mode = static_cast<u32>(plan.pass);
   desc.src_width = plan.src_width;
@@ -472,12 +1227,28 @@ trt_tfx_present_desc build_tfx_present_desc(
   desc.sharpness = static_cast<u32>(tfx_cfg.sharpness);
   desc.requested_mode = static_cast<u32>(tfx_cfg.mode);
   desc.frame_gen_stage = stage;
+  if (snap) {
+    desc.depth_resource = snap->depth_resource;
+    desc.depth_is_dsv = snap->depth_is_dsv;
+    desc.depth_width = snap->depth_width;
+    desc.depth_height = snap->depth_height;
+    desc.depth_format = snap->depth_format;
+    desc.depth_enabled = snap->depth_enabled;
+    desc.depth_inverted = snap->depth_inverted;
+    desc.hud_enabled = snap->hud_enabled;
+    desc.hud_nearest = snap->hud_nearest;
+    desc.hud_rect_count = snap->hud_rect_count;
+    memcpy(desc.hud_rects, snap->hud_rects, sizeof(desc.hud_rects));
+    desc.hud_pre_captured = snap->hud_pre_captured;
+    desc.camera_enabled = snap->camera_enabled;
+  }
   return desc;
 }
 
 void record_tfx_pass_stats(const trt_tfx_config& tfx_cfg,
                            const trt_tfx_present_desc& desc, bool ran,
-                           bool is_generated_frame) {
+                           bool is_generated_frame,
+                           const tfx_frame_snapshot* snap = nullptr) {
   std::lock_guard<std::mutex> lock(g_tfx_mu);
   g_tfx_stats.enabled = 1u;
   g_tfx_stats.frame_gen_enabled = trt_tfx_fg_active(tfx_cfg) ? 1u : 0u;
@@ -488,6 +1259,35 @@ void record_tfx_pass_stats(const trt_tfx_config& tfx_cfg,
   g_tfx_stats.src_height = desc.src_height;
   g_tfx_stats.dst_width = desc.dst_width;
   g_tfx_stats.dst_height = desc.dst_height;
+  if (snap) {
+    g_tfx_stats.depth_enabled = snap->depth_enabled;
+    g_tfx_stats.depth_identified = snap->depth_identified;
+    g_tfx_stats.depth_fallback_flow_only = snap->depth_fallback_flow_only;
+    g_tfx_stats.depth_format = snap->depth_format;
+    g_tfx_stats.depth_width = snap->depth_width;
+    g_tfx_stats.depth_height = snap->depth_height;
+    g_tfx_stats.depth_draws = snap->depth_draws;
+    g_tfx_stats.depth_inverted = snap->depth_inverted;
+    snprintf(g_tfx_stats.depth_binding, sizeof(g_tfx_stats.depth_binding), "%s",
+             snap->depth_binding);
+    g_tfx_stats.hud_enabled = snap->hud_enabled;
+    g_tfx_stats.hud_detected = snap->hud_detected;
+    g_tfx_stats.hud_draws = snap->hud_draws;
+    g_tfx_stats.hud_rect_count = snap->hud_rect_count;
+    memcpy(g_tfx_stats.hud_rects, snap->hud_rects, sizeof(g_tfx_stats.hud_rects));
+    g_tfx_stats.camera_enabled = snap->camera_enabled;
+    if (!g_tfx_camera_reported || snap->camera_enabled == 0u) {
+      const bool fg_on = trt_tfx_fg_active(tfx_cfg);
+      g_tfx_stats.camera_active = 0u;
+      g_tfx_stats.camera_fallback_per_pixel = fg_on ? 1u : 0u;
+      g_tfx_stats.camera_mv_x = 0.0f;
+      g_tfx_stats.camera_mv_y = 0.0f;
+      g_tfx_stats.camera_inlier_ratio = 0.0f;
+      g_tfx_stats.camera_samples = 0u;
+      snprintf(g_tfx_stats.camera_reason, sizeof(g_tfx_stats.camera_reason), "%s",
+               tfx_cfg.disable_camera ? "disabled" : (fg_on ? "awaiting-of" : "off"));
+    }
+  }
   if (ran) {
     ++g_tfx_stats.upscale_present_calls;
     if (desc.mode == TRT_TFX_PASS_EASU_RCAS) ++g_tfx_stats.easu_rcas_calls;
@@ -566,6 +1366,10 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
   // Off or disable_frame_gen: byte-for-byte Phase 0 path.
   if (!trt_tfx_fg_active(tfx_cfg)) {
     g_fg_has_prev.store(false, std::memory_order_release);
+    if (tfx_cfg.enabled) {
+      std::lock_guard<std::mutex> lk(g_tfx_track_mu);
+      tfx_reset_frame_tracking_locked();
+    }
     prepare_d3d11_or_tfx_present();
     if (pacer_active && anchor > std::chrono::steady_clock::time_point{}) {
       guest_pace_until(anchor - lead);
@@ -575,9 +1379,10 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
     return hr;
   }
 
-  // Phase 1 FG active: guest presents at 30fps; bridge presents
-  // [generated, real] pairs (total 60fps display) at low internal res
-  // -> FSR 1 upscale once -> present.
+  // Phase 1/2 FG active: finalize depth + HUD evidence for this guest frame,
+  // then emit [generated, real] pairs (low res -> FG -> FSR 1 upscale -> present).
+  const tfx_frame_snapshot frame_snap = tfx_finalize_frame_tracking(tfx_cfg);
+
   const u32 d3d11_w = g_d3d11_width.load(std::memory_order_relaxed);
   const u32 d3d11_h = g_d3d11_height.load(std::memory_order_relaxed);
   const u32 src_w = d3d11_w ? d3d11_w : g_sc_width;
@@ -593,11 +1398,11 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
   if (g_fg_has_prev.load(std::memory_order_acquire) &&
       plan.pass != TRT_TFX_PASS_NONE && g_hooks.upscale_d3d11_present) {
     const trt_tfx_present_desc gen_desc =
-        build_tfx_present_desc(tfx_cfg, plan, TRT_TFX_FG_STAGE_INTERPOLATE);
+        build_tfx_present_desc(tfx_cfg, plan, TRT_TFX_FG_STAGE_INTERPOLATE, &frame_snap);
     const int fg_hr = g_hooks.upscale_d3d11_present(&gen_desc);
     if (fg_hr == 0) {
       did_generate = true;
-      record_tfx_pass_stats(tfx_cfg, gen_desc, true, true);
+      record_tfx_pass_stats(tfx_cfg, gen_desc, true, true, &frame_snap);
       if (g_hooks.composite_overlay) g_hooks.composite_overlay();
       if (pacer_active) {
         guest_pace_until(anchor - period / 2 - lead);
@@ -607,24 +1412,25 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
       record_present(safe_flags, gen_p_hr);
     } else if (fg_hr < 0) {
       g_fg_has_prev.store(false, std::memory_order_release);
-      record_tfx_pass_stats(tfx_cfg, gen_desc, false, false);
+      record_tfx_pass_stats(tfx_cfg, gen_desc, false, false, &frame_snap);
       if (g_hooks.prepare_d3d11_present) g_hooks.prepare_d3d11_present();
       if (g_hooks.composite_overlay) g_hooks.composite_overlay();
       if (pacer_active) guest_pace_until(anchor - lead);
       const int fb_hr = invoke_sc_present(sc, slot, sync, safe_flags, present1_params);
       record_present(safe_flags, fb_hr);
+      tfx_release_snapshot_resources(frame_snap);
       return fb_hr;
     }
     // fg_hr > 0 (S_FALSE): warmup / history reset — skip generated present cleanly.
   }
 
   const trt_tfx_present_desc real_desc =
-      build_tfx_present_desc(tfx_cfg, plan, TRT_TFX_FG_STAGE_COMMIT_REAL);
+      build_tfx_present_desc(tfx_cfg, plan, TRT_TFX_FG_STAGE_COMMIT_REAL, &frame_snap);
   bool real_ok = false;
   if (plan.pass != TRT_TFX_PASS_NONE && g_hooks.upscale_d3d11_present) {
     real_ok = (g_hooks.upscale_d3d11_present(&real_desc) >= 0);
   }
-  record_tfx_pass_stats(tfx_cfg, real_desc, real_ok, false);
+  record_tfx_pass_stats(tfx_cfg, real_desc, real_ok, false, &frame_snap);
   g_fg_has_prev.store(real_ok, std::memory_order_release);
   if (!real_ok && g_hooks.prepare_d3d11_present) {
     g_hooks.prepare_d3d11_present();
@@ -635,6 +1441,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
   const int real_hr =
       invoke_sc_present(sc, slot, real_sync, safe_flags, present1_params);
   record_present(safe_flags, real_hr);
+  tfx_release_snapshot_resources(frame_snap);
   return real_hr;
 }
 
@@ -1723,6 +2530,64 @@ static bool is_d3d11_device_or_1_iid(const void* riid) {
          guid_eq(riid, 0xA04BFB29u, 0x08EF, 0x43D6, 0xA4,0x9C,0xA9,0xBD,0xBD,0xCB,0xE6,0x86);    // ID3D11Device1
 }
 
+static bool tfx_win32_resource_tex2d_info(ID3D11Resource* res, u32* w, u32* h,
+                                          u32* fmt, u32* bind, u32* samples) {
+  if (!res) return false;
+  D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+  res->GetType(&dim);
+  if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return false;
+  ID3D11Texture2D* tex2d = nullptr;
+  if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex2d)) || !tex2d) {
+    return false;
+  }
+  D3D11_TEXTURE2D_DESC td{};
+  tex2d->GetDesc(&td);
+  tex2d->Release();
+  if (w) *w = td.Width;
+  if (h) *h = td.Height;
+  if (fmt) *fmt = static_cast<u32>(td.Format);
+  if (bind) *bind = td.BindFlags;
+  if (samples) *samples = td.SampleDesc.Count ? td.SampleDesc.Count : 1u;
+  return true;
+}
+
+bool tfx_win32_inspect_dsv(void* raw_dsv, tfx_dsv_info* out) {
+  if (!raw_dsv || !out) return false;
+  auto* dsv = reinterpret_cast<ID3D11DepthStencilView*>(raw_dsv);
+  D3D11_DEPTH_STENCIL_VIEW_DESC desc{};
+  dsv->GetDesc(&desc);
+  ID3D11Resource* res = nullptr;
+  dsv->GetResource(&res);
+  out->resource = res;
+  out->dsv_format = static_cast<u32>(desc.Format);
+  out->sample_count = 1u;
+  if (res) {
+    tfx_win32_resource_tex2d_info(res, &out->width, &out->height, &out->tex_format,
+                                  &out->bind_flags, &out->sample_count);
+    res->Release();  // Pointer identity kept; final snapshot retain happens before present.
+  }
+  if (!out->dsv_format) out->dsv_format = out->tex_format;
+  return out->width > 0 && out->height > 0;
+}
+
+bool tfx_win32_inspect_rtv(void* raw_rtv, tfx_rtv_info* out) {
+  if (!raw_rtv || !out) return false;
+  auto* rtv = reinterpret_cast<ID3D11RenderTargetView*>(raw_rtv);
+  D3D11_RENDER_TARGET_VIEW_DESC desc{};
+  rtv->GetDesc(&desc);
+  ID3D11Resource* res = nullptr;
+  rtv->GetResource(&res);
+  out->resource = res;
+  out->format = static_cast<u32>(desc.Format);
+  if (res) {
+    u32 tex_fmt = 0;
+    tfx_win32_resource_tex2d_info(res, &out->width, &out->height, &tex_fmt, nullptr, nullptr);
+    if (!out->format) out->format = tex_fmt;
+    res->Release();
+  }
+  return out->width > 0 && out->height > 0;
+}
+
 struct ScopedNativeTls {
   void** saved;
   ScopedNativeTls() : saved(trt_enter_native_tls()) {}
@@ -1808,6 +2673,253 @@ public:
   void STDMETHODCALLTYPE Trim() override { m_real->Trim(); }
 };
 
+static void* wrap_real_d3d11_device(void* raw_dev);
+static void* wrap_real_d3d11_context(void* raw_ctx);
+
+class D3D11DeviceContextProxy final : public ID3D11DeviceContext1 {
+  ID3D11DeviceContext1* m_real;
+  std::atomic<ULONG> m_refs{1};
+public:
+  explicit D3D11DeviceContextProxy(ID3D11DeviceContext1* real) : m_real(real) {
+    if (m_real) m_real->AddRef();
+  }
+  ~D3D11DeviceContextProxy() { if (m_real) m_real->Release(); }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    ScopedNativeTls tls;
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11DeviceChild) ||
+        riid == __uuidof(ID3D11DeviceContext) || riid == __uuidof(ID3D11DeviceContext1)) {
+      AddRef();
+      *ppv = this;
+      return S_OK;
+    }
+    return m_real->QueryInterface(riid, ppv);
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return m_refs.fetch_add(1, std::memory_order_relaxed) + 1; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    const ULONG r = m_refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (r == 0) {
+      ScopedNativeTls tls;
+      delete this;
+    }
+    return r;
+  }
+
+  void STDMETHODCALLTYPE GetDevice(ID3D11Device** ppDevice) override {
+    ScopedNativeTls tls;
+    if (!ppDevice) return;
+    *ppDevice = nullptr;
+    ID3D11Device* raw = nullptr;
+    m_real->GetDevice(&raw);
+    if (raw) {
+      *ppDevice = reinterpret_cast<ID3D11Device*>(wrap_real_d3d11_device(raw));
+      raw->Release();
+    }
+  }
+  HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID a, UINT* b, void* c) override { ScopedNativeTls tls; return m_real->GetPrivateData(a, b, c); }
+  HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID a, UINT b, const void* c) override { ScopedNativeTls tls; return m_real->SetPrivateData(a, b, c); }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID a, const IUnknown* b) override { ScopedNativeTls tls; return m_real->SetPrivateDataInterface(a, b); }
+
+  void STDMETHODCALLTYPE VSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->VSSetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE PSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->PSSetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE PSSetShader(ID3D11PixelShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->PSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE PSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->PSSetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE VSSetShader(ID3D11VertexShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->VSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE DrawIndexed(UINT a, UINT b, INT c) override {
+    ScopedNativeTls tls;
+    tfx_track_draw_call(a, true, false);
+    m_real->DrawIndexed(a, b, c);
+  }
+  void STDMETHODCALLTYPE Draw(UINT a, UINT b) override {
+    ScopedNativeTls tls;
+    tfx_track_draw_call(a, false, false);
+    m_real->Draw(a, b);
+  }
+  HRESULT STDMETHODCALLTYPE Map(ID3D11Resource* a, UINT b, D3D11_MAP c, UINT d, D3D11_MAPPED_SUBRESOURCE* e) override { ScopedNativeTls tls; return m_real->Map(a, b, c, d, e); }
+  void STDMETHODCALLTYPE Unmap(ID3D11Resource* a, UINT b) override { ScopedNativeTls tls; m_real->Unmap(a, b); }
+  void STDMETHODCALLTYPE PSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->PSSetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE IASetInputLayout(ID3D11InputLayout* a) override { ScopedNativeTls tls; m_real->IASetInputLayout(a); }
+  void STDMETHODCALLTYPE IASetVertexBuffers(UINT a, UINT b, ID3D11Buffer* const* c, const UINT* d, const UINT* e) override { ScopedNativeTls tls; m_real->IASetVertexBuffers(a, b, c, d, e); }
+  void STDMETHODCALLTYPE IASetIndexBuffer(ID3D11Buffer* a, DXGI_FORMAT b, UINT c) override { ScopedNativeTls tls; m_real->IASetIndexBuffer(a, b, c); }
+  void STDMETHODCALLTYPE DrawIndexedInstanced(UINT a, UINT b, UINT c, INT d, UINT e) override {
+    ScopedNativeTls tls;
+    tfx_track_draw_call(a, true, false);
+    m_real->DrawIndexedInstanced(a, b, c, d, e);
+  }
+  void STDMETHODCALLTYPE DrawInstanced(UINT a, UINT b, UINT c, UINT d) override {
+    ScopedNativeTls tls;
+    tfx_track_draw_call(a, false, false);
+    m_real->DrawInstanced(a, b, c, d);
+  }
+  void STDMETHODCALLTYPE GSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->GSSetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE GSSetShader(ID3D11GeometryShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->GSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY a) override {
+    ScopedNativeTls tls;
+    tfx_track_ia_set_topology(static_cast<u32>(a));
+    m_real->IASetPrimitiveTopology(a);
+  }
+  void STDMETHODCALLTYPE VSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->VSSetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE VSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->VSSetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE Begin(ID3D11Asynchronous* a) override { ScopedNativeTls tls; m_real->Begin(a); }
+  void STDMETHODCALLTYPE End(ID3D11Asynchronous* a) override { ScopedNativeTls tls; m_real->End(a); }
+  HRESULT STDMETHODCALLTYPE GetData(ID3D11Asynchronous* a, void* b, UINT c, UINT d) override { ScopedNativeTls tls; return m_real->GetData(a, b, c, d); }
+  void STDMETHODCALLTYPE SetPredication(ID3D11Predicate* a, BOOL b) override { ScopedNativeTls tls; m_real->SetPredication(a, b); }
+  void STDMETHODCALLTYPE GSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->GSSetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE GSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->GSSetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE OMSetRenderTargets(UINT a, ID3D11RenderTargetView* const* b, ID3D11DepthStencilView* c) override {
+    ScopedNativeTls tls;
+    tfx_track_om_set_render_targets(a, reinterpret_cast<void* const*>(b), c);
+    m_real->OMSetRenderTargets(a, b, c);
+  }
+  void STDMETHODCALLTYPE OMSetRenderTargetsAndUnorderedAccessViews(UINT a, ID3D11RenderTargetView* const* b, ID3D11DepthStencilView* c, UINT d, UINT e, ID3D11UnorderedAccessView* const* f, const UINT* g) override {
+    ScopedNativeTls tls;
+    tfx_track_om_set_render_targets(a, reinterpret_cast<void* const*>(b), c);
+    m_real->OMSetRenderTargetsAndUnorderedAccessViews(a, b, c, d, e, f, g);
+  }
+  void STDMETHODCALLTYPE OMSetBlendState(ID3D11BlendState* a, const FLOAT b[4], UINT c) override {
+    ScopedNativeTls tls;
+    tfx_track_om_set_blend(a);
+    m_real->OMSetBlendState(a, b, c);
+  }
+  void STDMETHODCALLTYPE OMSetDepthStencilState(ID3D11DepthStencilState* a, UINT b) override {
+    ScopedNativeTls tls;
+    tfx_track_om_set_dss(a);
+    m_real->OMSetDepthStencilState(a, b);
+  }
+  void STDMETHODCALLTYPE SOSetTargets(UINT a, ID3D11Buffer* const* b, const UINT* c) override { ScopedNativeTls tls; m_real->SOSetTargets(a, b, c); }
+  void STDMETHODCALLTYPE DrawAuto() override {
+    ScopedNativeTls tls;
+    tfx_track_draw_call(0, false, true);
+    m_real->DrawAuto();
+  }
+  void STDMETHODCALLTYPE DrawIndexedInstancedIndirect(ID3D11Buffer* a, UINT b) override {
+    ScopedNativeTls tls;
+    tfx_track_draw_call(0, true, true);
+    m_real->DrawIndexedInstancedIndirect(a, b);
+  }
+  void STDMETHODCALLTYPE DrawInstancedIndirect(ID3D11Buffer* a, UINT b) override {
+    ScopedNativeTls tls;
+    tfx_track_draw_call(0, false, true);
+    m_real->DrawInstancedIndirect(a, b);
+  }
+  void STDMETHODCALLTYPE Dispatch(UINT a, UINT b, UINT c) override { ScopedNativeTls tls; m_real->Dispatch(a, b, c); }
+  void STDMETHODCALLTYPE DispatchIndirect(ID3D11Buffer* a, UINT b) override { ScopedNativeTls tls; m_real->DispatchIndirect(a, b); }
+  void STDMETHODCALLTYPE RSSetState(ID3D11RasterizerState* a) override {
+    ScopedNativeTls tls;
+    tfx_track_rs_set_state(a);
+    m_real->RSSetState(a);
+  }
+  void STDMETHODCALLTYPE RSSetViewports(UINT a, const D3D11_VIEWPORT* b) override {
+    ScopedNativeTls tls;
+    tfx_track_rs_set_viewports(a, b);
+    m_real->RSSetViewports(a, b);
+  }
+  void STDMETHODCALLTYPE RSSetScissorRects(UINT a, const D3D11_RECT* b) override {
+    ScopedNativeTls tls;
+    tfx_track_rs_set_scissors(a, b);
+    m_real->RSSetScissorRects(a, b);
+  }
+  void STDMETHODCALLTYPE CopySubresourceRegion(ID3D11Resource* a, UINT b, UINT c, UINT d, UINT e, ID3D11Resource* f, UINT g, const D3D11_BOX* h) override { ScopedNativeTls tls; m_real->CopySubresourceRegion(a, b, c, d, e, f, g, h); }
+  void STDMETHODCALLTYPE CopyResource(ID3D11Resource* a, ID3D11Resource* b) override { ScopedNativeTls tls; m_real->CopyResource(a, b); }
+  void STDMETHODCALLTYPE UpdateSubresource(ID3D11Resource* a, UINT b, const D3D11_BOX* c, const void* d, UINT e, UINT f) override { ScopedNativeTls tls; m_real->UpdateSubresource(a, b, c, d, e, f); }
+  void STDMETHODCALLTYPE CopyStructureCount(ID3D11Buffer* a, UINT b, ID3D11UnorderedAccessView* c) override { ScopedNativeTls tls; m_real->CopyStructureCount(a, b, c); }
+  void STDMETHODCALLTYPE ClearRenderTargetView(ID3D11RenderTargetView* a, const FLOAT b[4]) override { ScopedNativeTls tls; m_real->ClearRenderTargetView(a, b); }
+  void STDMETHODCALLTYPE ClearUnorderedAccessViewUint(ID3D11UnorderedAccessView* a, const UINT b[4]) override { ScopedNativeTls tls; m_real->ClearUnorderedAccessViewUint(a, b); }
+  void STDMETHODCALLTYPE ClearUnorderedAccessViewFloat(ID3D11UnorderedAccessView* a, const FLOAT b[4]) override { ScopedNativeTls tls; m_real->ClearUnorderedAccessViewFloat(a, b); }
+  void STDMETHODCALLTYPE ClearDepthStencilView(ID3D11DepthStencilView* a, UINT b, FLOAT c, UINT8 d) override {
+    ScopedNativeTls tls;
+    tfx_track_clear_dsv(a, b, c);
+    m_real->ClearDepthStencilView(a, b, c, d);
+  }
+  void STDMETHODCALLTYPE GenerateMips(ID3D11ShaderResourceView* a) override { ScopedNativeTls tls; m_real->GenerateMips(a); }
+  void STDMETHODCALLTYPE SetResourceMinLOD(ID3D11Resource* a, FLOAT b) override { ScopedNativeTls tls; m_real->SetResourceMinLOD(a, b); }
+  FLOAT STDMETHODCALLTYPE GetResourceMinLOD(ID3D11Resource* a) override { ScopedNativeTls tls; return m_real->GetResourceMinLOD(a); }
+  void STDMETHODCALLTYPE ResolveSubresource(ID3D11Resource* a, UINT b, ID3D11Resource* c, UINT d, DXGI_FORMAT e) override { ScopedNativeTls tls; m_real->ResolveSubresource(a, b, c, d, e); }
+  void STDMETHODCALLTYPE ExecuteCommandList(ID3D11CommandList* a, BOOL b) override { ScopedNativeTls tls; m_real->ExecuteCommandList(a, b); }
+  void STDMETHODCALLTYPE HSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->HSSetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE HSSetShader(ID3D11HullShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->HSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE HSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->HSSetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE HSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->HSSetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE DSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->DSSetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE DSSetShader(ID3D11DomainShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->DSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE DSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->DSSetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE DSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->DSSetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE CSSetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView* const* c) override { ScopedNativeTls tls; m_real->CSSetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE CSSetUnorderedAccessViews(UINT a, UINT b, ID3D11UnorderedAccessView* const* c, const UINT* d) override { ScopedNativeTls tls; m_real->CSSetUnorderedAccessViews(a, b, c, d); }
+  void STDMETHODCALLTYPE CSSetShader(ID3D11ComputeShader* a, ID3D11ClassInstance* const* b, UINT c) override { ScopedNativeTls tls; m_real->CSSetShader(a, b, c); }
+  void STDMETHODCALLTYPE CSSetSamplers(UINT a, UINT b, ID3D11SamplerState* const* c) override { ScopedNativeTls tls; m_real->CSSetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE CSSetConstantBuffers(UINT a, UINT b, ID3D11Buffer* const* c) override { ScopedNativeTls tls; m_real->CSSetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE VSGetConstantBuffers(UINT a, UINT b, ID3D11Buffer** c) override { ScopedNativeTls tls; m_real->VSGetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE PSGetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView** c) override { ScopedNativeTls tls; m_real->PSGetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE PSGetShader(ID3D11PixelShader** a, ID3D11ClassInstance** b, UINT* c) override { ScopedNativeTls tls; m_real->PSGetShader(a, b, c); }
+  void STDMETHODCALLTYPE PSGetSamplers(UINT a, UINT b, ID3D11SamplerState** c) override { ScopedNativeTls tls; m_real->PSGetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE VSGetShader(ID3D11VertexShader** a, ID3D11ClassInstance** b, UINT* c) override { ScopedNativeTls tls; m_real->VSGetShader(a, b, c); }
+  void STDMETHODCALLTYPE PSGetConstantBuffers(UINT a, UINT b, ID3D11Buffer** c) override { ScopedNativeTls tls; m_real->PSGetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE IAGetInputLayout(ID3D11InputLayout** a) override { ScopedNativeTls tls; m_real->IAGetInputLayout(a); }
+  void STDMETHODCALLTYPE IAGetVertexBuffers(UINT a, UINT b, ID3D11Buffer** c, UINT* d, UINT* e) override { ScopedNativeTls tls; m_real->IAGetVertexBuffers(a, b, c, d, e); }
+  void STDMETHODCALLTYPE IAGetIndexBuffer(ID3D11Buffer** a, DXGI_FORMAT* b, UINT* c) override { ScopedNativeTls tls; m_real->IAGetIndexBuffer(a, b, c); }
+  void STDMETHODCALLTYPE GSGetConstantBuffers(UINT a, UINT b, ID3D11Buffer** c) override { ScopedNativeTls tls; m_real->GSGetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE GSGetShader(ID3D11GeometryShader** a, ID3D11ClassInstance** b, UINT* c) override { ScopedNativeTls tls; m_real->GSGetShader(a, b, c); }
+  void STDMETHODCALLTYPE IAGetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY* a) override { ScopedNativeTls tls; m_real->IAGetPrimitiveTopology(a); }
+  void STDMETHODCALLTYPE VSGetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView** c) override { ScopedNativeTls tls; m_real->VSGetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE VSGetSamplers(UINT a, UINT b, ID3D11SamplerState** c) override { ScopedNativeTls tls; m_real->VSGetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE GetPredication(ID3D11Predicate** a, BOOL* b) override { ScopedNativeTls tls; m_real->GetPredication(a, b); }
+  void STDMETHODCALLTYPE GSGetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView** c) override { ScopedNativeTls tls; m_real->GSGetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE GSGetSamplers(UINT a, UINT b, ID3D11SamplerState** c) override { ScopedNativeTls tls; m_real->GSGetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE OMGetRenderTargets(UINT a, ID3D11RenderTargetView** b, ID3D11DepthStencilView** c) override { ScopedNativeTls tls; m_real->OMGetRenderTargets(a, b, c); }
+  void STDMETHODCALLTYPE OMGetRenderTargetsAndUnorderedAccessViews(UINT a, ID3D11RenderTargetView** b, ID3D11DepthStencilView** c, UINT d, UINT e, ID3D11UnorderedAccessView** f) override { ScopedNativeTls tls; m_real->OMGetRenderTargetsAndUnorderedAccessViews(a, b, c, d, e, f); }
+  void STDMETHODCALLTYPE OMGetBlendState(ID3D11BlendState** a, FLOAT b[4], UINT* c) override { ScopedNativeTls tls; m_real->OMGetBlendState(a, b, c); }
+  void STDMETHODCALLTYPE OMGetDepthStencilState(ID3D11DepthStencilState** a, UINT* b) override { ScopedNativeTls tls; m_real->OMGetDepthStencilState(a, b); }
+  void STDMETHODCALLTYPE SOGetTargets(UINT a, ID3D11Buffer** b) override { ScopedNativeTls tls; m_real->SOGetTargets(a, b); }
+  void STDMETHODCALLTYPE RSGetState(ID3D11RasterizerState** a) override { ScopedNativeTls tls; m_real->RSGetState(a); }
+  void STDMETHODCALLTYPE RSGetViewports(UINT* a, D3D11_VIEWPORT* b) override { ScopedNativeTls tls; m_real->RSGetViewports(a, b); }
+  void STDMETHODCALLTYPE RSGetScissorRects(UINT* a, D3D11_RECT* b) override { ScopedNativeTls tls; m_real->RSGetScissorRects(a, b); }
+  void STDMETHODCALLTYPE HSGetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView** c) override { ScopedNativeTls tls; m_real->HSGetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE HSGetShader(ID3D11HullShader** a, ID3D11ClassInstance** b, UINT* c) override { ScopedNativeTls tls; m_real->HSGetShader(a, b, c); }
+  void STDMETHODCALLTYPE HSGetSamplers(UINT a, UINT b, ID3D11SamplerState** c) override { ScopedNativeTls tls; m_real->HSGetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE HSGetConstantBuffers(UINT a, UINT b, ID3D11Buffer** c) override { ScopedNativeTls tls; m_real->HSGetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE DSGetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView** c) override { ScopedNativeTls tls; m_real->DSGetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE DSGetShader(ID3D11DomainShader** a, ID3D11ClassInstance** b, UINT* c) override { ScopedNativeTls tls; m_real->DSGetShader(a, b, c); }
+  void STDMETHODCALLTYPE DSGetSamplers(UINT a, UINT b, ID3D11SamplerState** c) override { ScopedNativeTls tls; m_real->DSGetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE DSGetConstantBuffers(UINT a, UINT b, ID3D11Buffer** c) override { ScopedNativeTls tls; m_real->DSGetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE CSGetShaderResources(UINT a, UINT b, ID3D11ShaderResourceView** c) override { ScopedNativeTls tls; m_real->CSGetShaderResources(a, b, c); }
+  void STDMETHODCALLTYPE CSGetUnorderedAccessViews(UINT a, UINT b, ID3D11UnorderedAccessView** c) override { ScopedNativeTls tls; m_real->CSGetUnorderedAccessViews(a, b, c); }
+  void STDMETHODCALLTYPE CSGetShader(ID3D11ComputeShader** a, ID3D11ClassInstance** b, UINT* c) override { ScopedNativeTls tls; m_real->CSGetShader(a, b, c); }
+  void STDMETHODCALLTYPE CSGetSamplers(UINT a, UINT b, ID3D11SamplerState** c) override { ScopedNativeTls tls; m_real->CSGetSamplers(a, b, c); }
+  void STDMETHODCALLTYPE CSGetConstantBuffers(UINT a, UINT b, ID3D11Buffer** c) override { ScopedNativeTls tls; m_real->CSGetConstantBuffers(a, b, c); }
+  void STDMETHODCALLTYPE ClearState() override {
+    ScopedNativeTls tls;
+    tfx_track_clear_context_state();
+    m_real->ClearState();
+  }
+  void STDMETHODCALLTYPE Flush() override { ScopedNativeTls tls; m_real->Flush(); }
+  D3D11_DEVICE_CONTEXT_TYPE STDMETHODCALLTYPE GetType() override { ScopedNativeTls tls; return m_real->GetType(); }
+  UINT STDMETHODCALLTYPE GetContextFlags() override { ScopedNativeTls tls; return m_real->GetContextFlags(); }
+  HRESULT STDMETHODCALLTYPE FinishCommandList(BOOL a, ID3D11CommandList** b) override { ScopedNativeTls tls; return m_real->FinishCommandList(a, b); }
+
+  void STDMETHODCALLTYPE CopySubresourceRegion1(ID3D11Resource* a, UINT b, UINT c, UINT d, UINT e, ID3D11Resource* f, UINT g, const D3D11_BOX* h, UINT i) override { ScopedNativeTls tls; m_real->CopySubresourceRegion1(a, b, c, d, e, f, g, h, i); }
+  void STDMETHODCALLTYPE UpdateSubresource1(ID3D11Resource* a, UINT b, const D3D11_BOX* c, const void* d, UINT e, UINT f, UINT g) override { ScopedNativeTls tls; m_real->UpdateSubresource1(a, b, c, d, e, f, g); }
+  void STDMETHODCALLTYPE DiscardResource(ID3D11Resource* a) override { ScopedNativeTls tls; m_real->DiscardResource(a); }
+  void STDMETHODCALLTYPE DiscardView(ID3D11View* a) override { ScopedNativeTls tls; m_real->DiscardView(a); }
+  void STDMETHODCALLTYPE VSSetConstantBuffers1(UINT a, UINT b, ID3D11Buffer* const* c, const UINT* d, const UINT* e) override { ScopedNativeTls tls; m_real->VSSetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE HSSetConstantBuffers1(UINT a, UINT b, ID3D11Buffer* const* c, const UINT* d, const UINT* e) override { ScopedNativeTls tls; m_real->HSSetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE DSSetConstantBuffers1(UINT a, UINT b, ID3D11Buffer* const* c, const UINT* d, const UINT* e) override { ScopedNativeTls tls; m_real->DSSetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE GSSetConstantBuffers1(UINT a, UINT b, ID3D11Buffer* const* c, const UINT* d, const UINT* e) override { ScopedNativeTls tls; m_real->GSSetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE PSSetConstantBuffers1(UINT a, UINT b, ID3D11Buffer* const* c, const UINT* d, const UINT* e) override { ScopedNativeTls tls; m_real->PSSetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE CSSetConstantBuffers1(UINT a, UINT b, ID3D11Buffer* const* c, const UINT* d, const UINT* e) override { ScopedNativeTls tls; m_real->CSSetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE VSGetConstantBuffers1(UINT a, UINT b, ID3D11Buffer** c, UINT* d, UINT* e) override { ScopedNativeTls tls; m_real->VSGetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE HSGetConstantBuffers1(UINT a, UINT b, ID3D11Buffer** c, UINT* d, UINT* e) override { ScopedNativeTls tls; m_real->HSGetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE DSGetConstantBuffers1(UINT a, UINT b, ID3D11Buffer** c, UINT* d, UINT* e) override { ScopedNativeTls tls; m_real->DSGetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE GSGetConstantBuffers1(UINT a, UINT b, ID3D11Buffer** c, UINT* d, UINT* e) override { ScopedNativeTls tls; m_real->GSGetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE PSGetConstantBuffers1(UINT a, UINT b, ID3D11Buffer** c, UINT* d, UINT* e) override { ScopedNativeTls tls; m_real->PSGetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE CSGetConstantBuffers1(UINT a, UINT b, ID3D11Buffer** c, UINT* d, UINT* e) override { ScopedNativeTls tls; m_real->CSGetConstantBuffers1(a, b, c, d, e); }
+  void STDMETHODCALLTYPE SwapDeviceContextState(ID3DDeviceContextState* a, ID3DDeviceContextState** b) override { ScopedNativeTls tls; m_real->SwapDeviceContextState(a, b); }
+  void STDMETHODCALLTYPE ClearView(ID3D11View* a, const FLOAT b[4], const D3D11_RECT* c, UINT d) override { ScopedNativeTls tls; m_real->ClearView(a, b, c, d); }
+  void STDMETHODCALLTYPE DiscardView1(ID3D11View* a, const D3D11_RECT* b, UINT c) override { ScopedNativeTls tls; m_real->DiscardView1(a, b, c); }
+};
+
 class D3D11DeviceProxy final : public ID3D11Device1 {
   ID3D11Device1* m_real;
   std::atomic<ULONG> m_refs{1};
@@ -1852,6 +2964,7 @@ public:
     ScopedNativeTls tls;
     HRESULT hr = m_real->CreateTexture2D(a, b, c);
     if (SUCCEEDED(hr) && a && c && *c) {
+      tfx_track_create_tex2d(*c, a);
       if (a->BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)) {
         if (trt_esram_qualify_and_alloc(a->Width, a->Height, static_cast<uint32_t>(a->Format), a->BindFlags, "D3D11_RT_DS") == 0) {
           (*c)->SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
@@ -1863,8 +2976,18 @@ public:
   HRESULT STDMETHODCALLTYPE CreateTexture3D(const D3D11_TEXTURE3D_DESC* a, const D3D11_SUBRESOURCE_DATA* b, ID3D11Texture3D** c) override { ScopedNativeTls tls; return m_real->CreateTexture3D(a, b, c); }
   HRESULT STDMETHODCALLTYPE CreateShaderResourceView(ID3D11Resource* a, const D3D11_SHADER_RESOURCE_VIEW_DESC* b, ID3D11ShaderResourceView** c) override { ScopedNativeTls tls; return m_real->CreateShaderResourceView(a, b, c); }
   HRESULT STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D11Resource* a, const D3D11_UNORDERED_ACCESS_VIEW_DESC* b, ID3D11UnorderedAccessView** c) override { ScopedNativeTls tls; return m_real->CreateUnorderedAccessView(a, b, c); }
-  HRESULT STDMETHODCALLTYPE CreateRenderTargetView(ID3D11Resource* a, const D3D11_RENDER_TARGET_VIEW_DESC* b, ID3D11RenderTargetView** c) override { ScopedNativeTls tls; return m_real->CreateRenderTargetView(a, b, c); }
-  HRESULT STDMETHODCALLTYPE CreateDepthStencilView(ID3D11Resource* a, const D3D11_DEPTH_STENCIL_VIEW_DESC* b, ID3D11DepthStencilView** c) override { ScopedNativeTls tls; return m_real->CreateDepthStencilView(a, b, c); }
+  HRESULT STDMETHODCALLTYPE CreateRenderTargetView(ID3D11Resource* a, const D3D11_RENDER_TARGET_VIEW_DESC* b, ID3D11RenderTargetView** c) override {
+    ScopedNativeTls tls;
+    const HRESULT hr = m_real->CreateRenderTargetView(a, b, c);
+    if (SUCCEEDED(hr) && c && *c) tfx_track_create_rtv(*c, a, b);
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE CreateDepthStencilView(ID3D11Resource* a, const D3D11_DEPTH_STENCIL_VIEW_DESC* b, ID3D11DepthStencilView** c) override {
+    ScopedNativeTls tls;
+    const HRESULT hr = m_real->CreateDepthStencilView(a, b, c);
+    if (SUCCEEDED(hr) && c && *c) tfx_track_create_dsv(*c, a, b);
+    return hr;
+  }
   HRESULT STDMETHODCALLTYPE CreateInputLayout(const D3D11_INPUT_ELEMENT_DESC* a, UINT b, const void* c, SIZE_T d, ID3D11InputLayout** e) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("IL", c, d); return m_real->CreateInputLayout(a, b, c, d, e); }
   HRESULT STDMETHODCALLTYPE CreateVertexShader(const void* a, SIZE_T b, ID3D11ClassLinkage* c, ID3D11VertexShader** d) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("VS", a, b); return m_real->CreateVertexShader(a, b, c, d); }
   HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void* a, SIZE_T b, ID3D11ClassLinkage* c, ID3D11GeometryShader** d) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("GS", a, b); return m_real->CreateGeometryShader(a, b, c, d); }
@@ -1874,9 +2997,24 @@ public:
   HRESULT STDMETHODCALLTYPE CreateDomainShader(const void* a, SIZE_T b, ID3D11ClassLinkage* c, ID3D11DomainShader** d) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("DS", a, b); return m_real->CreateDomainShader(a, b, c, d); }
   HRESULT STDMETHODCALLTYPE CreateComputeShader(const void* a, SIZE_T b, ID3D11ClassLinkage* c, ID3D11ComputeShader** d) override { ScopedNativeTls tls; std::lock_guard<std::mutex> lk(g_dxilconv_mu); ScopedShaderTrack tr("CS", a, b); return m_real->CreateComputeShader(a, b, c, d); }
   HRESULT STDMETHODCALLTYPE CreateClassLinkage(ID3D11ClassLinkage** a) override { ScopedNativeTls tls; return m_real->CreateClassLinkage(a); }
-  HRESULT STDMETHODCALLTYPE CreateBlendState(const D3D11_BLEND_DESC* a, ID3D11BlendState** b) override { ScopedNativeTls tls; return m_real->CreateBlendState(a, b); }
-  HRESULT STDMETHODCALLTYPE CreateDepthStencilState(const D3D11_DEPTH_STENCIL_DESC* a, ID3D11DepthStencilState** b) override { ScopedNativeTls tls; return m_real->CreateDepthStencilState(a, b); }
-  HRESULT STDMETHODCALLTYPE CreateRasterizerState(const D3D11_RASTERIZER_DESC* a, ID3D11RasterizerState** b) override { ScopedNativeTls tls; return m_real->CreateRasterizerState(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateBlendState(const D3D11_BLEND_DESC* a, ID3D11BlendState** b) override {
+    ScopedNativeTls tls;
+    const HRESULT hr = m_real->CreateBlendState(a, b);
+    if (SUCCEEDED(hr) && a && b && *b) tfx_track_create_blend(*b, a);
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE CreateDepthStencilState(const D3D11_DEPTH_STENCIL_DESC* a, ID3D11DepthStencilState** b) override {
+    ScopedNativeTls tls;
+    const HRESULT hr = m_real->CreateDepthStencilState(a, b);
+    if (SUCCEEDED(hr) && a && b && *b) tfx_track_create_dss(*b, a);
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE CreateRasterizerState(const D3D11_RASTERIZER_DESC* a, ID3D11RasterizerState** b) override {
+    ScopedNativeTls tls;
+    const HRESULT hr = m_real->CreateRasterizerState(a, b);
+    if (SUCCEEDED(hr) && a && b && *b) tfx_track_create_rs(*b, a);
+    return hr;
+  }
   HRESULT STDMETHODCALLTYPE CreateSamplerState(const D3D11_SAMPLER_DESC* a, ID3D11SamplerState** b) override { ScopedNativeTls tls; return m_real->CreateSamplerState(a, b); }
   HRESULT STDMETHODCALLTYPE CreateQuery(const D3D11_QUERY_DESC* a, ID3D11Query** b) override { ScopedNativeTls tls; return m_real->CreateQuery(a, b); }
   HRESULT STDMETHODCALLTYPE CreatePredicate(const D3D11_QUERY_DESC* a, ID3D11Predicate** b) override { ScopedNativeTls tls; return m_real->CreatePredicate(a, b); }
@@ -1901,13 +3039,43 @@ public:
     }
     return hr;
   }
-  void STDMETHODCALLTYPE GetImmediateContext(ID3D11DeviceContext** a) override { ScopedNativeTls tls; m_real->GetImmediateContext(a); }
+  void STDMETHODCALLTYPE GetImmediateContext(ID3D11DeviceContext** a) override {
+    ScopedNativeTls tls;
+    if (!a) return;
+    *a = nullptr;
+    ID3D11DeviceContext* raw = nullptr;
+    m_real->GetImmediateContext(&raw);
+    if (raw) {
+      *a = reinterpret_cast<ID3D11DeviceContext*>(wrap_real_d3d11_context(raw));
+      raw->Release();
+    }
+  }
   HRESULT STDMETHODCALLTYPE SetExceptionMode(UINT a) override { ScopedNativeTls tls; return m_real->SetExceptionMode(a); }
   UINT STDMETHODCALLTYPE GetExceptionMode() override { ScopedNativeTls tls; return m_real->GetExceptionMode(); }
-  void STDMETHODCALLTYPE GetImmediateContext1(ID3D11DeviceContext1** a) override { ScopedNativeTls tls; m_real->GetImmediateContext1(a); }
+  void STDMETHODCALLTYPE GetImmediateContext1(ID3D11DeviceContext1** a) override {
+    ScopedNativeTls tls;
+    if (!a) return;
+    *a = nullptr;
+    ID3D11DeviceContext1* raw = nullptr;
+    m_real->GetImmediateContext1(&raw);
+    if (raw) {
+      *a = reinterpret_cast<ID3D11DeviceContext1*>(wrap_real_d3d11_context(raw));
+      raw->Release();
+    }
+  }
   HRESULT STDMETHODCALLTYPE CreateDeferredContext1(UINT a, ID3D11DeviceContext1** b) override { ScopedNativeTls tls; return m_real->CreateDeferredContext1(a, b); }
-  HRESULT STDMETHODCALLTYPE CreateBlendState1(const D3D11_BLEND_DESC1* a, ID3D11BlendState1** b) override { ScopedNativeTls tls; return m_real->CreateBlendState1(a, b); }
-  HRESULT STDMETHODCALLTYPE CreateRasterizerState1(const D3D11_RASTERIZER_DESC1* a, ID3D11RasterizerState1** b) override { ScopedNativeTls tls; return m_real->CreateRasterizerState1(a, b); }
+  HRESULT STDMETHODCALLTYPE CreateBlendState1(const D3D11_BLEND_DESC1* a, ID3D11BlendState1** b) override {
+    ScopedNativeTls tls;
+    const HRESULT hr = m_real->CreateBlendState1(a, b);
+    if (SUCCEEDED(hr) && a && b && *b) tfx_track_create_blend(*b, a);
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE CreateRasterizerState1(const D3D11_RASTERIZER_DESC1* a, ID3D11RasterizerState1** b) override {
+    ScopedNativeTls tls;
+    const HRESULT hr = m_real->CreateRasterizerState1(a, b);
+    if (SUCCEEDED(hr) && a && b && *b) tfx_track_create_rs(*b, a);
+    return hr;
+  }
   HRESULT STDMETHODCALLTYPE CreateDeviceContextState(UINT a, const D3D_FEATURE_LEVEL* b, UINT c, UINT d, REFIID e, D3D_FEATURE_LEVEL* f, ID3DDeviceContextState** g) override { ScopedNativeTls tls; return m_real->CreateDeviceContextState(a, b, c, d, e, f, g); }
   HRESULT STDMETHODCALLTYPE OpenSharedResource1(HANDLE a, REFIID b, void** c) override { ScopedNativeTls tls; return m_real->OpenSharedResource1(a, b, c); }
   HRESULT STDMETHODCALLTYPE OpenSharedResourceByName(LPCWSTR a, DWORD b, REFIID c, void** d) override { ScopedNativeTls tls; return m_real->OpenSharedResourceByName(a, b, c, d); }
@@ -1923,6 +3091,665 @@ static void* wrap_real_d3d11_device(void* raw_dev) {
     return proxy;
   }
   return retain_com_object(raw_dev);
+}
+
+static void* wrap_real_d3d11_context(void* raw_ctx) {
+  if (!raw_ctx) return nullptr;
+  ID3D11DeviceContext1* ctx1 = nullptr;
+  auto* unk = reinterpret_cast<IUnknown*>(raw_ctx);
+  if (SUCCEEDED(unk->QueryInterface(__uuidof(ID3D11DeviceContext1), (void**)&ctx1)) && ctx1) {
+    auto* proxy = new D3D11DeviceContextProxy(ctx1);
+    ctx1->Release();  // D3D11DeviceContextProxy constructor AddRef'd ctx1
+    return proxy;
+  }
+  return retain_com_object(raw_ctx);
+}
+#else
+// Offline COM proxies used on non-_WIN32 hosts (tests/test_d3d) so D3D11
+// resource/draw tracking runs cleanly through guest vtable calls.
+struct offline_d3d11_device_proxy {
+  const void** vtbl;
+  void* real_dev;
+  std::atomic<u32> refcount;
+};
+
+struct offline_d3d11_context_proxy {
+  const void** vtbl;
+  void* real_ctx;
+  std::atomic<u32> refcount;
+};
+
+static void* wrap_offline_d3d11_device(void* real_dev);
+static void* wrap_offline_d3d11_context(void* real_ctx);
+
+static void* offline_com_slot(void* real_obj, u32 idx) {
+  if (!real_obj) return nullptr;
+  const auto vt = *static_cast<const void***>(real_obj);
+  return vt ? const_cast<void*>(vt[idx]) : nullptr;
+}
+
+template <u32 Slot>
+int TRT_GUEST_ABI offline_dev_fwd_int(void* self, uintptr_t a1, uintptr_t a2,
+                                      uintptr_t a3, uintptr_t a4, uintptr_t a5,
+                                      uintptr_t a6, uintptr_t a7, uintptr_t a8,
+                                      uintptr_t a9) {
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, Slot);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, uintptr_t, uintptr_t, uintptr_t,
+                                      uintptr_t, uintptr_t, uintptr_t,
+                                      uintptr_t, uintptr_t, uintptr_t);
+  return reinterpret_cast<fn_t>(fn)(p->real_dev, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+
+int TRT_GUEST_ABI offline_dev_qi(void* self, const void* riid, void** ppv) {
+  if (!ppv) return TRT_E_NOINTERFACE;
+  *ppv = nullptr;
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  if (!riid ||
+      guid_eq(riid, 0x00000000u, 0x0000, 0x0000, 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46) ||
+      guid_eq(riid, 0xDB6F6DDBu, 0xAC77, 0x4E88, 0x82,0x53,0x81,0x9D,0xF9,0xBB,0xF1,0x40) ||
+      guid_eq(riid, 0xA04BFB29u, 0x08EF, 0x43D6, 0xA4,0x9C,0xA9,0xBD,0xBD,0xCB,0xE6,0x86)) {
+    p->refcount.fetch_add(1, std::memory_order_relaxed);
+    *ppv = self;
+    return 0;
+  }
+  void* fn = offline_com_slot(p->real_dev, 0);
+  if (!fn) return TRT_E_NOINTERFACE;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+  return reinterpret_cast<fn_t>(fn)(p->real_dev, riid, ppv);
+}
+
+u32 TRT_GUEST_ABI offline_dev_addref(void* self) {
+  return static_cast<offline_d3d11_device_proxy*>(self)->refcount.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+u32 TRT_GUEST_ABI offline_dev_release(void* self) {
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  const u32 rem = p->refcount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+  if (rem == 0) {
+    if (void* fn = offline_com_slot(p->real_dev, 2)) {
+      using fn_t = u32 (TRT_GUEST_ABI *)(void*);
+      reinterpret_cast<fn_t>(fn)(p->real_dev);
+    }
+    delete p;
+  }
+  return rem;
+}
+
+int TRT_GUEST_ABI offline_dev_CreateTexture2D(void* self, const void* desc,
+                                              const void* init, void** out) {
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, 5);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, const void*, void**);
+  const int hr = reinterpret_cast<fn_t>(fn)(p->real_dev, desc, init, out);
+  if (hr == 0 && desc && out && *out) tfx_track_create_tex2d(*out, desc);
+  return hr;
+}
+
+int TRT_GUEST_ABI offline_dev_CreateRTV(void* self, void* res,
+                                        const void* desc, void** out) {
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, 9);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, void*, const void*, void**);
+  const int hr = reinterpret_cast<fn_t>(fn)(p->real_dev, res, desc, out);
+  if (hr == 0 && out && *out) tfx_track_create_rtv(*out, res, desc);
+  return hr;
+}
+
+int TRT_GUEST_ABI offline_dev_CreateDSV(void* self, void* res,
+                                        const void* desc, void** out) {
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, 10);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, void*, const void*, void**);
+  const int hr = reinterpret_cast<fn_t>(fn)(p->real_dev, res, desc, out);
+  if (hr == 0 && out && *out) tfx_track_create_dsv(*out, res, desc);
+  return hr;
+}
+
+int TRT_GUEST_ABI offline_dev_CreateBlend(void* self, const void* desc, void** out) {
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, 20);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+  const int hr = reinterpret_cast<fn_t>(fn)(p->real_dev, desc, out);
+  if (hr == 0 && desc && out && *out) tfx_track_create_blend(*out, desc);
+  return hr;
+}
+
+int TRT_GUEST_ABI offline_dev_CreateDSS(void* self, const void* desc, void** out) {
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, 21);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+  const int hr = reinterpret_cast<fn_t>(fn)(p->real_dev, desc, out);
+  if (hr == 0 && desc && out && *out) tfx_track_create_dss(*out, desc);
+  return hr;
+}
+
+int TRT_GUEST_ABI offline_dev_CreateRS(void* self, const void* desc, void** out) {
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, 22);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+  const int hr = reinterpret_cast<fn_t>(fn)(p->real_dev, desc, out);
+  if (hr == 0 && desc && out && *out) tfx_track_create_rs(*out, desc);
+  return hr;
+}
+
+void TRT_GUEST_ABI offline_dev_GetImmediateContext(void* self, void** out) {
+  if (!out) return;
+  *out = nullptr;
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, 40);
+  if (!fn) return;
+  using fn_t = void (TRT_GUEST_ABI *)(void*, void**);
+  void* raw = nullptr;
+  reinterpret_cast<fn_t>(fn)(p->real_dev, &raw);
+  if (raw) {
+    *out = wrap_offline_d3d11_context(raw);
+    if (void* rel = offline_com_slot(raw, 2)) {
+      using rel_t = u32 (TRT_GUEST_ABI *)(void*);
+      reinterpret_cast<rel_t>(rel)(raw);
+    }
+  }
+}
+
+void TRT_GUEST_ABI offline_dev_GetImmediateContext1(void* self, void** out) {
+  if (!out) return;
+  *out = nullptr;
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, 43);
+  if (!fn) return;
+  using fn_t = void (TRT_GUEST_ABI *)(void*, void**);
+  void* raw = nullptr;
+  reinterpret_cast<fn_t>(fn)(p->real_dev, &raw);
+  if (raw) {
+    *out = wrap_offline_d3d11_context(raw);
+    if (void* rel = offline_com_slot(raw, 2)) {
+      using rel_t = u32 (TRT_GUEST_ABI *)(void*);
+      reinterpret_cast<rel_t>(rel)(raw);
+    }
+  }
+}
+
+int TRT_GUEST_ABI offline_dev_CreateBlend1(void* self, const void* desc, void** out) {
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, 45);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+  const int hr = reinterpret_cast<fn_t>(fn)(p->real_dev, desc, out);
+  if (hr == 0 && desc && out && *out) tfx_track_create_blend(*out, desc);
+  return hr;
+}
+
+int TRT_GUEST_ABI offline_dev_CreateRS1(void* self, const void* desc, void** out) {
+  auto* p = static_cast<offline_d3d11_device_proxy*>(self);
+  void* fn = offline_com_slot(p->real_dev, 46);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+  const int hr = reinterpret_cast<fn_t>(fn)(p->real_dev, desc, out);
+  if (hr == 0 && desc && out && *out) tfx_track_create_rs(*out, desc);
+  return hr;
+}
+
+const void* g_offline_d3d11_device_vtbl[50] = {
+    (const void*)&offline_dev_qi,                     // 0
+    (const void*)&offline_dev_addref,                 // 1
+    (const void*)&offline_dev_release,                // 2
+    (const void*)&offline_dev_fwd_int<3>,             // 3 CreateBuffer
+    (const void*)&offline_dev_fwd_int<4>,             // 4 CreateTexture1D
+    (const void*)&offline_dev_CreateTexture2D,        // 5
+    (const void*)&offline_dev_fwd_int<6>,             // 6 CreateTexture3D
+    (const void*)&offline_dev_fwd_int<7>,             // 7 CreateShaderResourceView
+    (const void*)&offline_dev_fwd_int<8>,             // 8 CreateUnorderedAccessView
+    (const void*)&offline_dev_CreateRTV,              // 9
+    (const void*)&offline_dev_CreateDSV,              // 10
+    (const void*)&offline_dev_fwd_int<11>,            // 11
+    (const void*)&offline_dev_fwd_int<12>,            // 12
+    (const void*)&offline_dev_fwd_int<13>,            // 13
+    (const void*)&offline_dev_fwd_int<14>,            // 14
+    (const void*)&offline_dev_fwd_int<15>,            // 15
+    (const void*)&offline_dev_fwd_int<16>,            // 16
+    (const void*)&offline_dev_fwd_int<17>,            // 17
+    (const void*)&offline_dev_fwd_int<18>,            // 18
+    (const void*)&offline_dev_fwd_int<19>,            // 19
+    (const void*)&offline_dev_CreateBlend,            // 20
+    (const void*)&offline_dev_CreateDSS,              // 21
+    (const void*)&offline_dev_CreateRS,               // 22
+    (const void*)&offline_dev_fwd_int<23>,            // 23
+    (const void*)&offline_dev_fwd_int<24>,            // 24
+    (const void*)&offline_dev_fwd_int<25>,            // 25
+    (const void*)&offline_dev_fwd_int<26>,            // 26
+    (const void*)&offline_dev_fwd_int<27>,            // 27
+    (const void*)&offline_dev_fwd_int<28>,            // 28
+    (const void*)&offline_dev_fwd_int<29>,            // 29
+    (const void*)&offline_dev_fwd_int<30>,            // 30
+    (const void*)&offline_dev_fwd_int<31>,            // 31
+    (const void*)&offline_dev_fwd_int<32>,            // 32
+    (const void*)&offline_dev_fwd_int<33>,            // 33
+    (const void*)&offline_dev_fwd_int<34>,            // 34
+    (const void*)&offline_dev_fwd_int<35>,            // 35
+    (const void*)&offline_dev_fwd_int<36>,            // 36
+    (const void*)&offline_dev_fwd_int<37>,            // 37
+    (const void*)&offline_dev_fwd_int<38>,            // 38
+    (const void*)&offline_dev_fwd_int<39>,            // 39
+    (const void*)&offline_dev_GetImmediateContext,    // 40
+    (const void*)&offline_dev_fwd_int<41>,            // 41
+    (const void*)&offline_dev_fwd_int<42>,            // 42
+    (const void*)&offline_dev_GetImmediateContext1,   // 43
+    (const void*)&offline_dev_fwd_int<44>,            // 44
+    (const void*)&offline_dev_CreateBlend1,           // 45
+    (const void*)&offline_dev_CreateRS1,              // 46
+    (const void*)&offline_dev_fwd_int<47>,            // 47
+    (const void*)&offline_dev_fwd_int<48>,            // 48
+    (const void*)&offline_dev_fwd_int<49>,            // 49
+};
+
+template <u32 Slot>
+int TRT_GUEST_ABI offline_ctx_fwd_int(void* self, uintptr_t a1, uintptr_t a2,
+                                      uintptr_t a3, uintptr_t a4, uintptr_t a5,
+                                      uintptr_t a6, uintptr_t a7, uintptr_t a8,
+                                      uintptr_t a9) {
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  void* fn = offline_com_slot(p->real_ctx, Slot);
+  if (!fn) return TRT_E_NOTIMPL;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, uintptr_t, uintptr_t, uintptr_t,
+                                      uintptr_t, uintptr_t, uintptr_t,
+                                      uintptr_t, uintptr_t, uintptr_t);
+  return reinterpret_cast<fn_t>(fn)(p->real_ctx, a1, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+
+int TRT_GUEST_ABI offline_ctx_qi(void* self, const void* riid, void** ppv) {
+  if (!ppv) return TRT_E_NOINTERFACE;
+  *ppv = nullptr;
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (!riid ||
+      guid_eq(riid, 0x00000000u, 0x0000, 0x0000, 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46) ||
+      guid_eq(riid, 0x1841E5C8u, 0x16B0, 0x489B, 0xBC,0xC8,0x44,0xCF,0xB0,0xD5,0xDE,0xAE) ||  // ID3D11DeviceChild
+      guid_eq(riid, 0xC0BFA96Cu, 0xE089, 0x44FB, 0x8E,0xAF,0x26,0xF8,0x79,0x61,0x90,0xDA) ||  // ID3D11DeviceContext
+      guid_eq(riid, 0xBB2C6FAAu, 0xB5FB, 0x4082, 0x8E,0x6B,0x38,0x8B,0x8C,0xFA,0x90,0xE1)) {  // ID3D11DeviceContext1
+    p->refcount.fetch_add(1, std::memory_order_relaxed);
+    *ppv = self;
+    return 0;
+  }
+  void* fn = offline_com_slot(p->real_ctx, 0);
+  if (!fn) return TRT_E_NOINTERFACE;
+  using fn_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+  return reinterpret_cast<fn_t>(fn)(p->real_ctx, riid, ppv);
+}
+
+u32 TRT_GUEST_ABI offline_ctx_addref(void* self) {
+  return static_cast<offline_d3d11_context_proxy*>(self)->refcount.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+u32 TRT_GUEST_ABI offline_ctx_release(void* self) {
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  const u32 rem = p->refcount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+  if (rem == 0) {
+    if (void* fn = offline_com_slot(p->real_ctx, 2)) {
+      using fn_t = u32 (TRT_GUEST_ABI *)(void*);
+      reinterpret_cast<fn_t>(fn)(p->real_ctx);
+    }
+    delete p;
+  }
+  return rem;
+}
+
+void TRT_GUEST_ABI offline_ctx_GetDevice(void* self, void** out) {
+  if (!out) return;
+  *out = nullptr;
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  void* fn = offline_com_slot(p->real_ctx, 3);
+  if (!fn) return;
+  using fn_t = void (TRT_GUEST_ABI *)(void*, void**);
+  void* raw = nullptr;
+  reinterpret_cast<fn_t>(fn)(p->real_ctx, &raw);
+  if (raw) {
+    *out = wrap_offline_d3d11_device(raw);
+    if (void* rel = offline_com_slot(raw, 2)) {
+      using rel_t = u32 (TRT_GUEST_ABI *)(void*);
+      reinterpret_cast<rel_t>(rel)(raw);
+    }
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_DrawIndexed(void* self, u32 ic, u32 si, i32 bv) {
+  tfx_track_draw_call(ic, true, false);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 12)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, u32, u32, i32);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, ic, si, bv);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_Draw(void* self, u32 vc, u32 sv) {
+  tfx_track_draw_call(vc, false, false);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 13)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, u32, u32);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, vc, sv);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_DrawIndexedInstanced(void* self, u32 ic, u32 inst,
+                                                    u32 si, i32 bv, u32 sinst) {
+  tfx_track_draw_call(ic, true, false);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 20)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, u32, u32, u32, i32, u32);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, ic, inst, si, bv, sinst);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_DrawInstanced(void* self, u32 vc, u32 inst,
+                                             u32 sv, u32 sinst) {
+  tfx_track_draw_call(vc, false, false);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 21)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, u32, u32, u32, u32);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, vc, inst, sv, sinst);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_IASetPrimitiveTopology(void* self, u32 topo) {
+  tfx_track_ia_set_topology(topo);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 24)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, u32);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, topo);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_OMSetRenderTargets(void* self, u32 num,
+                                                  void* const* rtvs, void* dsv) {
+  tfx_track_om_set_render_targets(num, rtvs, dsv);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 33)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, u32, void* const*, void*);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, num, rtvs, dsv);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_OMSetRenderTargetsUAV(void* self, u32 num_rtv,
+                                                     void* const* rtvs, void* dsv,
+                                                     u32 uav_start, u32 num_uav,
+                                                     void* const* uavs, const u32* counts) {
+  tfx_track_om_set_render_targets(num_rtv, rtvs, dsv);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 34)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, u32, void* const*, void*, u32, u32, void* const*, const u32*);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, num_rtv, rtvs, dsv, uav_start, num_uav, uavs, counts);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_OMSetBlendState(void* self, void* bs,
+                                               const float factor[4], u32 mask) {
+  tfx_track_om_set_blend(bs);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 35)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, void*, const float*, u32);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, bs, factor, mask);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_OMSetDSS(void* self, void* dss, u32 ref) {
+  tfx_track_om_set_dss(dss);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 36)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, void*, u32);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, dss, ref);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_DrawAuto(void* self) {
+  tfx_track_draw_call(0, false, true);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 38)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_DrawIndexedIndirect(void* self, void* buf, u32 off) {
+  tfx_track_draw_call(0, true, true);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 39)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, void*, u32);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, buf, off);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_DrawIndirect(void* self, void* buf, u32 off) {
+  tfx_track_draw_call(0, false, true);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 40)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, void*, u32);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, buf, off);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_RSSetState(void* self, void* rs) {
+  tfx_track_rs_set_state(rs);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 43)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, void*);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, rs);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_RSSetViewports(void* self, u32 num, const void* vps) {
+  tfx_track_rs_set_viewports(num, vps);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 44)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, u32, const void*);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, num, vps);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_RSSetScissors(void* self, u32 num, const void* rects) {
+  tfx_track_rs_set_scissors(num, rects);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 45)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, u32, const void*);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, num, rects);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_ClearDSV(void* self, void* dsv, u32 flags,
+                                        float depth, u8 stencil) {
+  tfx_track_clear_dsv(dsv, flags, depth);
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 53)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, void*, u32, float, u8);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, dsv, flags, depth, stencil);
+  }
+}
+
+void TRT_GUEST_ABI offline_ctx_SetResourceMinLOD(void* self, void* res, float lod) {
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 55)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*, void*, float);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx, res, lod);
+  }
+}
+
+float TRT_GUEST_ABI offline_ctx_GetResourceMinLOD(void* self, void* res) {
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 56)) {
+    using fn_t = float (TRT_GUEST_ABI *)(void*, void*);
+    return reinterpret_cast<fn_t>(fn)(p->real_ctx, res);
+  }
+  return 0.0f;
+}
+
+void TRT_GUEST_ABI offline_ctx_ClearState(void* self) {
+  tfx_track_clear_context_state();
+  auto* p = static_cast<offline_d3d11_context_proxy*>(self);
+  if (void* fn = offline_com_slot(p->real_ctx, 110)) {
+    using fn_t = void (TRT_GUEST_ABI *)(void*);
+    reinterpret_cast<fn_t>(fn)(p->real_ctx);
+  }
+}
+
+const void* g_offline_d3d11_context_vtbl[134] = {
+    (const void*)&offline_ctx_qi,                       // 0
+    (const void*)&offline_ctx_addref,                   // 1
+    (const void*)&offline_ctx_release,                  // 2
+    (const void*)&offline_ctx_GetDevice,                // 3
+    (const void*)&offline_ctx_fwd_int<4>,               // 4
+    (const void*)&offline_ctx_fwd_int<5>,               // 5
+    (const void*)&offline_ctx_fwd_int<6>,               // 6
+    (const void*)&offline_ctx_fwd_int<7>,               // 7
+    (const void*)&offline_ctx_fwd_int<8>,               // 8
+    (const void*)&offline_ctx_fwd_int<9>,               // 9
+    (const void*)&offline_ctx_fwd_int<10>,              // 10
+    (const void*)&offline_ctx_fwd_int<11>,              // 11
+    (const void*)&offline_ctx_DrawIndexed,              // 12
+    (const void*)&offline_ctx_Draw,                     // 13
+    (const void*)&offline_ctx_fwd_int<14>,              // 14
+    (const void*)&offline_ctx_fwd_int<15>,              // 15
+    (const void*)&offline_ctx_fwd_int<16>,              // 16
+    (const void*)&offline_ctx_fwd_int<17>,              // 17
+    (const void*)&offline_ctx_fwd_int<18>,              // 18
+    (const void*)&offline_ctx_fwd_int<19>,              // 19
+    (const void*)&offline_ctx_DrawIndexedInstanced,     // 20
+    (const void*)&offline_ctx_DrawInstanced,            // 21
+    (const void*)&offline_ctx_fwd_int<22>,              // 22
+    (const void*)&offline_ctx_fwd_int<23>,              // 23
+    (const void*)&offline_ctx_IASetPrimitiveTopology,   // 24
+    (const void*)&offline_ctx_fwd_int<25>,              // 25
+    (const void*)&offline_ctx_fwd_int<26>,              // 26
+    (const void*)&offline_ctx_fwd_int<27>,              // 27
+    (const void*)&offline_ctx_fwd_int<28>,              // 28
+    (const void*)&offline_ctx_fwd_int<29>,              // 29
+    (const void*)&offline_ctx_fwd_int<30>,              // 30
+    (const void*)&offline_ctx_fwd_int<31>,              // 31
+    (const void*)&offline_ctx_fwd_int<32>,              // 32
+    (const void*)&offline_ctx_OMSetRenderTargets,       // 33
+    (const void*)&offline_ctx_OMSetRenderTargetsUAV,    // 34
+    (const void*)&offline_ctx_OMSetBlendState,          // 35
+    (const void*)&offline_ctx_OMSetDSS,                 // 36
+    (const void*)&offline_ctx_fwd_int<37>,              // 37
+    (const void*)&offline_ctx_DrawAuto,                 // 38
+    (const void*)&offline_ctx_DrawIndexedIndirect,      // 39
+    (const void*)&offline_ctx_DrawIndirect,             // 40
+    (const void*)&offline_ctx_fwd_int<41>,              // 41
+    (const void*)&offline_ctx_fwd_int<42>,              // 42
+    (const void*)&offline_ctx_RSSetState,               // 43
+    (const void*)&offline_ctx_RSSetViewports,           // 44
+    (const void*)&offline_ctx_RSSetScissors,            // 45
+    (const void*)&offline_ctx_fwd_int<46>,              // 46
+    (const void*)&offline_ctx_fwd_int<47>,              // 47
+    (const void*)&offline_ctx_fwd_int<48>,              // 48
+    (const void*)&offline_ctx_fwd_int<49>,              // 49
+    (const void*)&offline_ctx_fwd_int<50>,              // 50
+    (const void*)&offline_ctx_fwd_int<51>,              // 51
+    (const void*)&offline_ctx_fwd_int<52>,              // 52
+    (const void*)&offline_ctx_ClearDSV,                 // 53
+    (const void*)&offline_ctx_fwd_int<54>,              // 54
+    (const void*)&offline_ctx_SetResourceMinLOD,        // 55
+    (const void*)&offline_ctx_GetResourceMinLOD,        // 56
+    (const void*)&offline_ctx_fwd_int<57>,              // 57
+    (const void*)&offline_ctx_fwd_int<58>,              // 58
+    (const void*)&offline_ctx_fwd_int<59>,              // 59
+    (const void*)&offline_ctx_fwd_int<60>,              // 60
+    (const void*)&offline_ctx_fwd_int<61>,              // 61
+    (const void*)&offline_ctx_fwd_int<62>,              // 62
+    (const void*)&offline_ctx_fwd_int<63>,              // 63
+    (const void*)&offline_ctx_fwd_int<64>,              // 64
+    (const void*)&offline_ctx_fwd_int<65>,              // 65
+    (const void*)&offline_ctx_fwd_int<66>,              // 66
+    (const void*)&offline_ctx_fwd_int<67>,              // 67
+    (const void*)&offline_ctx_fwd_int<68>,              // 68
+    (const void*)&offline_ctx_fwd_int<69>,              // 69
+    (const void*)&offline_ctx_fwd_int<70>,              // 70
+    (const void*)&offline_ctx_fwd_int<71>,              // 71
+    (const void*)&offline_ctx_fwd_int<72>,              // 72
+    (const void*)&offline_ctx_fwd_int<73>,              // 73
+    (const void*)&offline_ctx_fwd_int<74>,              // 74
+    (const void*)&offline_ctx_fwd_int<75>,              // 75
+    (const void*)&offline_ctx_fwd_int<76>,              // 76
+    (const void*)&offline_ctx_fwd_int<77>,              // 77
+    (const void*)&offline_ctx_fwd_int<78>,              // 78
+    (const void*)&offline_ctx_fwd_int<79>,              // 79
+    (const void*)&offline_ctx_fwd_int<80>,              // 80
+    (const void*)&offline_ctx_fwd_int<81>,              // 81
+    (const void*)&offline_ctx_fwd_int<82>,              // 82
+    (const void*)&offline_ctx_fwd_int<83>,              // 83
+    (const void*)&offline_ctx_fwd_int<84>,              // 84
+    (const void*)&offline_ctx_fwd_int<85>,              // 85
+    (const void*)&offline_ctx_fwd_int<86>,              // 86
+    (const void*)&offline_ctx_fwd_int<87>,              // 87
+    (const void*)&offline_ctx_fwd_int<88>,              // 88
+    (const void*)&offline_ctx_fwd_int<89>,              // 89
+    (const void*)&offline_ctx_fwd_int<90>,              // 90
+    (const void*)&offline_ctx_fwd_int<91>,              // 91
+    (const void*)&offline_ctx_fwd_int<92>,              // 92
+    (const void*)&offline_ctx_fwd_int<93>,              // 93
+    (const void*)&offline_ctx_fwd_int<94>,              // 94
+    (const void*)&offline_ctx_fwd_int<95>,              // 95
+    (const void*)&offline_ctx_fwd_int<96>,              // 96
+    (const void*)&offline_ctx_fwd_int<97>,              // 97
+    (const void*)&offline_ctx_fwd_int<98>,              // 98
+    (const void*)&offline_ctx_fwd_int<99>,              // 99
+    (const void*)&offline_ctx_fwd_int<100>,             // 100
+    (const void*)&offline_ctx_fwd_int<101>,             // 101
+    (const void*)&offline_ctx_fwd_int<102>,             // 102
+    (const void*)&offline_ctx_fwd_int<103>,             // 103
+    (const void*)&offline_ctx_fwd_int<104>,             // 104
+    (const void*)&offline_ctx_fwd_int<105>,             // 105
+    (const void*)&offline_ctx_fwd_int<106>,             // 106
+    (const void*)&offline_ctx_fwd_int<107>,             // 107
+    (const void*)&offline_ctx_fwd_int<108>,             // 108
+    (const void*)&offline_ctx_fwd_int<109>,             // 109
+    (const void*)&offline_ctx_ClearState,               // 110
+    (const void*)&offline_ctx_fwd_int<111>,             // 111
+    (const void*)&offline_ctx_fwd_int<112>,             // 112
+    (const void*)&offline_ctx_fwd_int<113>,             // 113
+    (const void*)&offline_ctx_fwd_int<114>,             // 114
+    (const void*)&offline_ctx_fwd_int<115>,             // 115
+    (const void*)&offline_ctx_fwd_int<116>,             // 116
+    (const void*)&offline_ctx_fwd_int<117>,             // 117
+    (const void*)&offline_ctx_fwd_int<118>,             // 118
+    (const void*)&offline_ctx_fwd_int<119>,             // 119
+    (const void*)&offline_ctx_fwd_int<120>,             // 120
+    (const void*)&offline_ctx_fwd_int<121>,             // 121
+    (const void*)&offline_ctx_fwd_int<122>,             // 122
+    (const void*)&offline_ctx_fwd_int<123>,             // 123
+    (const void*)&offline_ctx_fwd_int<124>,             // 124
+    (const void*)&offline_ctx_fwd_int<125>,             // 125
+    (const void*)&offline_ctx_fwd_int<126>,             // 126
+    (const void*)&offline_ctx_fwd_int<127>,             // 127
+    (const void*)&offline_ctx_fwd_int<128>,             // 128
+    (const void*)&offline_ctx_fwd_int<129>,             // 129
+    (const void*)&offline_ctx_fwd_int<130>,             // 130
+    (const void*)&offline_ctx_fwd_int<131>,             // 131
+    (const void*)&offline_ctx_fwd_int<132>,             // 132
+    (const void*)&offline_ctx_fwd_int<133>,             // 133
+};
+
+static void* wrap_offline_d3d11_device(void* real_dev) {
+  if (!real_dev) return nullptr;
+  retain_com_object(real_dev);
+  auto* p = new offline_d3d11_device_proxy();
+  p->vtbl = g_offline_d3d11_device_vtbl;
+  p->real_dev = real_dev;
+  p->refcount.store(1, std::memory_order_relaxed);
+  return p;
+}
+
+static void* wrap_offline_d3d11_context(void* real_ctx) {
+  if (!real_ctx) return nullptr;
+  retain_com_object(real_ctx);
+  auto* p = new offline_d3d11_context_proxy();
+  p->vtbl = g_offline_d3d11_context_vtbl;
+  p->real_ctx = real_ctx;
+  p->refcount.store(1, std::memory_order_relaxed);
+  return p;
 }
 #endif
 
@@ -2204,10 +4031,11 @@ extern "C" int TRT_GUEST_ABI trt_D3D11CreateDevice(void* adapter, u32 driver_typ
   }
 #if defined(_WIN32)
   if (out_device) *out_device = wrap_real_d3d11_device(g_hooks.device);
+  if (out_context) *out_context = wrap_real_d3d11_context(g_hooks.context);
 #else
-  if (out_device) *out_device = retain_com_object(g_hooks.device);
+  if (out_device) *out_device = wrap_offline_d3d11_device(g_hooks.device);
+  if (out_context) *out_context = wrap_offline_d3d11_context(g_hooks.context);
 #endif
-  if (out_context) *out_context = retain_com_object(g_hooks.context);
   if (out_level) *out_level = negotiated;
   if (trt_telemetry_progress) trt_telemetry_progress("device11");
   return 0;  // S_OK
@@ -2251,10 +4079,11 @@ extern "C" int TRT_GUEST_ABI trt_D3D11CreateDeviceAndSwapChain(void* adapter, u3
   // Publish references only after both parts have succeeded.
 #if defined(_WIN32)
   if (out_device) *out_device = wrap_real_d3d11_device(g_hooks.device);
+  if (out_context) *out_context = wrap_real_d3d11_context(g_hooks.context);
 #else
-  if (out_device) *out_device = retain_com_object(g_hooks.device);
+  if (out_device) *out_device = wrap_offline_d3d11_device(g_hooks.device);
+  if (out_context) *out_context = wrap_offline_d3d11_context(g_hooks.context);
 #endif
-  if (out_context) *out_context = retain_com_object(g_hooks.context);
   if (out_level) *out_level = level;
   return 0;
 }
@@ -2384,8 +4213,11 @@ void trt_gpu_reset_render_stats(void) {
   {
     std::lock_guard<std::mutex> lock(g_tfx_mu);
     g_tfx_stats = {};
+    g_tfx_camera_reported = false;
+    g_tfx_camera_log_state = 0;
   }
   g_tfx_allocated_bytes.store(0, std::memory_order_relaxed);
+  tfx_reset_all_tracking();
   reset_guest_fg_and_pacer();
 }
 
@@ -2395,6 +4227,8 @@ void trt_gpu_set_tfx_config(const trt_tfx_settings* cfg) {
     if (!cfg) {
       g_tfx_override = {};
       g_tfx_override_set.store(false, std::memory_order_release);
+      g_tfx_track_active.store(false, std::memory_order_release);
+      g_tfx_hud_disabled.store(false, std::memory_order_release);
     } else {
       g_tfx_override.enabled = cfg->enabled != 0;
       g_tfx_override.mode = cfg->mode;
@@ -2402,9 +4236,17 @@ void trt_gpu_set_tfx_config(const trt_tfx_settings* cfg) {
       g_tfx_override.internal_height = cfg->internal_height;
       g_tfx_override.sharpness = cfg->sharpness < 0 ? 0 : (cfg->sharpness > 100 ? 100 : cfg->sharpness);
       g_tfx_override.disable_frame_gen = cfg->disable_frame_gen != 0;
+      g_tfx_override.disable_depth = cfg->disable_depth != 0;
+      g_tfx_override.disable_hud = cfg->disable_hud != 0;
+      g_tfx_override.disable_camera = cfg->disable_camera != 0;
       g_tfx_override_set.store(true, std::memory_order_release);
+      g_tfx_track_active.store(trt_tfx_fg_active(g_tfx_override), std::memory_order_release);
+      g_tfx_hud_disabled.store(g_tfx_override.disable_hud, std::memory_order_release);
     }
+    g_tfx_camera_reported = false;
+    g_tfx_camera_log_state = 0;
   }
+  tfx_reset_frame_and_log_state();
   reset_guest_fg_and_pacer();
 }
 
@@ -2417,6 +4259,9 @@ void trt_gpu_get_tfx_config(trt_tfx_settings* out) {
   out->internal_height = cfg.internal_height;
   out->sharpness = cfg.sharpness;
   out->disable_frame_gen = cfg.disable_frame_gen ? 1 : 0;
+  out->disable_depth = cfg.disable_depth ? 1 : 0;
+  out->disable_hud = cfg.disable_hud ? 1 : 0;
+  out->disable_camera = cfg.disable_camera ? 1 : 0;
 }
 
 int trt_gpu_tfx_is_enabled(void) {
@@ -2438,6 +4283,79 @@ void trt_gpu_get_tfx_stats(trt_tfx_stats* stats) {
   stats->sharpness = static_cast<u32>(cfg.sharpness);
   if (!cfg.enabled) stats->active_pass = TRT_TFX_PASS_NONE;
   stats->allocated_bytes = g_tfx_allocated_bytes.load(std::memory_order_relaxed);
+}
+
+void trt_gpu_derive_tfx_camera_from_of(
+    const u32* of_packed, u32 of_w, u32 of_h, u32 img_w, u32 img_h,
+    u32 row_pitch_bytes, const trt_tfx_rect* hud_rects, u32 hud_rect_count,
+    int camera_disabled, int scene_changed, trt_tfx_camera_result* out) {
+  trt_tfx_camera_result res{};
+  const trt_tfx_config cfg = active_tfx_config();
+  const bool disabled = (camera_disabled != 0) || cfg.disable_camera;
+
+  if (disabled) {
+    res.active = 0u;
+    res.fallback = 1u;
+    snprintf(res.reason, sizeof(res.reason), "disabled");
+  } else if (!of_packed && scene_changed == 0) {
+    res.active = 0u;
+    res.fallback = 1u;
+    snprintf(res.reason, sizeof(res.reason), "readback-unavailable");
+  } else {
+    trt_tfx_camera_rect crects[TRT_TFX_MAX_HUD_RECTS]{};
+    const u32 rc = (hud_rects && hud_rect_count > 0u)
+                       ? (hud_rect_count > TRT_TFX_MAX_HUD_RECTS ? TRT_TFX_MAX_HUD_RECTS : hud_rect_count)
+                       : 0u;
+    for (u32 r = 0u; r < rc; ++r) {
+      crects[r] = {hud_rects[r].x, hud_rects[r].y, hud_rects[r].width, hud_rects[r].height};
+    }
+    const trt_tfx_camera_estimate est = trt_tfx_estimate_camera_motion(
+        of_packed, of_w, of_h, img_w, img_h, row_pitch_bytes,
+        rc ? crects : nullptr, rc, scene_changed != 0);
+    res.block_count = est.total_blocks;
+    res.inlier_ratio = est.inlier_ratio;
+    if (est.reliable) {
+      res.active = 1u;
+      res.fallback = 0u;
+      res.mv_px_x = est.mv_px_x;
+      res.mv_px_y = est.mv_px_y;
+      res.mv_uv_x = est.mv_uv_x;
+      res.mv_uv_y = est.mv_uv_y;
+      snprintf(res.reason, sizeof(res.reason), "ok");
+    } else {
+      res.active = 0u;
+      res.fallback = 1u;
+      snprintf(res.reason, sizeof(res.reason), "%s", est.reason ? est.reason : "unreliable");
+    }
+  }
+
+  char log_msg[224] = {};
+  {
+    std::lock_guard<std::mutex> lock(g_tfx_mu);
+    g_tfx_camera_reported = true;
+    g_tfx_stats.camera_enabled = disabled ? 0u : 1u;
+    g_tfx_stats.camera_active = res.active;
+    g_tfx_stats.camera_fallback_per_pixel = res.fallback;
+    g_tfx_stats.camera_mv_x = res.mv_px_x;
+    g_tfx_stats.camera_mv_y = res.mv_px_y;
+    g_tfx_stats.camera_inlier_ratio = res.inlier_ratio;
+    g_tfx_stats.camera_samples = res.block_count;
+    snprintf(g_tfx_stats.camera_reason, sizeof(g_tfx_stats.camera_reason), "%s", res.reason);
+
+    if (res.active != 0u && g_tfx_camera_log_state != 1) {
+      g_tfx_camera_log_state = 1;
+      snprintf(log_msg, sizeof(log_msg),
+               "tfx: FG camera motion active (mv=(%.2f,%.2f)px inliers=%.0f%% blocks=%u)",
+               res.mv_px_x, res.mv_px_y, res.inlier_ratio * 100.0f, res.block_count);
+    } else if (res.active == 0u && !disabled && g_tfx_camera_log_state != 2) {
+      g_tfx_camera_log_state = 2;
+      snprintf(log_msg, sizeof(log_msg),
+               "tfx: no reliable camera motion (%s, inliers=%.0f%%, blocks=%u) -> per-pixel flow",
+               res.reason, res.inlier_ratio * 100.0f, res.block_count);
+    }
+  }
+  if (log_msg[0]) trt_core_log(log_msg);
+  if (out) *out = res;
 }
 
 void trt_gpu_get_resize_stats(trt_gpu_resize_stats* stats) {

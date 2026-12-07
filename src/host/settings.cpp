@@ -390,6 +390,9 @@ std::string host_settings::to_ini() const {
            audio_buffer_ms, input_deadzone, texture_quality);
   s += buf;
   s += tfx_upscale ? "tfx_upscale=1\n" : "tfx_upscale=0\n";
+  if (tfx_disable_depth) s += "tfx_disable_depth=1\n";
+  if (tfx_disable_hud) s += "tfx_disable_hud=1\n";
+  if (tfx_disable_camera) s += "tfx_disable_camera=1\n";
   snprintf(buf, sizeof(buf),
            "tfx_mode=%s\ntfx_internal_width=%d\ntfx_internal_height=%d\ntfx_sharpness=%d\n",
            tfx_mode.c_str(), tfx_internal_width, tfx_internal_height, tfx_sharpness);
@@ -509,6 +512,12 @@ int host_settings::apply_ini(const std::string& text) {
       tfx_internal_height = clamp_tfx_dim(atoi(val.c_str()), 180, 2160);
     } else if (key == "tfx_sharpness") {
       tfx_sharpness = clampi(atoi(val.c_str()), 0, 100);
+    } else if (key == "tfx_disable_depth") {
+      tfx_disable_depth = (val == "1" || val == "true");
+    } else if (key == "tfx_disable_hud") {
+      tfx_disable_hud = (val == "1" || val == "true");
+    } else if (key == "tfx_disable_camera") {
+      tfx_disable_camera = (val == "1" || val == "true");
     } else if (key == "mod_profile") {
       mod_profile = val.size() > 256 ? val.substr(0, 256) : val;
     } else if (key == "mod_path") {
@@ -559,6 +568,7 @@ static std::string settings_environment_ini() {
       "texture_quality", "log_lines",
       "tfx_upscale",    "tfx_mode",           "tfx_internal_width",
       "tfx_internal_height", "tfx_sharpness",
+      "tfx_disable_depth", "tfx_disable_hud", "tfx_disable_camera",
       "mod_profile",    "mod_path",           "mods_enabled",
       "theme_preset",   "bg_style",           "bg_brightness",
       "bg_motion", "startup_animation"};
@@ -1225,6 +1235,21 @@ extern "C" int trt_settings_tfx_internal_height_int() {
 extern "C" int trt_settings_tfx_sharpness_int() {
   std::lock_guard<std::mutex> lk(g_mu);
   return g_live.tfx_sharpness;
+}
+
+extern "C" int trt_settings_tfx_disable_depth_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_disable_depth ? 1 : 0;
+}
+
+extern "C" int trt_settings_tfx_disable_hud_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_disable_hud ? 1 : 0;
+}
+
+extern "C" int trt_settings_tfx_disable_camera_int() {
+  std::lock_guard<std::mutex> lk(g_mu);
+  return g_live.tfx_disable_camera ? 1 : 0;
 }
 
 extern "C" int trt_settings_frame_rate_cap_int() {

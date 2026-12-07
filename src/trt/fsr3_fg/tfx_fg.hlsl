@@ -349,7 +349,8 @@ cbuffer cbFI : register(b0)
     FfxInt32x2   interpolationRectBase;
     FfxInt32x2   interpolationRectSize;
 
-    FfxFloat32x3 debugBarColor;
+    FfxFloat32x2 tfxCameraMv;
+    FfxUInt32    tfxCameraEnabled;
     FfxUInt32    backBufferTransferFunction;
 
     FfxFloat32x2 minMaxLuminance;
@@ -360,7 +361,18 @@ cbuffer cbFI : register(b0)
     FfxFloat32x2 fMotionVectorScale;
 
     FfxUInt32    tfxOutputSrgbEncode;
-    FfxUInt32    tfxPad[3];
+    FfxUInt32    tfxDepthEnabled;
+    FfxUInt32    tfxDepthInverted;
+    FfxUInt32    tfxHudEnabled;
+};
+
+cbuffer cbFI_HUD : register(b2)
+{
+    FfxUInt32  tfxHudCompEnabled;
+    FfxUInt32  tfxHudNearest;
+    FfxUInt32  tfxHudRectCount;
+    FfxUInt32  tfxHudUseMaskTex;
+    FfxInt32x4 tfxHudRects[8];
 };
 
 const FfxFloat32x2 Jitter()                     { return fJitter; }
@@ -379,7 +391,7 @@ FfxInt32     GetHUDLessAttachedFactor()         { return 0; }
 FfxInt32x2   GetDistortionFieldSize()           { return distortionFieldSize; }
 FfxUInt32    GetDispatchFlags()                 { return dispatchFlags; }
 FfxInt32x2   GetMaxRenderSize()                 { return maxRenderSize; }
-FfxFloat32x3 GetDebugBarColor()                 { return debugBarColor; }
+FfxFloat32x3 GetDebugBarColor()                 { return FfxFloat32x3(0.0, 0.0, 0.0); }
 FfxFloat32   TanHalfFoV()                       { return fTanHalfFOV; }
 FfxUInt32    BackBufferTransferFunction()       { return backBufferTransferFunction; }
 FfxFloat32   MinLuminance()                     { return minMaxLuminance[0]; }
@@ -396,6 +408,9 @@ Texture2D<FfxUInt32>    r_optical_flow_motion_vector_field_y : register(t4);
 Texture2D<FfxFloat32x4> r_output                        : register(t5);
 Texture2D<FfxFloat32x4> r_inpainting_pyramid            : register(t6);
 Texture2D<FfxUInt32>    r_optical_flow_scd              : register(t7);
+Texture2D<FfxFloat32>   r_previous_depth                : register(t8);
+Texture2D<FfxFloat32>   r_current_depth                 : register(t9);
+Texture2D<FfxFloat32x4> r_hud_mask                      : register(t10);
 
 FfxFloat32x3 LoadPreviousBackbuffer(FfxInt32x2 iPxPos)
 {
@@ -498,6 +513,23 @@ FfxFloat32x3 TfxSampleBilinearColor(FfxBoolean isCurrent, FfxFloat32x2 fUv, FfxF
     return (fWeightSum > 0.0f) ? (fColor / fWeightSum) : FfxFloat32x3(0.0, 0.0, 0.0);
 }
 
+FfxFloat32 TfxDepthToCloseness(FfxFloat32 d)
+{
+    return (tfxDepthInverted != 0u) ? saturate(d) : saturate(1.0f - d);
+}
+
+FfxFloat32 TfxLoadDepthCloseness(FfxBoolean isCurrent, FfxFloat32x2 fUv)
+{
+    FfxUInt32 dw = 0u, dh = 0u;
+    if (isCurrent) r_current_depth.GetDimensions(dw, dh);
+    else           r_previous_depth.GetDimensions(dw, dh);
+    if (dw == 0u || dh == 0u) return 0.0f;
+    FfxInt32x2 maxPx = FfxInt32x2(FfxInt32(dw) - 1, FfxInt32(dh) - 1);
+    FfxInt32x2 px = clamp(FfxInt32x2(floor(saturate(fUv) * FfxFloat32x2(dw, dh))), FfxInt32x2(0, 0), maxPx);
+    FfxFloat32 d = isCurrent ? r_current_depth[px] : r_previous_depth[px];
+    return TfxDepthToCloseness(d);
+}
+
 [numthreads(8, 8, 1)]
 void CS(FfxInt32x2 iPxPos : SV_DispatchThreadID)
 {
@@ -525,19 +557,152 @@ void CS(FfxInt32x2 iPxPos : SV_DispatchThreadID)
 
     FfxFloat32x3 fColor = lerp(prevOf, currOf, ofT);
 
+    // Phase 2 Dispatch B camera motion compensation: when a reliable dominant
+    // global camera pan is active, fill un-splatted gaps/borders, refine
+    // block-quantized MVs, and reject periodic OF outliers using photometric
+    // agreement while preserving independently moving local objects.
+    FfxFloat32x2 activeMv = ofMv.fMotionVector;
+    FfxBoolean usedCamera = false;
+    if (tfxCameraEnabled != 0u)
+    {
+        const FfxFloat32x2 camHalf = tfxCameraMv * 0.5f;
+        FfxFloat32 wPrevCam = 0.0f, wCurrCam = 0.0f;
+        FfxFloat32x3 prevCam = TfxSampleBilinearColor(false, fUv, +camHalf, displaySize, wPrevCam);
+        FfxFloat32x3 currCam = TfxSampleBilinearColor(true,  fUv, -camHalf, displaySize, wCurrCam);
+        const FfxFloat32 errCam = (wPrevCam > 0.0f && wCurrCam > 0.0f)
+            ? max(abs(prevCam.r - currCam.r), max(abs(prevCam.g - currCam.g), abs(prevCam.b - currCam.b)))
+            : 0.0f;
+
+        FfxBoolean pickCam = false;
+        if (!ofMv.bValid)
+        {
+            if (wPrevCam <= 0.0f || wCurrCam <= 0.0f)
+            {
+                pickCam = true;
+            }
+            else
+            {
+                FfxFloat32x3 prevRaw = LoadPreviousBackbuffer(iPxPos);
+                FfxFloat32x3 currRaw = LoadCurrentBackbuffer(iPxPos);
+                FfxFloat32 errZero = max(abs(prevRaw.r - currRaw.r), max(abs(prevRaw.g - currRaw.g), abs(prevRaw.b - currRaw.b)));
+                if (errCam <= errZero + 0.03f || errZero > 0.02f)
+                {
+                    pickCam = true;
+                }
+            }
+        }
+        else
+        {
+            const FfxFloat32 mvDeltaPx = length((ofMv.fMotionVector - camHalf) * FfxFloat32x2(displaySize));
+            if (mvDeltaPx <= 1.5f)
+            {
+                pickCam = true;
+            }
+            else if (wPrevCam > 0.0f && wCurrCam > 0.0f)
+            {
+                if (wPrev > 0.0f && wCurr > 0.0f)
+                {
+                    const FfxFloat32 errOf = max(abs(prevOf.r - currOf.r), max(abs(prevOf.g - currOf.g), abs(prevOf.b - currOf.b)));
+                    if (errCam + 0.02f < errOf)
+                    {
+                        pickCam = true;
+                    }
+                }
+                else if (errCam < 0.10f)
+                {
+                    pickCam = true;
+                }
+            }
+            else
+            {
+                const FfxFloat32 errOf = (wPrev > 0.0f && wCurr > 0.0f)
+                    ? max(abs(prevOf.r - currOf.r), max(abs(prevOf.g - currOf.g), abs(prevOf.b - currOf.b)))
+                    : 1.0f;
+                if (errOf > 0.06f)
+                {
+                    pickCam = true;
+                }
+            }
+        }
+
+        if (pickCam)
+        {
+            usedCamera = true;
+            activeMv = camHalf;
+            prevOf = prevCam;
+            currOf = currCam;
+            wPrev = wPrevCam;
+            wCurr = wCurrCam;
+            if (wPrev >= 0.5f && wCurr >= 0.5f)      ofT = 0.5f;
+            else if (wPrev >= wCurr && wPrev > 0.0f) ofT = 0.0f;
+            else                                     ofT = 1.0f;
+            fColor = lerp(prevOf, currOf, ofT);
+        }
+    }
+
+    // Phase 2 depth-assisted disocclusion: when depth is available and the two
+    // reprojected samples disagree across a foreground/background boundary, pick
+    // the farther (exposed background) sample directly instead of ghosting or blurring.
+    FfxFloat32 fInpaint = 0.0f;
+    FfxBoolean depthResolved = false;
+    if (tfxDepthEnabled != 0u && wPrev > 0.0f && wCurr > 0.0f)
+    {
+        FfxFloat32 cPrev = TfxLoadDepthCloseness(false, fUv + activeMv);
+        FfxFloat32 cCurr = TfxLoadDepthCloseness(true,  fUv - activeMv);
+        FfxFloat32 cPrevHere = TfxLoadDepthCloseness(false, fUv);
+        FfxFloat32 cCurrHere = TfxLoadDepthCloseness(true,  fUv);
+        FfxFloat32 depthDiff = cPrev - cCurr;
+        FfxFloat32 relSep = abs(depthDiff) / max(max(cPrev, cCurr), 0.02f);
+        FfxFloat32 hereDiff = cPrevHere - cCurrHere;
+        FfxFloat32 maxHere = max(cPrevHere, cCurrHere);
+        FfxFloat32 relSepHere = abs(hereDiff) / max(maxHere, 0.02f);
+        FfxFloat32 relWarpDrop = (maxHere - min(cPrev, cCurr)) / max(maxHere, 0.02f);
+        if (!usedCamera && relSepHere > 0.15f && relWarpDrop > 0.15f)
+        {
+            // Pixel sits in a foreground/background transition across prev/curr and the
+            // warped taps did not keep both samples on the foreground. Optical flow across
+            // an occlusion edge is leaked or mismatched, so select the unwarped
+            // exposed-background frame directly at iPxPos.
+            fColor = (hereDiff > 0.0f) ? LoadCurrentBackbuffer(iPxPos) : LoadPreviousBackbuffer(iPxPos);
+            depthResolved = true;
+        }
+        else if (relSep > 0.15f)
+        {
+            if (depthDiff > 0.0f)
+            {
+                fColor = (!usedCamera && cCurrHere + 0.05f < cCurr) ? LoadCurrentBackbuffer(iPxPos) : currOf;
+            }
+            else
+            {
+                fColor = (!usedCamera && cPrevHere + 0.05f < cPrev) ? LoadPreviousBackbuffer(iPxPos) : prevOf;
+            }
+            depthResolved = true;
+        }
+    }
+
     // Flow-only disocclusion / consistency guard for game content:
     // If no moving splat claimed this pixel (!ofMv.bValid) yet prev != curr strongly,
     // a moving sprite uncovered background or occluded new foreground. Mark weight for
     // the spatial inpainting pyramid while reducing semi-transparent ghosting.
-    FfxFloat32 fInpaint = 0.0f;
-    if (!ofMv.bValid)
+    if (!depthResolved)
     {
-        FfxFloat32x3 prevRaw = LoadPreviousBackbuffer(iPxPos);
-        FfxFloat32x3 currRaw = LoadCurrentBackbuffer(iPxPos);
-        FfxFloat32 colorDiff = max(abs(prevRaw.r - currRaw.r), max(abs(prevRaw.g - currRaw.g), abs(prevRaw.b - currRaw.b)));
-        if (colorDiff > 0.12f)
+        if (!usedCamera && !ofMv.bValid)
         {
-            fInpaint = saturate((colorDiff - 0.12f) * 3.0f);
+            FfxFloat32x3 prevRaw = LoadPreviousBackbuffer(iPxPos);
+            FfxFloat32x3 currRaw = LoadCurrentBackbuffer(iPxPos);
+            FfxFloat32 colorDiff = max(abs(prevRaw.r - currRaw.r), max(abs(prevRaw.g - currRaw.g), abs(prevRaw.b - currRaw.b)));
+            if (colorDiff > 0.12f)
+            {
+                fInpaint = saturate((colorDiff - 0.12f) * 3.0f);
+            }
+        }
+        else if (usedCamera && wPrev > 0.0f && wCurr > 0.0f)
+        {
+            FfxFloat32 colorDiffCam = max(abs(prevOf.r - currOf.r), max(abs(prevOf.g - currOf.g), abs(prevOf.b - currOf.b)));
+            if (colorDiffCam > 0.18f)
+            {
+                fInpaint = saturate((colorDiffCam - 0.18f) * 3.0f);
+            }
         }
     }
 
@@ -627,6 +792,19 @@ void CS(FfxUInt32x3 iGroupId : SV_GroupID, FfxUInt32 iLocalIndex : SV_GroupIndex
 #if defined(TFX_FG_PASS_INPAINTING)
 RWTexture2D<FfxFloat32x4> rw_output : register(u0);
 
+FfxFloat32 TfxSrgbEncodeChannel(FfxFloat32 v)
+{
+    FfxFloat32 c = saturate(v);
+    return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * pow(c, 1.0f / 2.4f) - 0.055f);
+}
+
+FfxFloat32x3 TfxSrgbEncodeExact(FfxFloat32x3 rgb)
+{
+    return FfxFloat32x3(TfxSrgbEncodeChannel(rgb.r),
+                        TfxSrgbEncodeChannel(rgb.g),
+                        TfxSrgbEncodeChannel(rgb.b));
+}
+
 // SRV-backed adaptation of FidelityFX SDK ComputeInpainting (ffx_frameinterpolation_inpainting.h)
 // limited to 6 populated mips and without RWTexture2D<float4> typed UAV load.
 [numthreads(8, 8, 1)]
@@ -673,7 +851,46 @@ void CS(FfxInt32x2 iPxPos : SV_DispatchThreadID)
 
     if (tfxOutputSrgbEncode != 0u)
     {
-        outRgb = ffxSrgbFromLinear(saturate(outRgb));
+        outRgb = TfxSrgbEncodeExact(outRgb);
+    }
+
+    if (tfxHudCompEnabled != 0u)
+    {
+        FfxBoolean isHud = false;
+        const FfxUInt32 rectCount = min(tfxHudRectCount, 8u);
+        for (FfxUInt32 r = 0u; r < rectCount; ++r)
+        {
+            FfxInt32x4 rc = tfxHudRects[r];
+            if (iPxPos.x >= rc.x && iPxPos.y >= rc.y &&
+                iPxPos.x < (rc.x + rc.z) && iPxPos.y < (rc.y + rc.w))
+            {
+                isHud = true;
+                break;
+            }
+        }
+        FfxFloat32x3 nearestRgb = (tfxHudNearest != 0u)
+            ? LoadPreviousBackbuffer(iPxPos)
+            : LoadCurrentBackbuffer(iPxPos);
+        if (tfxOutputSrgbEncode != 0u)
+        {
+            nearestRgb = TfxSrgbEncodeExact(nearestRgb);
+        }
+        if (!isHud && tfxHudUseMaskTex != 0u)
+        {
+            FfxFloat32x3 preHudRgb = r_hud_mask[iPxPos].rgb;
+            if (tfxOutputSrgbEncode != 0u)
+            {
+                preHudRgb = TfxSrgbEncodeExact(preHudRgb);
+            }
+            if (any(abs(preHudRgb - nearestRgb) > (0.5f / 255.0f)))
+            {
+                isHud = true;
+            }
+        }
+        if (isHud)
+        {
+            outRgb = nearestRgb;
+        }
     }
 
     rw_output[iPxPos] = FfxFloat32x4(outRgb, 1.0f);

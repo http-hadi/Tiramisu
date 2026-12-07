@@ -181,6 +181,10 @@ static int TRT_GUEST_ABI mock_upscale_present(const trt_tfx_present_desc* desc) 
   if (desc) g_last_tfx_desc = *desc;
   return g_tfx_upscale_result;
 }
+static unsigned g_pre_hud_captures = 0;
+static void TRT_GUEST_ABI mock_capture_pre_hud() {
+  ++g_pre_hud_captures;
+}
 static int g_swapchain_format_result;
 static int TRT_GUEST_ABI set_swapchain_format(u32 width, u32 height, u32 format,
                                               u32 buffer_count, u32 swap_effect,
@@ -201,6 +205,37 @@ extern "C" TRT_GUEST_ABI u32 fake_AddRef(void*) {
 }
 
 // --- device ---
+static com_object g_fake_tex_pool[16]{};
+static unsigned g_fake_tex_next = 0;
+static com_object g_fake_dsv_pool[16]{};
+static unsigned g_fake_dsv_next = 0;
+static com_object g_fake_state_pool[16]{};
+static unsigned g_fake_state_next = 0;
+static const void* g_dummy_com_vtbl[4] = {
+    (const void*)&fake_generic_hr,
+    (const void*)&fake_AddRef,
+    (const void*)&fake_generic_hr,
+    nullptr,
+};
+static void* alloc_dummy_com(com_object* pool, unsigned& cursor) {
+  com_object* obj = &pool[cursor % 16u];
+  ++cursor;
+  obj->vtbl = g_dummy_com_vtbl;
+  return obj;
+}
+
+extern "C" TRT_GUEST_ABI int fake_dev_CreateTexture2D(void*, const void*, const void*, void** out) {
+  if (out) *out = alloc_dummy_com(g_fake_tex_pool, g_fake_tex_next);
+  return 0;
+}
+extern "C" TRT_GUEST_ABI int fake_dev_CreateDepthStencilView(void*, void*, const void*, void** out) {
+  if (out) *out = alloc_dummy_com(g_fake_dsv_pool, g_fake_dsv_next);
+  return 0;
+}
+extern "C" TRT_GUEST_ABI int fake_dev_CreateStateObj(void*, const void*, void** out) {
+  if (out) *out = alloc_dummy_com(g_fake_state_pool, g_fake_state_next);
+  return 0;
+}
 extern "C" TRT_GUEST_ABI int fake_dev_CreateRenderTargetView(void* self, void* back,
                                                void* desc, void** out) {
   (void)self; (void)back; (void)desc;
@@ -221,12 +256,12 @@ const void* g_dev_vtbl[43] = {
     [2] = (const void*)&fake_generic_hr,   // Release
     [3] = (const void*)&fake_generic_hr,   // CreateBuffer
     [4] = (const void*)&fake_generic_hr,   // CreateTexture1D
-    [5] = (const void*)&fake_generic_hr,   // CreateTexture2D
+    [5] = (const void*)&fake_dev_CreateTexture2D,
     [6] = (const void*)&fake_generic_hr,   // CreateTexture3D
     [7] = (const void*)&fake_generic_hr,   // CreateShaderResourceView
     [8] = (const void*)&fake_generic_hr,   // CreateUnorderedAccessView
     [9] = (const void*)&fake_dev_CreateRenderTargetView,
-    [10] = (const void*)&fake_generic_hr,  // CreateDepthStencilView
+    [10] = (const void*)&fake_dev_CreateDepthStencilView,
     [11] = (const void*)&fake_generic_hr,  // CreateInputLayout
     [12] = (const void*)&fake_generic_hr,  // CreateVertexShader
     [13] = (const void*)&fake_generic_hr,  // CreateGeometryShader
@@ -236,9 +271,9 @@ const void* g_dev_vtbl[43] = {
     [17] = (const void*)&fake_generic_hr,  // CreateDomainShader
     [18] = (const void*)&fake_generic_hr,  // CreateComputeShader
     [19] = (const void*)&fake_generic_hr,  // CreateClassLinkage
-    [20] = (const void*)&fake_generic_hr,  // CreateBlendState
-    [21] = (const void*)&fake_generic_hr,  // CreateDepthStencilState
-    [22] = (const void*)&fake_generic_hr,  // CreateRasterizerState
+    [20] = (const void*)&fake_dev_CreateStateObj,  // CreateBlendState
+    [21] = (const void*)&fake_dev_CreateStateObj,  // CreateDepthStencilState
+    [22] = (const void*)&fake_dev_CreateStateObj,  // CreateRasterizerState
     [23] = (const void*)&fake_generic_hr,  // CreateSamplerState
     [24] = (const void*)&fake_generic_hr,  // CreateQuery
     [25] = (const void*)&fake_generic_hr,  // CreatePredicate
@@ -1189,6 +1224,345 @@ int main(int argc, char** argv) {
         hooks.upscale_d3d11_present = &mock_upscale_present;
         trt_gpu_set_hooks(&hooks);
       }
+
+      // ---- Phase 2 Dispatch A: Policy, Depth Identification/Fallback & HUD Bridge Tracking ----
+      printf("\nTFX Phase 2 Dispatch A (depth + HUD) policy & offline COM bridge checks:\n");
+      {
+        CHECK(trt_tfx_is_depth_format(40u) && trt_tfx_is_depth_format(45u) &&
+                  trt_tfx_is_depth_format(55u) && trt_tfx_is_depth_format(20u) &&
+                  trt_tfx_is_depth_format(44u) && !trt_tfx_is_depth_format(28u) &&
+                  !trt_tfx_is_depth_format(87u),
+              "tfx_p2: depth format classifier matches DXGI depth/typeless formats");
+        u32 tex_fmt = 0u, srv_fmt = 0u;
+        CHECK(trt_tfx_depth_copy_and_srv_formats(45u, &tex_fmt, &srv_fmt) &&
+                  tex_fmt == 44u && srv_fmt == 46u,
+              "tfx_p2: D24_UNORM_S8_UINT maps to R24G8_TYPELESS copy + R24_UNORM_X8_TYPELESS SRV");
+        CHECK(trt_tfx_depth_copy_and_srv_formats(40u, &tex_fmt, &srv_fmt) &&
+                  tex_fmt == 39u && srv_fmt == 41u,
+              "tfx_p2: D32_FLOAT maps to R32_TYPELESS copy + R32_FLOAT SRV");
+        const trt_tfx_memory_budget mem_p2 = trt_tfx_estimate_memory(
+            TRT_TFX_PASS_EASU_RCAS, 1280, 720, 2560, 1440, 4, true, 1, true, true, true);
+        CHECK(mem_p2.fg_depth_bytes == 2ULL * 1280ULL * 720ULL * 4ULL &&
+                  mem_p2.fg_hud_bytes == 1280ULL * 720ULL + sizeof(trt_tfx_fg_cb_fi_hud) &&
+                  mem_p2.total_bytes == mem_p1.total_bytes + mem_p2.fg_depth_bytes + mem_p2.fg_hud_bytes,
+              "tfx_p2: memory budget includes depth + HUD overhead cleanly");
+
+        if (tfx_dev && tfx_ctx && tfx_sc) {
+          const void** dvt = *static_cast<const void***>(tfx_dev);
+          const void** cvt = *static_cast<const void***>(tfx_ctx);
+          const void** svt = *static_cast<const void***>(tfx_sc);
+          using create_tex2d_t = int (TRT_GUEST_ABI *)(void*, const void*, const void*, void**);
+          using create_rtv_t = int (TRT_GUEST_ABI *)(void*, void*, const void*, void**);
+          using create_dsv_t = int (TRT_GUEST_ABI *)(void*, void*, const void*, void**);
+          using create_dss_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+          using create_blend_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+          using create_rs_t = int (TRT_GUEST_ABI *)(void*, const void*, void**);
+          using om_set_rt_t = void (TRT_GUEST_ABI *)(void*, u32, void* const*, void*);
+          using om_set_dss_t = void (TRT_GUEST_ABI *)(void*, void*, u32);
+          using om_set_blend_t = void (TRT_GUEST_ABI *)(void*, void*, const float*, u32);
+          using rs_set_state_t = void (TRT_GUEST_ABI *)(void*, void*);
+          using rs_set_vp_t = void (TRT_GUEST_ABI *)(void*, u32, const void*);
+          using rs_set_sc_t = void (TRT_GUEST_ABI *)(void*, u32, const void*);
+          using ia_set_topo_t = void (TRT_GUEST_ABI *)(void*, u32);
+          using clear_dsv_t = void (TRT_GUEST_ABI *)(void*, void*, u32, float, u8);
+          using draw_idx_t = void (TRT_GUEST_ABI *)(void*, u32, u32, i32);
+          using pres_t = int (TRT_GUEST_ABI *)(void*, u32, u32);
+          using rb_t = int (TRT_GUEST_ABI *)(void*, u32, u32, u32, u32, u32);
+
+          trt_gpu_set_tfx_config(&tfx_on);
+          ((rb_t)svt[13])(tfx_sc, 2, 2560, 1440, 87, 0);
+
+          u32 color_desc[11] = {1280, 720, 1, 1, 87 /*B8G8R8A8_UNORM*/, 1, 0, 0, 0x28u /*RTV|SRV*/, 0, 0};
+          u32 depth_tex_desc[11] = {1280, 720, 1, 1, 44 /*R24G8_TYPELESS*/, 1, 0, 0, 0x48u /*DSV|SRV*/, 0, 0};
+          u32 depth_d32_desc[11] = {1280, 720, 1, 1, 39 /*R32_TYPELESS*/, 1, 0, 0, 0x48u, 0, 0};
+          void* color_tex = nullptr;
+          void* color_rtv = nullptr;
+          void* depth_tex_24 = nullptr;
+          void* depth_dsv_24 = nullptr;
+          void* depth_tex_32 = nullptr;
+          void* depth_dsv_32 = nullptr;
+          u32 dsv24_desc[3] = {45u /*D24_UNORM_S8_UINT*/, 3u, 0u};
+          u32 dsv32_desc[3] = {40u /*D32_FLOAT*/, 3u, 0u};
+          ((create_tex2d_t)dvt[5])(tfx_dev, color_desc, nullptr, &color_tex);
+          ((create_rtv_t)dvt[9])(tfx_dev, color_tex, nullptr, &color_rtv);
+          ((create_tex2d_t)dvt[5])(tfx_dev, depth_tex_desc, nullptr, &depth_tex_24);
+          ((create_dsv_t)dvt[10])(tfx_dev, depth_tex_24, dsv24_desc, &depth_dsv_24);
+          ((create_tex2d_t)dvt[5])(tfx_dev, depth_d32_desc, nullptr, &depth_tex_32);
+          ((create_dsv_t)dvt[10])(tfx_dev, depth_tex_32, dsv32_desc, &depth_dsv_32);
+
+          u32 dss_std_desc[13] = {1u, 1u, 2u /*LESS*/};
+          u32 dss_rev_desc[13] = {1u, 1u, 5u /*GREATER*/};
+          u32 dss_off_desc[13] = {0u, 0u, 8u /*ALWAYS*/};
+          void* dss_std = nullptr;
+          void* dss_rev = nullptr;
+          void* dss_off = nullptr;
+          ((create_dss_t)dvt[21])(tfx_dev, dss_std_desc, &dss_std);
+          ((create_dss_t)dvt[21])(tfx_dev, dss_rev_desc, &dss_rev);
+          ((create_dss_t)dvt[21])(tfx_dev, dss_off_desc, &dss_off);
+
+          u32 blend_on_desc[80] = {};
+          blend_on_desc[2] = 1u;  // RenderTarget[0].BlendEnable = TRUE
+          u32 blend_off_desc[80] = {};
+          void* blend_on = nullptr;
+          void* blend_off = nullptr;
+          ((create_blend_t)dvt[20])(tfx_dev, blend_on_desc, &blend_on);
+          ((create_blend_t)dvt[20])(tfx_dev, blend_off_desc, &blend_off);
+
+          u32 rs_scissor_desc[10] = {3u, 3u, 0u, 0u, 0u, 0u, 1u, 1u /*ScissorEnable=TRUE*/, 0u, 0u};
+          u32 rs_plain_desc[10] = {3u, 3u, 0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u};
+          void* rs_scissor = nullptr;
+          void* rs_plain = nullptr;
+          ((create_rs_t)dvt[22])(tfx_dev, rs_scissor_desc, &rs_scissor);
+          ((create_rs_t)dvt[22])(tfx_dev, rs_plain_desc, &rs_plain);
+
+          const float zero_bf[4] = {0, 0, 0, 0};
+          const float fs_vp[6] = {0.f, 0.f, 1280.f, 720.f, 0.f, 1.f};
+          const i32 hud_scissor[4] = {20, 600, 220, 700};
+
+          // Enable FG + depth + HUD and wire pre-HUD hook.
+          trt_tfx_settings p2_cfg = tfx_on;
+          p2_cfg.disable_frame_gen = 0;
+          p2_cfg.disable_depth = 0;
+          p2_cfg.disable_hud = 0;
+          hooks.capture_tfx_pre_hud = &mock_capture_pre_hud;
+          trt_gpu_set_hooks(&hooks);
+          trt_gpu_set_tfx_config(&p2_cfg);
+          g_pre_hud_captures = 0;
+
+          // 2a-1: Standard-Z D24_UNORM_S8_UINT scene + bounded HUD rect.
+          auto draw_scene_std_with_bounded_hud = [&]() {
+            ((ia_set_topo_t)cvt[24])(tfx_ctx, 4u);
+            ((rs_set_vp_t)cvt[44])(tfx_ctx, 1u, fs_vp);
+            ((rs_set_state_t)cvt[43])(tfx_ctx, rs_plain);
+            ((om_set_blend_t)cvt[35])(tfx_ctx, blend_off, zero_bf, 0xffffffffu);
+            ((om_set_dss_t)cvt[36])(tfx_ctx, dss_std, 0u);
+            ((om_set_rt_t)cvt[33])(tfx_ctx, 1u, &color_rtv, depth_dsv_24);
+            ((clear_dsv_t)cvt[53])(tfx_ctx, depth_dsv_24, 1u, 1.0f, 0u);
+            ((draw_idx_t)cvt[12])(tfx_ctx, 36u, 0u, 0);
+            // Bounded HUD draw (scissor < 65% of target)
+            ((om_set_dss_t)cvt[36])(tfx_ctx, dss_off, 0u);
+            ((om_set_blend_t)cvt[35])(tfx_ctx, blend_on, zero_bf, 0xffffffffu);
+            ((rs_set_state_t)cvt[43])(tfx_ctx, rs_scissor);
+            ((rs_set_sc_t)cvt[45])(tfx_ctx, 1u, hud_scissor);
+            ((draw_idx_t)cvt[12])(tfx_ctx, 6u, 0u, 0);
+          };
+          draw_scene_std_with_bounded_hud();
+          CHECK(((pres_t)svt[8])(tfx_sc, 2, 0) == 0, "tfx_p2: frame 0 Present succeeds");
+          draw_scene_std_with_bounded_hud();
+          g_last_tfx_desc = {};
+          CHECK(((pres_t)svt[8])(tfx_sc, 2, 0) == 0, "tfx_p2: frame 1 Present succeeds");
+          trt_tfx_stats st_std{};
+          trt_gpu_get_tfx_stats(&st_std);
+          CHECK(g_last_tfx_desc.depth_enabled == 1 &&
+                    g_last_tfx_desc.depth_is_dsv == 1 &&
+                    g_last_tfx_desc.depth_resource == depth_dsv_24 &&
+                    g_last_tfx_desc.depth_format == 45u &&
+                    g_last_tfx_desc.depth_width == 1280u &&
+                    g_last_tfx_desc.depth_height == 720u &&
+                    g_last_tfx_desc.depth_inverted == 0u &&
+                    st_std.depth_identified == 1u &&
+                    st_std.depth_fallback_flow_only == 0u &&
+                    st_std.depth_draws >= 1u &&
+                    strcmp(st_std.depth_binding, "OMSetRenderTargets:DSV") == 0,
+                "tfx_p2 (2a): offline COM bridge identifies D24S8 1280x720 depth DSV (std-Z)");
+          CHECK(g_last_tfx_desc.hud_enabled == 1u &&
+                    g_last_tfx_desc.hud_nearest == 0u &&
+                    g_last_tfx_desc.hud_rect_count == 1u &&
+                    g_last_tfx_desc.hud_rects[0].x == 20 &&
+                    g_last_tfx_desc.hud_rects[0].y == 600 &&
+                    g_last_tfx_desc.hud_rects[0].width == 200 &&
+                    g_last_tfx_desc.hud_rects[0].height == 100 &&
+                    g_last_tfx_desc.hud_pre_captured == 0u &&
+                    st_std.hud_detected == 1u && g_pre_hud_captures == 0u,
+                "tfx_p2 (2b): offline COM bridge records bounded HUD scissor rect");
+
+          // 2a-2: Reversed-Z D32_FLOAT + late fullscreen alpha-blended UI quad -> pre-HUD hook.
+          ((rs_set_state_t)cvt[43])(tfx_ctx, rs_plain);
+          ((om_set_blend_t)cvt[35])(tfx_ctx, blend_off, zero_bf, 0xffffffffu);
+          ((om_set_dss_t)cvt[36])(tfx_ctx, dss_rev, 0u);
+          ((om_set_rt_t)cvt[33])(tfx_ctx, 1u, &color_rtv, depth_dsv_32);
+          ((clear_dsv_t)cvt[53])(tfx_ctx, depth_dsv_32, 1u, 0.0f, 0u);
+          ((draw_idx_t)cvt[12])(tfx_ctx, 36u, 0u, 0);
+          ((om_set_dss_t)cvt[36])(tfx_ctx, dss_off, 0u);
+          ((om_set_blend_t)cvt[35])(tfx_ctx, blend_on, zero_bf, 0xffffffffu);
+          ((draw_idx_t)cvt[12])(tfx_ctx, 6u, 0u, 0);
+          g_last_tfx_desc = {};
+          CHECK(((pres_t)svt[8])(tfx_sc, 2, 0) == 0, "tfx_p2: reversed-Z + pre-HUD Present succeeds");
+          trt_tfx_stats st_rev{};
+          trt_gpu_get_tfx_stats(&st_rev);
+          CHECK(g_last_tfx_desc.depth_enabled == 1u &&
+                    g_last_tfx_desc.depth_format == 40u &&
+                    g_last_tfx_desc.depth_inverted == 1u &&
+                    g_last_tfx_desc.hud_enabled == 1u &&
+                    g_last_tfx_desc.hud_pre_captured == 1u &&
+                    g_pre_hud_captures == 1u &&
+                    st_rev.depth_inverted == 1u,
+                "tfx_p2 (2a/2b): reversed-Z D32_FLOAT detected + fullscreen UI triggers capture_tfx_pre_hud");
+
+          // 2a-3: No depth bound -> flow-only fallback recorded cleanly.
+          ((rs_set_state_t)cvt[43])(tfx_ctx, rs_plain);
+          ((om_set_blend_t)cvt[35])(tfx_ctx, blend_off, zero_bf, 0xffffffffu);
+          ((om_set_dss_t)cvt[36])(tfx_ctx, dss_off, 0u);
+          ((om_set_rt_t)cvt[33])(tfx_ctx, 1u, &color_rtv, nullptr);
+          ((draw_idx_t)cvt[12])(tfx_ctx, 12u, 0u, 0);
+          g_last_tfx_desc = {};
+          CHECK(((pres_t)svt[8])(tfx_sc, 2, 0) == 0, "tfx_p2: no-depth Present succeeds");
+          trt_tfx_stats st_nod{};
+          trt_gpu_get_tfx_stats(&st_nod);
+          CHECK(g_last_tfx_desc.depth_enabled == 0u &&
+                    g_last_tfx_desc.depth_resource == nullptr &&
+                    st_nod.depth_enabled == 0u &&
+                    st_nod.depth_identified == 0u &&
+                    st_nod.depth_fallback_flow_only == 1u &&
+                    strcmp(st_nod.depth_binding, "none") == 0,
+                "tfx_p2 (2a): no depth bound records flow-only fallback (depth_fallback_flow_only=1)");
+
+          // 2c: disable_depth=1 and disable_hud=1 suppress depth/HUD even when present in guest calls.
+          trt_tfx_settings p2_dis = p2_cfg;
+          p2_dis.disable_depth = 1;
+          p2_dis.disable_hud = 1;
+          trt_gpu_set_tfx_config(&p2_dis);
+          g_pre_hud_captures = 0;
+          draw_scene_std_with_bounded_hud();
+          CHECK(((pres_t)svt[8])(tfx_sc, 2, 0) == 0, "tfx_p2: disabled frame 0 succeeds");
+          draw_scene_std_with_bounded_hud();
+          // Also add fullscreen blended UI draw that would normally trigger pre-HUD capture.
+          ((rs_set_state_t)cvt[43])(tfx_ctx, rs_plain);
+          ((draw_idx_t)cvt[12])(tfx_ctx, 6u, 0u, 0);
+          g_last_tfx_desc = {};
+          CHECK(((pres_t)svt[8])(tfx_sc, 2, 0) == 0, "tfx_p2: disabled frame 1 succeeds");
+          trt_tfx_stats st_dis{};
+          trt_gpu_get_tfx_stats(&st_dis);
+          CHECK(g_last_tfx_desc.depth_enabled == 0u &&
+                    g_last_tfx_desc.depth_resource == nullptr &&
+                    g_last_tfx_desc.hud_enabled == 0u &&
+                    g_last_tfx_desc.hud_rect_count == 0u &&
+                    g_last_tfx_desc.hud_pre_captured == 0u &&
+                    g_pre_hud_captures == 0u &&
+                    st_dis.depth_fallback_flow_only == 1u &&
+                    st_dis.hud_enabled == 0u &&
+                    st_dis.hud_detected == 0u,
+                "tfx_p2 (2c): disable_depth/disable_hud force flow-only & suppress HUD/pre-HUD");
+
+          // ---- Phase 2 Dispatch B: Bridge Camera Derivation, Fallback & disable_camera ----
+          printf("\nTFX Phase 2 Dispatch B (camera) policy & offline bridge checks:\n");
+          {
+            // Verify camera_enabled defaults on when FG is active and disable_camera=0.
+            trt_tfx_settings cam_on = p2_cfg;
+            cam_on.disable_camera = 0;
+            trt_gpu_set_tfx_config(&cam_on);
+            draw_scene_std_with_bounded_hud();
+            CHECK(((pres_t)svt[8])(tfx_sc, 2, 0) == 0, "tfx_p2_cam: frame 0 Present succeeds");
+            draw_scene_std_with_bounded_hud();
+            g_last_tfx_desc = {};
+            CHECK(((pres_t)svt[8])(tfx_sc, 2, 0) == 0, "tfx_p2_cam: frame 1 Present succeeds");
+            CHECK(g_last_tfx_desc.camera_enabled == 1u,
+                  "tfx_p2_cam: present desc enables camera motion when disable_camera=0");
+
+            // Synthetic 160x90 (1280x720) optical flow fields tested through bridge API:
+            const u32 ofw = 160u, ofh = 90u, iw = 1280u, ih = 720u;
+            auto pack_mv = [](i16 vx, i16 vy) -> u32 {
+              return static_cast<u32>(static_cast<u16>(vx)) |
+                     (static_cast<u32>(static_cast<u16>(vy)) << 16);
+            };
+            std::vector<u32> of_pan(ofw * ofh, pack_mv(-12, 0));
+            // Add flat sky (0,0) in top rows + moving sprite outlier (+16, -4) + static corner HUD.
+            for (u32 by = 0; by < 20u; ++by) {
+              for (u32 bx = 0; bx < ofw; ++bx) of_pan[by * ofw + bx] = pack_mv(0, 0);
+            }
+            for (u32 by = 40u; by < 50u; ++by) {
+              for (u32 bx = 70u; bx < 86u; ++bx) of_pan[by * ofw + bx] = pack_mv(16, -4);
+            }
+            for (u32 by = 72u; by < 88u; ++by) {
+              for (u32 bx = 2u; bx < 30u; ++bx) of_pan[by * ofw + bx] = pack_mv(0, 0);
+            }
+            trt_tfx_rect cam_hud{16, 576, 224, 128};
+            trt_tfx_camera_result res_pan{};
+            trt_gpu_derive_tfx_camera_from_of(
+                of_pan.data(), ofw, ofh, iw, ih, ofw * 4u, &cam_hud, 1u, 0, 0, &res_pan);
+            trt_tfx_stats st_pan{};
+            trt_gpu_get_tfx_stats(&st_pan);
+            CHECK(res_pan.active == 1u && res_pan.fallback == 0u &&
+                      fabsf(res_pan.mv_px_x - (-12.0f)) < 0.05f &&
+                      fabsf(res_pan.mv_px_y) < 0.05f &&
+                      st_pan.camera_active == 1u && st_pan.camera_fallback_per_pixel == 0u &&
+                      fabsf(st_pan.camera_mv_x - (-12.0f)) < 0.05f,
+                  "tfx_p2_cam: bridge derives dominant pan (-12,0)px ignoring flat sky, HUD & outlier");
+
+            // Sub-pixel consensus (-9.5, +2.5): half (-9,2), half (-10,3).
+            std::vector<u32> of_sub(ofw * ofh);
+            for (size_t i = 0; i < of_sub.size(); ++i) {
+              of_sub[i] = (i & 1u) ? pack_mv(-9, 2) : pack_mv(-10, 3);
+            }
+            trt_tfx_camera_result res_sub{};
+            trt_gpu_derive_tfx_camera_from_of(
+                of_sub.data(), ofw, ofh, iw, ih, ofw * 4u, nullptr, 0u, 0, 0, &res_sub);
+            CHECK(res_sub.active == 1u &&
+                      fabsf(res_sub.mv_px_x - (-9.5f)) < 0.05f &&
+                      fabsf(res_sub.mv_px_y - 2.5f) < 0.05f,
+                  "tfx_p2_cam: 3x3 consensus recovers sub-pixel pan (-9.5, +2.5)px");
+
+            // Conflicting multi-motion -> honest fallback to per-pixel flow.
+            std::vector<u32> of_split(ofw * ofh);
+            for (u32 by = 0; by < ofh; ++by) {
+              for (u32 bx = 0; bx < ofw; ++bx) {
+                of_split[by * ofw + bx] = (bx < ofw / 2u) ? pack_mv(-12, 0) : pack_mv(12, 0);
+              }
+            }
+            trt_tfx_camera_result res_split{};
+            trt_gpu_derive_tfx_camera_from_of(
+                of_split.data(), ofw, ofh, iw, ih, ofw * 4u, nullptr, 0u, 0, 0, &res_split);
+            trt_tfx_stats st_split{};
+            trt_gpu_get_tfx_stats(&st_split);
+            CHECK(res_split.active == 0u && res_split.fallback == 1u &&
+                      strcmp(res_split.reason, "no-consensus") == 0 &&
+                      st_split.camera_active == 0u && st_split.camera_fallback_per_pixel == 1u,
+                  "tfx_p2_cam: conflicting flow falls back to per-pixel flow and records fallback in stats");
+
+            // Static scene -> fallback.
+            std::vector<u32> of_static(ofw * ofh, pack_mv(0, 0));
+            trt_tfx_camera_result res_static{};
+            trt_gpu_derive_tfx_camera_from_of(
+                of_static.data(), ofw, ofh, iw, ih, ofw * 4u, nullptr, 0u, 0, 0, &res_static);
+            CHECK(res_static.active == 0u && res_static.fallback == 1u &&
+                      strcmp(res_static.reason, "static") == 0,
+                  "tfx_p2_cam: static flow falls back cleanly without false pan");
+
+            // Scene change -> fallback.
+            trt_tfx_camera_result res_scd{};
+            trt_gpu_derive_tfx_camera_from_of(
+                of_pan.data(), ofw, ofh, iw, ih, ofw * 4u, nullptr, 0u, 0, 1, &res_scd);
+            CHECK(res_scd.active == 0u && res_scd.fallback == 1u &&
+                      strcmp(res_scd.reason, "scene-change") == 0,
+                  "tfx_p2_cam: scene-change forces per-pixel fallback");
+
+            // disable_camera=1 -> suppresses camera path in desc, bridge derive, and stats.
+            trt_tfx_settings cam_off = cam_on;
+            cam_off.disable_camera = 1;
+            trt_gpu_set_tfx_config(&cam_off);
+            draw_scene_std_with_bounded_hud();
+            CHECK(((pres_t)svt[8])(tfx_sc, 2, 0) == 0, "tfx_p2_cam: disable_camera frame 0 succeeds");
+            draw_scene_std_with_bounded_hud();
+            g_last_tfx_desc = {};
+            CHECK(((pres_t)svt[8])(tfx_sc, 2, 0) == 0, "tfx_p2_cam: disable_camera frame 1 succeeds");
+            trt_tfx_camera_result res_dis{};
+            trt_gpu_derive_tfx_camera_from_of(
+                of_pan.data(), ofw, ofh, iw, ih, ofw * 4u, nullptr, 0u, 0, 0, &res_dis);
+            trt_tfx_stats st_cam_dis{};
+            trt_gpu_get_tfx_stats(&st_cam_dis);
+            CHECK(g_last_tfx_desc.camera_enabled == 0u &&
+                      res_dis.active == 0u && res_dis.fallback == 1u &&
+                      strcmp(res_dis.reason, "disabled") == 0 &&
+                      st_cam_dis.camera_enabled == 0u && st_cam_dis.camera_active == 0u &&
+                      st_cam_dis.camera_fallback_per_pixel == 1u,
+                  "tfx_p2_cam: disable_camera=1 forces per-pixel fallback across desc, derive & stats");
+          }
+
+          hooks.capture_tfx_pre_hud = nullptr;
+          trt_gpu_set_tfx_config(&tfx_on);
+          trt_gpu_set_hooks(&hooks);
+        }
+      }
     }
 
     // ---- Phase 1 Host Shader Interpolation Correctness (real tfx_fg.hlsl via Lavapipe) ----
@@ -1375,11 +1749,11 @@ int main(int argc, char** argv) {
           return words;
         };
 
-        // Shared descriptor layout matching shifted HLSL registers: b0..b1, t0..t7, u0..u5, s0.
+        // Shared descriptor layout matching shifted HLSL registers: b0..b2, t0..t10, u0..u5, s0.
         std::vector<VkDescriptorSetLayoutBinding> bindings;
-        for (uint32_t i = 0; i < 2; ++i)
+        for (uint32_t i = 0; i < 3; ++i)
           bindings.push_back({0u + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        for (uint32_t i = 0; i < 8; ++i)
+        for (uint32_t i = 0; i < 11; ++i)
           bindings.push_back({16u + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         for (uint32_t i = 0; i < 6; ++i)
           bindings.push_back({32u + i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
@@ -1495,6 +1869,9 @@ int main(int argc, char** argv) {
 
         vk_img prev_img = make_img(W, H, VK_FORMAT_R8G8B8A8_UNORM);
         vk_img curr_img = make_img(W, H, VK_FORMAT_R8G8B8A8_UNORM);
+        vk_img prev_depth_img = make_img(W, H, VK_FORMAT_R32_SFLOAT);
+        vk_img curr_depth_img = make_img(W, H, VK_FORMAT_R32_SFLOAT);
+        vk_img hud_mask_img   = make_img(W, H, VK_FORMAT_R8G8B8A8_UNORM);
         vk_img fi_raw   = make_img(W, H, VK_FORMAT_R16G16B16A16_SFLOAT);
         vk_img gen_img  = make_img(W, H, VK_FORMAT_R8G8B8A8_UNORM);
         vk_img dummy_u  = make_img(1, 1, VK_FORMAT_R32_UINT);
@@ -1517,8 +1894,14 @@ int main(int argc, char** argv) {
         vk_img inp_pyr  = make_img(W / 2, H / 2, VK_FORMAT_R16G16B16A16_SFLOAT, inpaint_mips);
 
         const size_t img_bytes = (size_t)W * H * 4;
+        const size_t depth_bytes = (size_t)W * H * sizeof(float);
+        const size_t of_bytes = (size_t)of_w * of_h * sizeof(u32);
         vk_buf stg_prev = make_buf(img_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         vk_buf stg_curr = make_buf(img_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        vk_buf stg_prev_d = make_buf(depth_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        vk_buf stg_curr_d = make_buf(depth_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        vk_buf stg_hud_m  = make_buf(img_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        vk_buf stg_of   = make_buf(of_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         vk_buf stg_out  = make_buf(img_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0,
@@ -1541,8 +1924,8 @@ int main(int argc, char** argv) {
         // Allocate enough descriptor sets + UBOs for all dispatches in one run (~30 dispatches).
         constexpr uint32_t kMaxDispatches = 48;
         VkDescriptorPoolSize dps[4] = {
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxDispatches * 2},
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxDispatches * 8},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxDispatches * 3},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxDispatches * 11},
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kMaxDispatches * 6},
             {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxDispatches},
         };
@@ -1555,16 +1938,39 @@ int main(int argc, char** argv) {
         std::vector<VkDescriptorSet> dsets(kMaxDispatches);
         pfn_vkAllocateDescriptorSets(dev, &dsai, dsets.data());
 
-        vk_buf ubo0[kMaxDispatches]{}, ubo1[kMaxDispatches]{};
+        vk_buf ubo0[kMaxDispatches]{}, ubo1[kMaxDispatches]{}, ubo2[kMaxDispatches]{};
         for (uint32_t i = 0; i < kMaxDispatches; ++i) {
           ubo0[i] = make_buf(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
           ubo1[i] = make_buf(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+          ubo2[i] = make_buf(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         }
 
-        auto run_pair = [&](const std::vector<u8>& prev_px, const std::vector<u8>& curr_px,
-                            std::vector<u8>& out_px) {
+        auto run_pair_ex = [&](const std::vector<u8>& prev_px, const std::vector<u8>& curr_px,
+                               const std::vector<float>* prev_depth, const std::vector<float>* curr_depth,
+                               bool depth_en, bool depth_inv,
+                               const trt_tfx_fg_cb_fi_hud* hud_cb,
+                               const std::vector<u8>* hud_mask_px,
+                               std::vector<u8>& out_px,
+                               bool camera_en = false,
+                               trt_tfx_camera_result* out_cam_res = nullptr) {
           memcpy(stg_prev.mapped, prev_px.data(), img_bytes);
           memcpy(stg_curr.mapped, curr_px.data(), img_bytes);
+          if (prev_depth && prev_depth->size() == (size_t)W * H) {
+            memcpy(stg_prev_d.mapped, prev_depth->data(), depth_bytes);
+          } else {
+            memset(stg_prev_d.mapped, 0, depth_bytes);
+          }
+          if (curr_depth && curr_depth->size() == (size_t)W * H) {
+            memcpy(stg_curr_d.mapped, curr_depth->data(), depth_bytes);
+          } else {
+            memset(stg_curr_d.mapped, 0, depth_bytes);
+          }
+          if (hud_mask_px && hud_mask_px->size() == img_bytes) {
+            memcpy(stg_hud_m.mapped, hud_mask_px->data(), img_bytes);
+          } else {
+            memset(stg_hud_m.mapped, 0, img_bytes);
+          }
+          memset(stg_of.mapped, 0, of_bytes);
           memset(stg_out.mapped, 0, img_bytes);
 
           VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
@@ -1596,6 +2002,9 @@ int main(int argc, char** argv) {
           VkBufferImageCopy region{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
           pfn_vkCmdCopyBufferToImage(cmd, stg_prev.buf, prev_img.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
           pfn_vkCmdCopyBufferToImage(cmd, stg_curr.buf, curr_img.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+          pfn_vkCmdCopyBufferToImage(cmd, stg_prev_d.buf, prev_depth_img.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+          pfn_vkCmdCopyBufferToImage(cmd, stg_curr_d.buf, curr_depth_img.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+          pfn_vkCmdCopyBufferToImage(cmd, stg_hud_m.buf, hud_mask_img.img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
 
           auto mem_barrier = [&]() {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -1608,29 +2017,34 @@ int main(int argc, char** argv) {
           uint32_t ds_cursor = 0;
           auto dispatch_pass = [&](int pipe_idx, const void* cb0, size_t sz0,
                                    const void* cb1, size_t sz1,
+                                   const void* cb2, size_t sz2,
                                    VkImageView t0, VkImageView t1, VkImageView t2, VkImageView t3,
                                    VkImageView t4, VkImageView t5, VkImageView t6, VkImageView t7,
+                                   VkImageView t8, VkImageView t9, VkImageView t10,
                                    VkImageView u0, VkImageView u1, VkImageView u2,
                                    VkImageView u3, VkImageView u4, VkImageView u5,
                                    uint32_t gx, uint32_t gy, uint32_t gz) {
             const uint32_t di = ds_cursor++;
             if (cb0 && sz0) memcpy(ubo0[di].mapped, cb0, sz0);
             if (cb1 && sz1) memcpy(ubo1[di].mapped, cb1, sz1);
-            VkDescriptorBufferInfo bis[2] = {
+            if (cb2 && sz2) memcpy(ubo2[di].mapped, cb2, sz2);
+            else memset(ubo2[di].mapped, 0, sizeof(trt_tfx_fg_cb_fi_hud));
+            VkDescriptorBufferInfo bis[3] = {
                 {ubo0[di].buf, 0, 256},
                 {ubo1[di].buf, 0, 256},
+                {ubo2[di].buf, 0, 256},
             };
-            VkImageView ts[8] = {t0, t1, t2, t3, t4, t5, t6, t7};
+            VkImageView ts[11] = {t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10};
             VkImageView us[6] = {u0, u1, u2, u3, u4, u5};
-            VkDescriptorImageInfo tiis[8]{}, uiis[6]{};
-            for (int i = 0; i < 8; ++i)
+            VkDescriptorImageInfo tiis[11]{}, uiis[6]{};
+            for (int i = 0; i < 11; ++i)
               tiis[i] = {VK_NULL_HANDLE, ts[i] ? ts[i] : dummy_f.view, VK_IMAGE_LAYOUT_GENERAL};
             for (int i = 0; i < 6; ++i)
               uiis[i] = {VK_NULL_HANDLE, us[i] ? us[i] : dummy_u.view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorImageInfo sii{linear_samp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
             VkWriteDescriptorSet writes[4] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[di], 0, 0, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, bis, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[di], 16, 0, 8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, tiis, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[di], 0, 0, 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, bis, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[di], 16, 0, 11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, tiis, nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[di], 32, 0, 6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, uiis, nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsets[di], 48, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &sii, nullptr, nullptr},
             };
@@ -1645,68 +2059,125 @@ int main(int argc, char** argv) {
           auto seed_luma_scd = [&](VkImageView color_v, int slot, uint32_t fidx) {
             trt_tfx_fg_cb_of cb_of{static_cast<i32>(W), static_cast<i32>(H), 0, levels, fidx, 0, 0.f, 1.f};
             trt_tfx_fg_cb_of_spd cb_spd{levels - 1u, wg_x * wg_y, 0, 0, wg_x * wg_y, 0, 0, 0};
-            dispatch_pass(0, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd),
+            dispatch_pass(0, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd), nullptr, 0,
                           color_v, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr, nullptr,
                           luma[slot][0].view, nullptr, nullptr, nullptr, nullptr, nullptr,
                           (W + 31u) / 32u, (H + 31u) / 32u, 1u);
-            dispatch_pass(1, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd),
+            dispatch_pass(1, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd), nullptr, 0,
                           luma[slot][0].view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr, nullptr,
                           luma[slot][1].view, luma[slot][2].view, luma[slot][3].view, luma[slot][4].view,
                           luma[slot][0].view, luma[slot][0].view, wg_x, wg_y, 1u);
-            dispatch_pass(2, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd),
+            dispatch_pass(2, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd), nullptr, 0,
                           luma[slot][0].view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr, nullptr,
                           scd_hist.view, nullptr, nullptr, nullptr, nullptr, nullptr,
                           ((W / 3u) + 127u) / 128u, 16u, 9u);
-            dispatch_pass(3, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd),
+            dispatch_pass(3, &cb_of, sizeof(cb_of), &cb_spd, sizeof(cb_spd), nullptr, 0,
                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr, nullptr,
                           scd_hist.view, scd_prev.view, scd_temp.view, scd_out.view, nullptr, nullptr,
                           9u, 3u, 1u);
           };
 
-          // Frame 0: prev_img -> slot 1; Frame 1: curr_img -> slot 0.
-          seed_luma_scd(prev_img.view, 1, 0u);
-          seed_luma_scd(curr_img.view, 0, 1u);
+          const bool use_pre_hud_of = (hud_cb && hud_cb->hud_enabled != 0u &&
+                                       hud_cb->hud_use_mask_tex != 0u && hud_mask_px != nullptr);
+          VkImageView of_prev_view = prev_img.view;
+          VkImageView of_curr_view = use_pre_hud_of ? hud_mask_img.view : curr_img.view;
+
+          // Frame 0: prev -> slot 1; Frame 1: curr -> slot 0.
+          seed_luma_scd(of_prev_view, 1, 0u);
+          seed_luma_scd(of_curr_view, 0, 1u);
 
           for (int l = static_cast<int>(levels) - 1; l >= 0; --l) {
             const uint32_t ul = static_cast<uint32_t>(l);
             const uint32_t low = trt_tfx_fg_level_dim(of_w, ul);
             const uint32_t loh = trt_tfx_fg_level_dim(of_h, ul);
             trt_tfx_fg_cb_of cb_of{static_cast<i32>(W), static_cast<i32>(H), ul, levels, 1u, 0, 0.f, 1.f};
-            dispatch_pass(4, &cb_of, sizeof(cb_of), nullptr, 0,
+            dispatch_pass(4, &cb_of, sizeof(cb_of), nullptr, 0, nullptr, 0,
                           luma[0][ul].view, luma[1][ul].view, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr, nullptr,
                           of_a[ul].view, scd_out.view, nullptr, nullptr, nullptr, nullptr,
                           (low + 1u) / 2u, (loh + 1u) / 2u, 1u);
-            dispatch_pass(5, &cb_of, sizeof(cb_of), nullptr, 0,
+            dispatch_pass(5, &cb_of, sizeof(cb_of), nullptr, 0, nullptr, 0,
                           nullptr, nullptr, nullptr, of_a[ul].view, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, nullptr, nullptr,
                           of_b[ul].view, scd_out.view, nullptr, nullptr, nullptr, nullptr,
                           (low + 15u) / 16u, (loh + 3u) / 4u, 1u);
             if (l > 0) {
               const uint32_t next_ow = trt_tfx_fg_level_dim(of_w, ul - 1u);
               const uint32_t next_oh = trt_tfx_fg_level_dim(of_h, ul - 1u);
-              dispatch_pass(6, &cb_of, sizeof(cb_of), nullptr, 0,
+              dispatch_pass(6, &cb_of, sizeof(cb_of), nullptr, 0, nullptr, 0,
                             luma[0][ul].view, luma[1][ul].view, of_b[ul].view, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr,
                             of_a[ul - 1u].view, scd_out.view, nullptr, nullptr, nullptr, nullptr,
                             (next_ow + 3u) / 4u, (next_oh + 3u) / 4u, 1u);
             }
           }
 
-          const trt_tfx_fg_cb_fi cb_fi = trt_tfx_fg_fill_cb_fi(W, H, 1u, false, 0u, false);
+          trt_tfx_camera_result cam_res{};
+          const bool hud_on = (hud_cb && hud_cb->hud_enabled != 0u);
+          if (camera_en) {
+            VkBufferImageCopy of_region{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {of_w, of_h, 1}};
+            pfn_vkCmdCopyImageToBuffer(cmd, of_b[0].img, VK_IMAGE_LAYOUT_GENERAL, stg_of.buf, 1, &of_region);
+            VkMemoryBarrier host_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+            pfn_vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                     0, 1, &host_mb, 0, nullptr, 0, nullptr);
+            pfn_vkEndCommandBuffer(cmd);
+            VkSubmitInfo si1{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+            pfn_vkQueueSubmit(queue, 1, &si1, VK_NULL_HANDLE);
+            pfn_vkQueueWaitIdle(queue);
+
+            trt_tfx_rect hrects[TRT_TFX_MAX_HUD_RECTS]{};
+            u32 hcount = 0u;
+            if (hud_on && hud_cb->hud_rect_count > 0u) {
+              hcount = hud_cb->hud_rect_count > TRT_TFX_MAX_HUD_RECTS ? TRT_TFX_MAX_HUD_RECTS : hud_cb->hud_rect_count;
+              for (u32 r = 0u; r < hcount; ++r) {
+                hrects[r] = {hud_cb->hud_rects[r][0], hud_cb->hud_rects[r][1],
+                             hud_cb->hud_rects[r][2], hud_cb->hud_rects[r][3]};
+              }
+            }
+            trt_gpu_derive_tfx_camera_from_of(
+                static_cast<const u32*>(stg_of.mapped), of_w, of_h, W, H, of_w * 4u,
+                hcount ? hrects : nullptr, hcount, 0, 0, &cam_res);
+
+            pfn_vkBeginCommandBuffer(cmd, &cbbi);
+          } else {
+            cam_res.fallback = 1u;
+            snprintf(cam_res.reason, sizeof(cam_res.reason), "disabled");
+          }
+          if (out_cam_res) *out_cam_res = cam_res;
+
+          const trt_tfx_fg_cb_fi cb_fi = trt_tfx_fg_fill_cb_fi(
+              W, H, 1u, false, 0u, false, depth_en, depth_inv, hud_on,
+              cam_res.active != 0u, cam_res.mv_uv_x, cam_res.mv_uv_y);
           const trt_tfx_fg_cb_fi_spd cb_fi_spd{inpaint_mips, wg_x * wg_y, 0u, 0u};
-          dispatch_pass(7, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd),
-                        prev_img.view, curr_img.view, of_b[0].view, nullptr, nullptr, nullptr, nullptr, scd_out.view,
+          const trt_tfx_fg_cb_fi_hud zero_hud{};
+          const trt_tfx_fg_cb_fi_hud* use_hud = hud_cb ? hud_cb : &zero_hud;
+          dispatch_pass(7, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd), use_hud, sizeof(*use_hud),
+                        of_prev_view, of_curr_view, of_b[0].view, nullptr, nullptr, nullptr, nullptr, scd_out.view,
+                        nullptr, nullptr, nullptr,
                         mv_x.view, mv_y.view, nullptr, nullptr, nullptr, nullptr,
                         (of_w + 7u) / 8u, (of_h + 7u) / 8u, 1u);
-          dispatch_pass(8, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd),
-                        prev_img.view, curr_img.view, of_b[0].view, mv_x.view, mv_y.view, nullptr, nullptr, scd_out.view,
+          dispatch_pass(8, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd), use_hud, sizeof(*use_hud),
+                        of_prev_view, of_curr_view, of_b[0].view, mv_x.view, mv_y.view, nullptr, nullptr, scd_out.view,
+                        depth_en ? prev_depth_img.view : nullptr,
+                        depth_en ? curr_depth_img.view : nullptr,
+                        nullptr,
                         fi_raw.view, nullptr, nullptr, nullptr, nullptr, nullptr,
                         (W + 7u) / 8u, (H + 7u) / 8u, 1u);
-          dispatch_pass(9, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd),
+          dispatch_pass(9, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd), use_hud, sizeof(*use_hud),
                         nullptr, nullptr, nullptr, nullptr, nullptr, fi_raw.view, nullptr, nullptr,
+                        nullptr, nullptr, nullptr,
                         inp_pyr.mips[0], inp_pyr.mips[1], inp_pyr.mips[2],
                         inp_pyr.mips[3], inp_pyr.mips[4], inp_pyr.mips[5],
                         wg_x, wg_y, 1u);
-          dispatch_pass(10, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd),
-                        nullptr, nullptr, nullptr, nullptr, nullptr, fi_raw.view, inp_pyr.view, nullptr,
+          dispatch_pass(10, &cb_fi, sizeof(cb_fi), &cb_fi_spd, sizeof(cb_fi_spd), use_hud, sizeof(*use_hud),
+                        prev_img.view, curr_img.view, nullptr, nullptr, nullptr, fi_raw.view, inp_pyr.view, nullptr,
+                        nullptr, nullptr,
+                        (hud_on && use_hud->hud_use_mask_tex != 0u) ? hud_mask_img.view : nullptr,
                         gen_img.view, nullptr, nullptr, nullptr, nullptr, nullptr,
                         (W + 7u) / 8u, (H + 7u) / 8u, 1u);
 
@@ -1722,6 +2193,10 @@ int main(int argc, char** argv) {
           pfn_vkQueueWaitIdle(queue);
           out_px.resize(img_bytes);
           memcpy(out_px.data(), stg_out.mapped, img_bytes);
+        };
+        auto run_pair = [&](const std::vector<u8>& prev_px, const std::vector<u8>& curr_px,
+                            std::vector<u8>& out_px) {
+          run_pair_ex(prev_px, curr_px, nullptr, nullptr, false, false, nullptr, nullptr, out_px);
         };
 
         auto render_pattern = [&](float cx) -> std::vector<u8> {
@@ -1826,6 +2301,307 @@ int main(int argc, char** argv) {
         printf("  [static pair] mae=%.6f max_diff=%.4f\n", mae_static, max_diff_static);
         CHECK(mae_static <= 0.005 && max_diff_static <= 0.025,
               "tfx_fg (b): static frame pair matches input within small tolerance (no hallucinated motion)");
+
+        // Test (c): Depth-assisted disocclusion (Standard-Z and Reversed-Z vs flow-only).
+        auto render_disocc_frame = [&](uint32_t bx, bool inverted_z, std::vector<float>& out_depth) -> std::vector<u8> {
+          std::vector<u8> px(img_bytes);
+          out_depth.resize((size_t)W * H);
+          for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+              // Textured striped background at far depth, bright solid foreground box at near depth.
+              const bool fg = (x >= bx && x < bx + 40u && y >= 32u && y < 96u);
+              const float d_std = fg ? 0.20f : 0.90f;
+              out_depth[(size_t)y * W + x] = inverted_z ? (1.0f - d_std) : d_std;
+              float r = 0.0f, g = 0.0f, b = 0.0f;
+              if (fg) {
+                r = 0.92f;
+                g = 0.22f + 0.15f * sinf(static_cast<float>(y) * 0.25f);
+                b = 0.18f;
+              } else {
+                const float stripe = 0.5f + 0.5f * cosf(static_cast<float>(x) * 0.35f + static_cast<float>(y) * 0.2f);
+                r = 0.08f + 0.18f * stripe;
+                g = 0.22f + 0.26f * stripe;
+                b = 0.40f + 0.22f * (1.0f - stripe);
+              }
+              const size_t idx = ((size_t)y * W + x) * 4u;
+              px[idx + 0] = static_cast<u8>(lroundf(r * 255.0f));
+              px[idx + 1] = static_cast<u8>(lroundf(g * 255.0f));
+              px[idx + 2] = static_cast<u8>(lroundf(b * 255.0f));
+              px[idx + 3] = 255u;
+            }
+          }
+          return px;
+        };
+        std::vector<float> prev_d_std, curr_d_std, prev_d_rev, curr_d_rev;
+        const std::vector<u8> dis_prev = render_disocc_frame(64u, false, prev_d_std);
+        const std::vector<u8> dis_curr = render_disocc_frame(84u, false, curr_d_std);
+        render_disocc_frame(64u, true, prev_d_rev);
+        render_disocc_frame(84u, true, curr_d_rev);
+        std::vector<float> dummy_d;
+        const std::vector<u8> dis_mid_true = render_disocc_frame(74u, false, dummy_d);
+
+        std::vector<u8> gen_dis_flow, gen_dis_std, gen_dis_rev;
+        run_pair_ex(dis_prev, dis_curr, nullptr, nullptr, false, false, nullptr, nullptr, gen_dis_flow);
+        run_pair_ex(dis_prev, dis_curr, &prev_d_std, &curr_d_std, true, false, nullptr, nullptr, gen_dis_std);
+        run_pair_ex(dis_prev, dis_curr, &prev_d_rev, &curr_d_rev, true, true, nullptr, nullptr, gen_dis_rev);
+
+        // Evaluate the newly uncovered wake x in [64, 74), y in [40, 88) where prev=FG, curr=BG, true midpoint=BG.
+        auto rect_rgb_mae = [&](const std::vector<u8>& a, const std::vector<u8>& b,
+                                uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                                uint32_t* out_diff_px) -> double {
+          double sum = 0.0;
+          uint32_t diff_px = 0;
+          const size_t cnt = (size_t)(x1 - x0) * (y1 - y0);
+          for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+              const size_t idx = ((size_t)y * W + x) * 4u;
+              bool p_diff = false;
+              for (int c = 0; c < 3; ++c) {
+                if (a[idx + c] != b[idx + c]) p_diff = true;
+                sum += fabs(static_cast<double>(a[idx + c]) - static_cast<double>(b[idx + c])) / 255.0;
+              }
+              if (p_diff) ++diff_px;
+            }
+          }
+          if (out_diff_px) *out_diff_px = diff_px;
+          return sum / static_cast<double>(cnt * 3u);
+        };
+        uint32_t wake_diff_std = 0, rev_vs_std_diff = 0;
+        const double wake_mae_flow = rect_rgb_mae(gen_dis_flow, dis_mid_true, 64u, 40u, 74u, 88u, nullptr);
+        const double wake_mae_std = rect_rgb_mae(gen_dis_std, dis_mid_true, 64u, 40u, 74u, 88u, &wake_diff_std);
+        rect_rgb_mae(gen_dis_rev, gen_dis_std, 0u, 0u, W, H, &rev_vs_std_diff);
+        printf("  [depth disocclusion wake] flow_only_mae=%.4f depth_std_mae=%.4f (wake_diff_px=%u) rev_vs_std_diff_px=%u\n",
+               wake_mae_flow, wake_mae_std, wake_diff_std, rev_vs_std_diff);
+        CHECK(wake_mae_std < 0.01 && wake_mae_std < wake_mae_flow * 0.25,
+              "tfx_p2 (c): depth disocclusion recovers true background cleanly (eliminates wake ghost/smear)");
+        CHECK(rev_vs_std_diff == 0u,
+              "tfx_p2 (c): reversed-Z depth matches standard-Z pixel-for-pixel across full frame");
+
+        // Test (d): HUD compositing (moving scene + static HUD rect, hud_nearest=0/1, pre-HUD mask, HUD-off parity).
+        auto stamp_hud = [&](std::vector<u8>& px, bool alt_counter) {
+          // Corner HUD block at {12, 88, 48, 28}: sharp high-contrast border + bars + glyph-like blocks.
+          for (uint32_t y = 88u; y < 116u; ++y) {
+            for (uint32_t x = 12u; x < 60u; ++x) {
+              const size_t idx = ((size_t)y * W + x) * 4u;
+              const bool border = (x == 12u || x == 59u || y == 88u || y == 115u);
+              const bool bar = (y >= 96u && y < 108u && x >= 18u && x < (alt_counter ? 50u : 38u));
+              if (border) {
+                px[idx + 0] = 250u; px[idx + 1] = 250u; px[idx + 2] = 250u; px[idx + 3] = 255u;
+              } else if (bar) {
+                px[idx + 0] = alt_counter ? 40u : 240u;
+                px[idx + 1] = 220u;
+                px[idx + 2] = 50u;
+                px[idx + 3] = 255u;
+              } else {
+                px[idx + 0] = 16u; px[idx + 1] = 20u; px[idx + 2] = 30u; px[idx + 3] = 255u;
+              }
+            }
+          }
+        };
+        const std::vector<u8> hud_scene_prev = render_pattern(96.0f);
+        const std::vector<u8> hud_scene_curr = render_pattern(104.0f);
+        std::vector<u8> hud_prev = hud_scene_prev;
+        std::vector<u8> hud_curr = hud_scene_curr;
+        stamp_hud(hud_prev, false);
+        stamp_hud(hud_curr, true);
+
+        trt_tfx_fg_cb_fi_hud hud_rect_cb{};
+        hud_rect_cb.hud_enabled = 1u;
+        hud_rect_cb.hud_nearest = 0u;
+        hud_rect_cb.hud_rect_count = 1u;
+        hud_rect_cb.hud_rects[0][0] = 12;
+        hud_rect_cb.hud_rects[0][1] = 88;
+        hud_rect_cb.hud_rects[0][2] = 48;
+        hud_rect_cb.hud_rects[0][3] = 28;
+
+        std::vector<u8> gen_hud_curr, gen_hud_prev, gen_hud_premask, gen_hud_off, gen_p1_clean;
+        run_pair_ex(hud_prev, hud_curr, nullptr, nullptr, false, false, &hud_rect_cb, nullptr, gen_hud_curr);
+        hud_rect_cb.hud_nearest = 1u;
+        run_pair_ex(hud_prev, hud_curr, nullptr, nullptr, false, false, &hud_rect_cb, nullptr, gen_hud_prev);
+
+        trt_tfx_fg_cb_fi_hud hud_mask_cb{};
+        hud_mask_cb.hud_enabled = 1u;
+        hud_mask_cb.hud_nearest = 0u;
+        hud_mask_cb.hud_rect_count = 0u;
+        hud_mask_cb.hud_use_mask_tex = 1u;
+        run_pair_ex(hud_scene_prev, hud_curr, nullptr, nullptr, false, false, &hud_mask_cb, &hud_scene_curr, gen_hud_premask);
+
+        // HUD-off / depth-off parity vs clean Phase 1 call.
+        trt_tfx_fg_cb_fi_hud hud_disabled_cb{};
+        hud_disabled_cb.hud_enabled = 0u;
+        run_pair_ex(hud_prev, hud_curr, nullptr, nullptr, false, false, &hud_disabled_cb, nullptr, gen_hud_off);
+        run_pair(hud_prev, hud_curr, gen_p1_clean);
+
+        uint32_t hud_curr_diff_px = 0, hud_prev_diff_px = 0, hud_premask_diff_px = 0, off_vs_p1_diff_px = 0;
+        rect_rgb_mae(gen_hud_curr, hud_curr, 12u, 88u, 60u, 116u, &hud_curr_diff_px);
+        rect_rgb_mae(gen_hud_prev, hud_prev, 12u, 88u, 60u, 116u, &hud_prev_diff_px);
+        rect_rgb_mae(gen_hud_premask, hud_curr, 12u, 88u, 60u, 116u, &hud_premask_diff_px);
+        rect_rgb_mae(gen_hud_off, gen_p1_clean, 0u, 0u, W, H, &off_vs_p1_diff_px);
+
+        auto measure_centroid_range_x = [&](const std::vector<u8>& px, uint32_t y0, uint32_t y1) -> double {
+          double wsum = 0.0, xsum = 0.0;
+          for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = 40; x < 160; ++x) {
+              const size_t idx = ((size_t)y * W + x) * 4u;
+              const double r = px[idx + 0] / 255.0;
+              const double bg = 0.08 + 0.05 * (static_cast<double>(y) / static_cast<double>(H));
+              const double excess = r - bg - 0.10;
+              if (excess > 0.0) {
+                wsum += excess;
+                xsum += excess * static_cast<double>(x);
+              }
+            }
+          }
+          return wsum > 0.0 ? (xsum / wsum) : -1.0;
+        };
+        const double c_hud_prev = measure_centroid_range_x(hud_prev, 32u, 84u);
+        const double c_hud_curr = measure_centroid_range_x(hud_curr, 32u, 84u);
+        const double c_hud_scene = measure_centroid_range_x(gen_hud_curr, 32u, 84u);
+        const double mae_hud_scene = rect_rgb_mae(gen_hud_curr, mid_ref, 40u, 24u, 160u, 80u, nullptr);
+        const double mae_blend_scene = rect_rgb_mae(naive_blend, mid_ref, 40u, 24u, 160u, 80u, nullptr);
+        printf("  [HUD composite] curr_rect_diff_px=%u prev_rect_diff_px=%u premask_diff_px=%u off_vs_p1_diff_px=%u scene_c=%.3f (prev=%.3f curr=%.3f)\n",
+               hud_curr_diff_px, hud_prev_diff_px, hud_premask_diff_px, off_vs_p1_diff_px, c_hud_scene, c_hud_prev, c_hud_curr);
+        CHECK(hud_curr_diff_px == 0u,
+              "tfx_p2 (d): HUD rect on generated frame is byte-identical to curr_real (hud_nearest=0)");
+        CHECK(hud_prev_diff_px == 0u,
+              "tfx_p2 (d): HUD rect on generated frame is byte-identical to prev_real (hud_nearest=1)");
+        CHECK(hud_premask_diff_px == 0u,
+              "tfx_p2 (d): pre-HUD mask composite preserves HUD byte-identical to curr_real");
+        CHECK(c_hud_scene > c_hud_prev + 1.0 && c_hud_scene < c_hud_curr - 1.0 &&
+                  fabs((c_hud_scene - c_hud_prev) - (c_hud_curr - c_hud_prev) * 0.5) <= 1.25 &&
+                  mae_hud_scene < mae_blend_scene,
+              "tfx_p2 (d): moving scene region outside HUD still interpolates cleanly");
+        CHECK(off_vs_p1_diff_px == 0u,
+              "tfx_p2 (c): disable_depth/disable_hud produce byte-for-byte identical output to Phase 1");
+
+        // Test (e): Whole-frame camera pan (normal play speed) — Phase 2 camera vs Dispatch A flow-only.
+        auto render_pan_world = [&](float cam_x, float cam_y) -> std::vector<u8> {
+          std::vector<u8> px(img_bytes);
+          for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+              const float wx = static_cast<float>(x) + cam_x;
+              const float wy = static_cast<float>(y) + cam_y;
+              float r = 0.0f, g = 0.0f, b = 0.0f;
+              // Top sky gradient (smooth low-contrast region where block SAD falls back to 0)
+              const float hill_y = 44.0f + 10.0f * sinf(wx * 0.055f) + 5.0f * cosf(wx * 0.13f);
+              if (static_cast<float>(y) < hill_y) {
+                const float sky_t = static_cast<float>(y) / static_cast<float>(H);
+                r = 0.18f + 0.12f * sky_t;
+                g = 0.34f + 0.16f * sky_t;
+                b = 0.62f + 0.10f * sky_t;
+              } else {
+                // Multi-frequency painted run-and-gun ground + repeating fence posts + ink outlines
+                const float band = 0.5f + 0.5f * sinf(wx * 0.18f + wy * 0.10f);
+                const float fence = fmodf(wx + 4096.0f, 16.0f);
+                const bool post = (fence < 3.0f && wy > hill_y + 8.0f && wy < hill_y + 42.0f);
+                const bool ink = (fabsf(static_cast<float>(y) - hill_y) < 1.5f);
+                if (ink) {
+                  r = 0.08f; g = 0.08f; b = 0.10f;
+                } else if (post) {
+                  r = 0.85f; g = 0.72f; b = 0.35f;
+                } else {
+                  r = 0.16f + 0.22f * band + 0.08f * cosf(wx * 0.37f);
+                  g = 0.38f + 0.28f * band;
+                  b = 0.14f + 0.12f * sinf(wy * 0.28f);
+                }
+              }
+              const size_t idx = ((size_t)y * W + x) * 4u;
+              px[idx + 0] = static_cast<u8>(lroundf(fminf(1.0f, fmaxf(0.0f, r)) * 255.0f));
+              px[idx + 1] = static_cast<u8>(lroundf(fminf(1.0f, fmaxf(0.0f, g)) * 255.0f));
+              px[idx + 2] = static_cast<u8>(lroundf(fminf(1.0f, fmaxf(0.0f, b)) * 255.0f));
+              px[idx + 3] = 255u;
+            }
+          }
+          return px;
+        };
+
+        // Camera pans +12 px/frame horizontally (midpoint at +6 px).
+        const std::vector<u8> pan_prev = render_pan_world(0.0f, 0.0f);
+        const std::vector<u8> pan_curr = render_pan_world(12.0f, 0.0f);
+        const std::vector<u8> pan_mid_true = render_pan_world(6.0f, 0.0f);
+        std::vector<u8> pan_gen_flow_only, pan_gen_camera, pan_gen_cam_off;
+        trt_tfx_camera_result pan_cam_res{};
+        run_pair_ex(pan_prev, pan_curr, nullptr, nullptr, false, false, nullptr, nullptr, pan_gen_flow_only, false, nullptr);
+        run_pair_ex(pan_prev, pan_curr, nullptr, nullptr, false, false, nullptr, nullptr, pan_gen_camera, true, &pan_cam_res);
+        run_pair_ex(pan_prev, pan_curr, nullptr, nullptr, false, false, nullptr, nullptr, pan_gen_cam_off, false, nullptr);
+
+        auto measure_pan_ghost = [&](const std::vector<u8>& a, const std::vector<u8>& b,
+                                     uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                                     double* out_max_err, uint32_t* out_ghost_px) -> double {
+          double sum = 0.0, max_e = 0.0;
+          uint32_t ghost_px = 0;
+          const size_t cnt = (size_t)(x1 - x0) * (y1 - y0);
+          for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+              const size_t idx = ((size_t)y * W + x) * 4u;
+              double px_max = 0.0;
+              for (int c = 0; c < 3; ++c) {
+                const double d = fabs(static_cast<double>(a[idx + c]) - static_cast<double>(b[idx + c])) / 255.0;
+                sum += d;
+                if (d > px_max) px_max = d;
+              }
+              if (px_max > max_e) max_e = px_max;
+              if (px_max > 0.08) ++ghost_px;
+            }
+          }
+          if (out_max_err) *out_max_err = max_e;
+          if (out_ghost_px) *out_ghost_px = ghost_px;
+          return sum / static_cast<double>(cnt * 3u);
+        };
+
+        double pan_max_flow = 0.0, pan_max_cam = 0.0;
+        uint32_t pan_ghost_flow = 0, pan_ghost_cam = 0, pan_cam_off_diff_px = 0;
+        const double pan_mae_flow = measure_pan_ghost(pan_gen_flow_only, pan_mid_true, 0u, 0u, W, H, &pan_max_flow, &pan_ghost_flow);
+        const double pan_mae_cam = measure_pan_ghost(pan_gen_camera, pan_mid_true, 0u, 0u, W, H, &pan_max_cam, &pan_ghost_cam);
+        double int_max_flow = 0.0, int_max_cam = 0.0;
+        uint32_t int_ghost_flow = 0, int_ghost_cam = 0;
+        const double int_mae_flow = measure_pan_ghost(pan_gen_flow_only, pan_mid_true, 12u, 0u, W - 12u, H, &int_max_flow, &int_ghost_flow);
+        const double int_mae_cam = measure_pan_ghost(pan_gen_camera, pan_mid_true, 12u, 0u, W - 12u, H, &int_max_cam, &int_ghost_cam);
+        rect_rgb_mae(pan_gen_cam_off, pan_gen_flow_only, 0u, 0u, W, H, &pan_cam_off_diff_px);
+
+        printf("  [pan 12px full] flow_only_mae=%.4f (max=%.3f ghost_px=%u) camera_mae=%.4f (max=%.3f ghost_px=%u) mv=(%.2f,%.2f)\n",
+               pan_mae_flow, pan_max_flow, pan_ghost_flow, pan_mae_cam, pan_max_cam, pan_ghost_cam,
+               pan_cam_res.mv_px_x, pan_cam_res.mv_px_y);
+        printf("  [pan 12px interior] flow_only_mae=%.4f (max=%.3f ghost_px=%u) camera_mae=%.4f (max=%.3f ghost_px=%u) cam_off_diff_px=%u\n",
+               int_mae_flow, int_max_flow, int_ghost_flow, int_mae_cam, int_max_cam, int_ghost_cam, pan_cam_off_diff_px);
+
+        CHECK(pan_cam_res.active == 1u &&
+                  fabsf(pan_cam_res.mv_px_x - 12.0f) <= 1.0f &&
+                  fabsf(pan_cam_res.mv_px_y) <= 1.0f,
+              "tfx_p2 (e): bridge derives pan MV (+12, 0)px from real Lavapipe optical flow");
+        CHECK(pan_mae_cam <= 0.005 && pan_mae_cam < pan_mae_flow &&
+                  pan_ghost_cam <= pan_ghost_flow && pan_max_cam <= pan_max_flow,
+              "tfx_p2 (e): camera pan beats Dispatch A flow-only on full-frame MAE & ghosting");
+        CHECK(int_mae_cam <= 0.003 && int_ghost_cam == 0u && int_ghost_cam <= int_ghost_flow,
+              "tfx_p2 (e): pan interior produces clean midpoint with zero double-image ghost pixels");
+        CHECK(pan_cam_off_diff_px == 0u,
+              "tfx_p2 (e): camera-off produces byte-for-byte identical output to Dispatch A");
+
+        // Camera pan + static corner HUD -> HUD remains byte-identical while pan stays clean.
+        std::vector<u8> pan_hud_prev = pan_prev, pan_hud_curr = pan_curr;
+        stamp_hud(pan_hud_prev, false);
+        stamp_hud(pan_hud_curr, true);
+        std::vector<u8> pan_hud_gen;
+        trt_tfx_camera_result pan_hud_cam_res{};
+        hud_rect_cb.hud_nearest = 0u;
+        run_pair_ex(pan_hud_prev, pan_hud_curr, nullptr, nullptr, false, false, &hud_rect_cb, nullptr,
+                    pan_hud_gen, true, &pan_hud_cam_res);
+        uint32_t pan_hud_diff_px = 0;
+        rect_rgb_mae(pan_hud_gen, pan_hud_curr, 12u, 88u, 60u, 116u, &pan_hud_diff_px);
+        const double pan_hud_bg_mae = measure_pan_ghost(pan_hud_gen, pan_mid_true, 64u, 0u, W - 12u, H, nullptr, nullptr);
+        printf("  [pan + HUD] cam_active=%u mv=(%.2f,%.2f) hud_diff_px=%u bg_mae=%.4f\n",
+               pan_hud_cam_res.active, pan_hud_cam_res.mv_px_x, pan_hud_cam_res.mv_px_y,
+               pan_hud_diff_px, pan_hud_bg_mae);
+        CHECK(pan_hud_cam_res.active == 1u && pan_hud_diff_px == 0u && pan_hud_bg_mae <= 0.005,
+              "tfx_p2 (e): camera pan + HUD keeps HUD byte-identical while panning world cleanly");
+
+        // Static scene with camera_en=true -> falls back cleanly to per-pixel flow.
+        std::vector<u8> gen_static_cam;
+        trt_tfx_camera_result static_cam_res{};
+        run_pair_ex(static_f, static_f, nullptr, nullptr, false, false, nullptr, nullptr,
+                    gen_static_cam, true, &static_cam_res);
+        CHECK(static_cam_res.active == 0u && static_cam_res.fallback == 1u,
+              "tfx_p2 (e): static scene with camera enabled falls back cleanly to per-pixel flow");
 
         pfn_vkDestroyDescriptorPool(dev, dpool, nullptr);
         pfn_vkDestroyCommandPool(dev, cmd_pool, nullptr);

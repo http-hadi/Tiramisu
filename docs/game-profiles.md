@@ -82,7 +82,7 @@ os_build=19045
 
 Chosen from `data/game-needs.json` as the Phase 1 frame-generation prototype candidate:
 
-- **Status:** **PROVISIONAL** (headroom, displayed FPS, pacing jitter, added latency, and GPU ms are `CONSOLE-PENDING` until `:9127` / console deploy returns).
+- **Status:** **PROVISIONAL** (headroom, displayed FPS, pacing jitter, added latency, and GPU ms are `CONSOLE-PENDING` until the game is launched on the console by Ben on the TV; `:9127` is NOT required — portal deploy + log + screenshots).
 - **Why selected:**
   - **D3D11 + clean runtime:** Unity Mono (`PE32+ x64`), verified rendering on Xbox Series S in [cuphead-720p-02512](proof/xbox-series-s-2026-11-28-cuphead-720p-02512.json) at `1280x720`, `anticheat=none`, all dependencies (`corefonts`, `vcrun2019`) already serviced, zero host/guest fault pattern in recent telemetry.
   - **Simple scene:** 2D layered hand-drawn sprites with fixed-corner card HUDs — ideal for isolating flow-only motion artifacts (ghosting, disocclusion smear, HUD text smear, edge shimmer) in `docs/tfx-artifact-catalog.md`.
@@ -96,6 +96,8 @@ tfx_mode=fsr1
 tfx_internal_width=1280
 tfx_internal_height=720
 ```
+
+- **Phase 2 depth note (offline-proven, console-pending for this title):** the depth-disocclusion path is implemented and proven offline on a synthetic D3D11 scene (D24S8 depth DSV identified, disocclusion wake MAE 0.0000, reversed-Z == standard-Z). Whether Cuphead itself binds a usable scene depth view is `CONSOLE-PENDING` — if no depth view is bound the pipeline falls back to flow-only automatically (`depth_fallback_flow_only=1`, logged) and never pretends depth is working. HUD compositing is proven offline byte-identical (diff_px=0); Cuphead HUD detection precision on console is `CONSOLE-PENDING`.
 
 ## Contributing profiles
 

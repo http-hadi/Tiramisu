@@ -22,6 +22,10 @@
 extern "C" {
 #endif
 
+typedef struct trt_tfx_rect {
+  i32 x, y, width, height;
+} trt_tfx_rect;
+
 typedef struct trt_tfx_present_desc {
   u32 mode;            // trt_tfx_pass_kind
   u32 src_width, src_height;
@@ -36,6 +40,21 @@ typedef struct trt_tfx_present_desc {
   u32 sharpness;       // 0..100
   u32 requested_mode;  // trt_tfx_mode_kind
   u32 frame_gen_stage; // trt_tfx_fg_stage (0=Phase 0/off, 1=interpolate, 2=commit real)
+  // Phase 2 Dispatch A: depth disocclusion + HUD compositing metadata
+  void* depth_resource;  // ID3D11DepthStencilView* (if depth_is_dsv) or ID3D11Texture2D*
+  u32 depth_is_dsv;
+  u32 depth_width;
+  u32 depth_height;
+  u32 depth_format;      // DXGI_FORMAT of identified depth view
+  u32 depth_enabled;     // 1 = depth view identified and enabled, 0 = off/fallback
+  u32 depth_inverted;    // 1 = reversed-Z detected, 0 = standard-Z
+  u32 hud_enabled;       // 1 = HUD compositing enabled
+  u32 hud_nearest;       // 0 = curr_real, 1 = prev_real
+  u32 hud_rect_count;    // 0..8
+  trt_tfx_rect hud_rects[8];
+  u32 hud_pre_captured;  // 1 = capture_tfx_pre_hud captured pre-HUD scene
+  // Phase 2 Dispatch B: global camera motion gate
+  u32 camera_enabled;    // 1 = camera pan derivation/compensation enabled
 } trt_tfx_present_desc;
 
 typedef struct trt_tfx_stats {
@@ -54,6 +73,30 @@ typedef struct trt_tfx_stats {
   u32 frame_gen_enabled;
   u64 fg_generated_frames;
   u64 fg_real_frames;
+  // Phase 2 Dispatch A depth + HUD evidence
+  u32 depth_enabled;
+  u32 depth_identified;
+  u32 depth_fallback_flow_only;
+  u32 depth_format;
+  u32 depth_width;
+  u32 depth_height;
+  u32 depth_draws;
+  u32 depth_inverted;
+  char depth_binding[48];
+  u32 hud_enabled;
+  u32 hud_detected;
+  u32 hud_draws;
+  u32 hud_rect_count;
+  trt_tfx_rect hud_rects[8];
+  // Phase 2 Dispatch B camera motion evidence
+  u32 camera_enabled;
+  u32 camera_active;
+  u32 camera_fallback_per_pixel;
+  float camera_mv_x;
+  float camera_mv_y;
+  float camera_inlier_ratio;
+  u32 camera_samples;
+  char camera_reason[48];
 } trt_tfx_stats;
 
 typedef struct trt_tfx_settings {
@@ -63,7 +106,22 @@ typedef struct trt_tfx_settings {
   u32 internal_height;  // default 720
   int sharpness;        // 0..100 (default 80)
   int disable_frame_gen;
+  int disable_depth;
+  int disable_hud;
+  int disable_camera;
 } trt_tfx_settings;
+
+typedef struct trt_tfx_camera_result {
+  u32 active;            // 1 = reliable global camera MV applied, 0 = fallback to per-pixel flow
+  u32 fallback;          // 1 = fell back to per-pixel flow
+  float mv_px_x;         // dominant global MV in pixels (curr -> prev)
+  float mv_px_y;
+  float mv_uv_x;         // dominant global MV in normalized UV (curr -> prev)
+  float mv_uv_y;
+  float inlier_ratio;    // fraction of non-HUD blocks agreeing with dominant MV (0..1)
+  u32 block_count;       // non-HUD optical-flow blocks analyzed
+  char reason[48];       // "ok" | "disabled" | "scene-change" | "static" | "no-consensus" | "readback-unavailable"
+} trt_tfx_camera_result;
 
 // What the host provides (real COM pointers).
 typedef struct trt_gpu_hooks {
@@ -101,6 +159,9 @@ typedef struct trt_gpu_hooks {
   // hook. Returns 0 (S_OK) when handled; negative HRESULT falls back to
   // prepare_d3d11_present. Never invoked while TFX is disabled.
   int (TRT_GUEST_ABI *upscale_d3d11_present)(const trt_tfx_present_desc* desc);
+  // TFX Phase 2: optional pre-HUD scene snapshot hook triggered by context proxy
+  // right before the first late fullscreen-viewport alpha-blended UI quad draw.
+  void (TRT_GUEST_ABI *capture_tfx_pre_hud)(void);
 } trt_gpu_hooks;
 
 void trt_gpu_set_hooks(const trt_gpu_hooks* hooks);
@@ -152,6 +213,10 @@ void trt_gpu_get_tfx_config(trt_tfx_settings* out);
 int trt_gpu_tfx_is_enabled(void);
 void trt_gpu_set_tfx_allocated_bytes(u64 bytes);
 void trt_gpu_get_tfx_stats(trt_tfx_stats* stats);
+void trt_gpu_derive_tfx_camera_from_of(
+    const u32* of_packed, u32 of_w, u32 of_h, u32 img_w, u32 img_h,
+    u32 row_pitch_bytes, const trt_tfx_rect* hud_rects, u32 hud_rect_count,
+    int camera_disabled, int scene_changed, trt_tfx_camera_result* out);
 
 // Register d3d11.dll / dxgi.dll as BUILTIN with the bridge functions.
 int trt_bridge_register_d3d(void);

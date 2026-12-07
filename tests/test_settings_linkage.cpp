@@ -35,6 +35,9 @@ int trt_settings_tfx_mode_int(void);
 int trt_settings_tfx_internal_width_int(void);
 int trt_settings_tfx_internal_height_int(void);
 int trt_settings_tfx_sharpness_int(void);
+int trt_settings_tfx_disable_depth_int(void);
+int trt_settings_tfx_disable_hud_int(void);
+int trt_settings_tfx_disable_camera_int(void);
 int trt_settings_frame_rate_cap_int(void);
 int trt_settings_vsync_int(void);
 }
@@ -87,6 +90,12 @@ int main() {
         "trt_settings_tfx_internal_height_int is exported with C linkage");
   CHECK(&trt_settings_tfx_sharpness_int != nullptr,
         "trt_settings_tfx_sharpness_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_disable_depth_int != nullptr,
+        "trt_settings_tfx_disable_depth_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_disable_hud_int != nullptr,
+        "trt_settings_tfx_disable_hud_int is exported with C linkage");
+  CHECK(&trt_settings_tfx_disable_camera_int != nullptr,
+        "trt_settings_tfx_disable_camera_int is exported with C linkage");
   CHECK(&trt_settings_frame_rate_cap_int != nullptr,
         "trt_settings_frame_rate_cap_int is exported with C linkage");
   CHECK(&trt_settings_vsync_int != nullptr,
@@ -110,6 +119,9 @@ int main() {
   s.tfx_internal_width = 1600;
   s.tfx_internal_height = 900;
   s.tfx_sharpness = 65;
+  s.tfx_disable_depth = true;
+  s.tfx_disable_hud = true;
+  s.tfx_disable_camera = true;
   s.frame_rate_cap = 30;
   s.vsync = false;
   longan::settings_store(s, root);
@@ -140,6 +152,10 @@ int main() {
         "tfx_internal_width/height reach the D3D bridge");
   CHECK(trt_settings_tfx_sharpness_int() == 65,
         "tfx_sharpness=65 reaches the D3D bridge");
+  CHECK(trt_settings_tfx_disable_depth_int() == 1 &&
+            trt_settings_tfx_disable_hud_int() == 1 &&
+            trt_settings_tfx_disable_camera_int() == 1,
+        "tfx_disable_depth/hud/camera=true reach the D3D bridge");
   CHECK(trt_settings_frame_rate_cap_int() == 30 && trt_settings_vsync_int() == 0,
         "frame_rate_cap=30 and vsync=0 reach the D3D bridge");
 

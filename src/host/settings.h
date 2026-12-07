@@ -76,6 +76,9 @@ struct host_settings {
   int tfx_internal_width = 1280;       // internal render width (0=native, 1280=720p)
   int tfx_internal_height = 720;       // internal render height (0=native, 720=720p)
   int tfx_sharpness = 80;              // RCAS sharpness 0..100 (80 = 0.2 stops)
+  bool tfx_disable_depth = false;      // Phase 2 Dispatch A: force flow-only disocclusion
+  bool tfx_disable_hud = false;        // Phase 2 Dispatch A: disable HUD compositing
+  bool tfx_disable_camera = false;     // Phase 2 Dispatch B: disable global camera compensation
 
   // ---- mod support ----
   std::string mod_profile;             // active mod profile name (e.g. "default")
@@ -207,6 +210,9 @@ extern "C" int trt_settings_tfx_mode_int();
 extern "C" int trt_settings_tfx_internal_width_int();
 extern "C" int trt_settings_tfx_internal_height_int();
 extern "C" int trt_settings_tfx_sharpness_int();
+extern "C" int trt_settings_tfx_disable_depth_int();
+extern "C" int trt_settings_tfx_disable_hud_int();
+extern "C" int trt_settings_tfx_disable_camera_int();
 
 } // namespace longan
 

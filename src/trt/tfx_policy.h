@@ -12,9 +12,12 @@
 
 #include "trt.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #if defined(__clang__)
 #  pragma clang diagnostic push
@@ -54,6 +57,8 @@ enum trt_tfx_fg_stage {
   TRT_TFX_FG_STAGE_COMMIT_REAL = 2, // Phase 1 commit real frame to history + prepare luma + upscale
 };
 
+constexpr u32 TRT_TFX_MAX_HUD_RECTS = 8u;
+
 struct trt_tfx_config {
   bool enabled = false;
   int mode = TRT_TFX_MODE_AUTO;
@@ -63,6 +68,11 @@ struct trt_tfx_config {
   // Gate for Phase 1 FSR 3.1 optical-flow frame generation (on by default when
   // enabled == true; set disable_frame_gen = true to run Phase 0 spatial only).
   bool disable_frame_gen = false;
+  // Phase 2 Dispatch A/B gates (on by default when FG is active; set true to
+  // force flow-only, skip HUD compositing, or disable global camera compensation).
+  bool disable_depth = false;
+  bool disable_hud = false;
+  bool disable_camera = false;
 };
 
 struct trt_tfx_render_size {
@@ -101,7 +111,9 @@ struct trt_tfx_memory_budget {
   u64 fg_luma_pyramid_bytes = 0;    // 2 x R8_UINT luma pyramids (levels 0..N-1)
   u64 fg_optical_flow_bytes = 0;    // 2 x R32_UINT 8x8 OF pyramids + SCD histograms (18.5 KB)
   u64 fg_vector_field_bytes = 0;    // 2 x R32_UINT OF MV fields + 6-mip RGBA16F inpaint pyr
-  u64 fg_cbuffer_bytes = 0;         // cbOF (32) + cbOF_SPD (32) + cbFI (144) + cbFI_SPD (16)
+  u64 fg_cbuffer_bytes = 0;         // cbOF (32) + cbOF_SPD (32) + cbFI (192) + cbFI_SPD (16)
+  u64 fg_depth_bytes = 0;           // Phase 2: prev_depth + curr_depth_copy (if depth enabled)
+  u64 fg_hud_bytes = 0;             // Phase 2: hud_mask/pre_hud + cbFI_HUD (if HUD enabled)
   u64 fg_total_bytes = 0;           // sum of fg_* generator buffers
   u64 total_bytes = 0;
 };
@@ -246,6 +258,84 @@ static inline trt_tfx_pass_plan trt_tfx_select_pass(
   return plan;
 }
 
+static inline bool trt_tfx_is_depth_format(u32 dxgi_fmt) {
+  switch (dxgi_fmt) {
+    case 19u:  // DXGI_FORMAT_R32G8X24_TYPELESS
+    case 20u:  // DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+    case 21u:  // DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+    case 39u:  // DXGI_FORMAT_R32_TYPELESS
+    case 40u:  // DXGI_FORMAT_D32_FLOAT
+    case 44u:  // DXGI_FORMAT_R24G8_TYPELESS
+    case 45u:  // DXGI_FORMAT_D24_UNORM_S8_UINT
+    case 46u:  // DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+    case 54u:  // DXGI_FORMAT_R16_TYPELESS
+    case 55u:  // DXGI_FORMAT_D16_UNORM
+      return true;
+    default:
+      return false;
+  }
+}
+
+static inline bool trt_tfx_depth_is_typeless(u32 dxgi_fmt) {
+  return dxgi_fmt == 19u || dxgi_fmt == 39u || dxgi_fmt == 44u || dxgi_fmt == 54u;
+}
+
+static inline const char* trt_tfx_depth_format_name(u32 dxgi_fmt) {
+  switch (dxgi_fmt) {
+    case 19u: return "R32G8X24_TYPELESS";
+    case 20u: return "D32_FLOAT_S8X24_UINT";
+    case 21u: return "R32_FLOAT_X8X24_TYPELESS";
+    case 39u: return "R32_TYPELESS";
+    case 40u: return "D32_FLOAT";
+    case 41u: return "R32_FLOAT";
+    case 44u: return "R24G8_TYPELESS";
+    case 45u: return "D24_UNORM_S8_UINT";
+    case 46u: return "R24_UNORM_X8_TYPELESS";
+    case 54u: return "R16_TYPELESS";
+    case 55u: return "D16_UNORM";
+    case 56u: return "R16_UNORM";
+    case 0u: return "UNKNOWN";
+    default: return "OTHER";
+  }
+}
+
+static inline bool trt_tfx_depth_copy_and_srv_formats(u32 dxgi_fmt,
+                                                      u32* out_tex_fmt,
+                                                      u32* out_srv_fmt) {
+  u32 tex = 0u, srv = 0u;
+  switch (dxgi_fmt) {
+    case 19u:
+    case 20u:
+    case 21u:
+      tex = 19u;  // DXGI_FORMAT_R32G8X24_TYPELESS
+      srv = 21u;  // DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+      break;
+    case 39u:
+    case 40u:
+    case 41u:
+      tex = 39u;  // DXGI_FORMAT_R32_TYPELESS
+      srv = 41u;  // DXGI_FORMAT_R32_FLOAT
+      break;
+    case 44u:
+    case 45u:
+    case 46u:
+      tex = 44u;  // DXGI_FORMAT_R24G8_TYPELESS
+      srv = 46u;  // DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+      break;
+    case 54u:
+    case 55u:
+    case 56u:
+      tex = 54u;  // DXGI_FORMAT_R16_TYPELESS
+      srv = 56u;  // DXGI_FORMAT_R16_UNORM
+      break;
+    default:
+      return false;
+  }
+  if (out_tex_fmt) *out_tex_fmt = tex;
+  if (out_srv_fmt) *out_srv_fmt = srv;
+  return true;
+}
+
 // Number of optical flow pyramid levels (1..7) where coarsest luma level stays >= 8x8.
 static inline bool trt_tfx_fg_active(const trt_tfx_config& cfg) {
   return cfg.enabled && !cfg.disable_frame_gen;
@@ -314,7 +404,8 @@ struct trt_tfx_fg_cb_fi {
   i32 num_instances;
   i32 interpolation_rect_base[2];
   i32 interpolation_rect_size[2];
-  float debug_bar_color[3];
+  float camera_mv[2];   // full-frame curr -> prev global camera MV in UV space
+  u32 camera_enabled;   // 1 = global camera motion active, 0 = per-pixel flow only
   u32 back_buffer_transfer_function;
   float min_max_luminance[2];
   float tan_half_fov;
@@ -322,9 +413,22 @@ struct trt_tfx_fg_cb_fi {
   float jitter[2];
   float motion_vector_scale[2];
   u32 output_srgb_encode;
-  u32 pad[3];
+  u32 depth_enabled;
+  u32 depth_inverted;
+  u32 hud_enabled;
 };
 static_assert(sizeof(trt_tfx_fg_cb_fi) == 192, "cbFI must be 192 bytes");
+static_assert(offsetof(trt_tfx_fg_cb_fi, camera_mv) == 128, "cbFI camera_mv offset");
+static_assert(offsetof(trt_tfx_fg_cb_fi, camera_enabled) == 136, "cbFI camera_enabled offset");
+
+struct trt_tfx_fg_cb_fi_hud {
+  u32 hud_enabled;
+  u32 hud_nearest;      // 0 = curr_real, 1 = prev_real
+  u32 hud_rect_count;   // 0..8
+  u32 hud_use_mask_tex; // 0 = rects only, 1 = also sample r_hud_mask (t10)
+  i32 hud_rects[8][4];  // {x, y, w, h}
+};
+static_assert(sizeof(trt_tfx_fg_cb_fi_hud) == 144, "cbFI_HUD must be 144 bytes");
 
 struct trt_tfx_fg_cb_fi_spd {
   u32 mips;
@@ -336,7 +440,10 @@ static_assert(sizeof(trt_tfx_fg_cb_fi_spd) == 16, "cbInpaintingPyramid must be 1
 
 static inline trt_tfx_fg_cb_fi trt_tfx_fg_fill_cb_fi(
     u32 w, u32 h, u32 frame_index_since_reset, bool reset,
-    u32 transfer_function, bool output_srgb_encode) {
+    u32 transfer_function, bool output_srgb_encode,
+    bool depth_enabled = false, bool depth_inverted = false,
+    bool hud_enabled = false, bool camera_enabled = false,
+    float camera_mv_uv_x = 0.0f, float camera_mv_uv_y = 0.0f) {
   trt_tfx_fg_cb_fi cb{};
   const i32 iw = static_cast<i32>(w);
   const i32 ih = static_cast<i32>(h);
@@ -371,7 +478,167 @@ static inline trt_tfx_fg_cb_fi trt_tfx_fg_fill_cb_fi(
   cb.motion_vector_scale[0] = 1.0f;
   cb.motion_vector_scale[1] = 1.0f;
   cb.output_srgb_encode = output_srgb_encode ? 1u : 0u;
+  cb.depth_enabled = depth_enabled ? 1u : 0u;
+  cb.depth_inverted = depth_inverted ? 1u : 0u;
+  cb.hud_enabled = hud_enabled ? 1u : 0u;
+  cb.camera_mv[0] = camera_enabled ? camera_mv_uv_x : 0.0f;
+  cb.camera_mv[1] = camera_enabled ? camera_mv_uv_y : 0.0f;
+  cb.camera_enabled = camera_enabled ? 1u : 0u;
   return cb;
+}
+
+struct trt_tfx_camera_rect {
+  i32 x, y, width, height;
+};
+
+struct trt_tfx_camera_estimate {
+  bool reliable = false;
+  float mv_px_x = 0.0f;
+  float mv_px_y = 0.0f;
+  float mv_uv_x = 0.0f;
+  float mv_uv_y = 0.0f;
+  float inlier_ratio = 0.0f;
+  float nonzero_inlier_ratio = 0.0f;
+  u32 total_blocks = 0;
+  u32 nonzero_blocks = 0;
+  u32 inlier_blocks = 0;
+  const char* reason = "uninitialized";
+};
+
+// Estimate dominant global camera motion (curr -> prev, pixels and normalized UV)
+// from level-0 packed int16x2 optical-flow blocks (of_w x of_h). Returns
+// reliable=false with an explicit reason whenever no clear translational
+// consensus exists so the generator falls back honestly to per-pixel flow.
+static inline trt_tfx_camera_estimate trt_tfx_estimate_camera_motion(
+    const u32* of_packed, u32 of_w, u32 of_h, u32 img_w, u32 img_h,
+    u32 row_pitch_bytes = 0u, const trt_tfx_camera_rect* hud_rects = nullptr,
+    u32 hud_rect_count = 0u, bool scene_changed = false) {
+  trt_tfx_camera_estimate out{};
+  if (scene_changed) {
+    out.reason = "scene-change";
+    return out;
+  }
+  if (!of_packed || of_w == 0u || of_h == 0u || img_w == 0u || img_h == 0u) {
+    out.reason = "insufficient-blocks";
+    return out;
+  }
+  const u32 min_pitch = of_w * 4u;
+  const u32 pitch = (row_pitch_bytes >= min_pitch) ? row_pitch_bytes : min_pitch;
+  const i32 max_dx = static_cast<i32>(img_w / 2u);
+  const i32 max_dy = static_cast<i32>(img_h / 2u);
+
+  std::vector<u32> nonzero;
+  nonzero.reserve(static_cast<size_t>(of_w) * static_cast<size_t>(of_h));
+  const u8* base = reinterpret_cast<const u8*>(of_packed);
+  for (u32 by = 0u; by < of_h; ++by) {
+    const u32* row = reinterpret_cast<const u32*>(base + static_cast<size_t>(by) * pitch);
+    const i32 py = static_cast<i32>(by * 8u + 4u);
+    for (u32 bx = 0u; bx < of_w; ++bx) {
+      if (hud_rects && hud_rect_count > 0u) {
+        const i32 px = static_cast<i32>(bx * 8u + 4u);
+        bool in_hud = false;
+        for (u32 r = 0u; r < hud_rect_count; ++r) {
+          const auto& hr = hud_rects[r];
+          if (px >= hr.x && py >= hr.y &&
+              px < hr.x + hr.width && py < hr.y + hr.height) {
+            in_hud = true;
+            break;
+          }
+        }
+        if (in_hud) continue;
+      }
+      ++out.total_blocks;
+      const u32 p = row[bx];
+      const i32 vx = static_cast<i16>(static_cast<u16>(p & 0xFFFFu));
+      const i32 vy = static_cast<i16>(static_cast<u16>((p >> 16) & 0xFFFFu));
+      if (vx == 0 && vy == 0) continue;
+      if (vx < -max_dx || vx > max_dx || vy < -max_dy || vy > max_dy) continue;
+      ++out.nonzero_blocks;
+      nonzero.push_back((static_cast<u32>(static_cast<u16>(static_cast<i16>(vx))) << 16) |
+                        static_cast<u32>(static_cast<u16>(static_cast<i16>(vy))));
+    }
+  }
+
+  if (out.total_blocks < 8u) {
+    out.reason = "insufficient-blocks";
+    return out;
+  }
+  if (out.nonzero_blocks == 0u || out.nonzero_blocks * 100u < out.total_blocks * 20u) {
+    out.reason = "static";
+    return out;
+  }
+
+  std::sort(nonzero.begin(), nonzero.end());
+  struct mv_bin {
+    i32 x;
+    i32 y;
+    u32 count;
+  };
+  std::vector<mv_bin> bins;
+  bins.reserve(64u);
+  for (size_t i = 0; i < nonzero.size();) {
+    const u32 key = nonzero[i];
+    size_t j = i + 1u;
+    while (j < nonzero.size() && nonzero[j] == key) ++j;
+    const i32 bx = static_cast<i16>(static_cast<u16>((key >> 16) & 0xFFFFu));
+    const i32 by = static_cast<i16>(static_cast<u16>(key & 0xFFFFu));
+    bins.push_back({bx, by, static_cast<u32>(j - i)});
+    i = j;
+  }
+  std::sort(bins.begin(), bins.end(), [](const mv_bin& a, const mv_bin& b) {
+    return a.count > b.count;
+  });
+
+  const size_t cand_limit = bins.size() < 32u ? bins.size() : 32u;
+  u32 best_inliers = 0u;
+  i64 best_sum_x = 0;
+  i64 best_sum_y = 0;
+  for (size_t c = 0; c < cand_limit; ++c) {
+    const i32 cx = bins[c].x;
+    const i32 cy = bins[c].y;
+    u32 inliers = 0u;
+    i64 sx = 0;
+    i64 sy = 0;
+    for (const auto& b : bins) {
+      if (b.x >= cx - 1 && b.x <= cx + 1 && b.y >= cy - 1 && b.y <= cy + 1) {
+        inliers += b.count;
+        sx += static_cast<i64>(b.x) * static_cast<i64>(b.count);
+        sy += static_cast<i64>(b.y) * static_cast<i64>(b.count);
+      }
+    }
+    if (inliers > best_inliers) {
+      best_inliers = inliers;
+      best_sum_x = sx;
+      best_sum_y = sy;
+    }
+  }
+
+  out.inlier_blocks = best_inliers;
+  out.inlier_ratio = static_cast<float>(best_inliers) / static_cast<float>(out.total_blocks);
+  out.nonzero_inlier_ratio =
+      static_cast<float>(best_inliers) / static_cast<float>(out.nonzero_blocks);
+
+  if (best_inliers == 0u ||
+      best_inliers * 100u < out.total_blocks * 20u ||
+      best_inliers * 100u < out.nonzero_blocks * 55u) {
+    out.reason = "no-consensus";
+    return out;
+  }
+
+  const float mean_x = static_cast<float>(best_sum_x) / static_cast<float>(best_inliers);
+  const float mean_y = static_cast<float>(best_sum_y) / static_cast<float>(best_inliers);
+  if (std::sqrt(mean_x * mean_x + mean_y * mean_y) < 0.75f) {
+    out.reason = "sub-threshold";
+    return out;
+  }
+
+  out.reliable = true;
+  out.mv_px_x = mean_x;
+  out.mv_px_y = mean_y;
+  out.mv_uv_x = mean_x / static_cast<float>(img_w);
+  out.mv_uv_y = mean_y / static_cast<float>(img_h);
+  out.reason = "ok";
+  return out;
 }
 
 // Compute exact byte budget for TFX buffers (4 Bpp UNORM/sRGB, 8 Bpp FP16).
@@ -380,7 +647,8 @@ static inline trt_tfx_fg_cb_fi trt_tfx_fg_fill_cb_fi(
 static inline trt_tfx_memory_budget trt_tfx_estimate_memory(
     int pass, u32 src_w, u32 src_h, u32 dst_w, u32 dst_h,
     u32 bytes_per_pixel, bool guest_has_srv, u32 sample_count,
-    bool frame_gen_enabled = false) {
+    bool frame_gen_enabled = false, bool depth_enabled = false,
+    bool hud_enabled = false) {
   trt_tfx_memory_budget m{};
   if (pass == TRT_TFX_PASS_NONE || !bytes_per_pixel) return m;
   const u64 bpp = static_cast<u64>(bytes_per_pixel);
@@ -434,9 +702,15 @@ static inline trt_tfx_memory_budget trt_tfx_estimate_memory(
     }
     m.fg_vector_field_bytes = mv_field_bytes + inpaint_pyr_bytes;
     m.fg_cbuffer_bytes = 272u;  // 32 + 32 + 192 + 16
+    if (depth_enabled) {
+      m.fg_depth_bytes = 2ull * src_w * src_h * 4ull;  // prev_depth + curr_depth copy
+    }
+    if (hud_enabled) {
+      m.fg_hud_bytes = static_cast<u64>(src_w) * src_h + sizeof(trt_tfx_fg_cb_fi_hud);
+    }
     m.fg_total_bytes = m.fg_history_frames_bytes + m.fg_luma_pyramid_bytes +
                        m.fg_optical_flow_bytes + m.fg_vector_field_bytes +
-                       m.fg_cbuffer_bytes;
+                       m.fg_cbuffer_bytes + m.fg_depth_bytes + m.fg_hud_bytes;
   }
   m.total_bytes = m.guest_backbuffer_bytes + m.guest_resolve_bytes +
                   m.easu_intermediate_bytes + m.rcas_src_copy_bytes +
