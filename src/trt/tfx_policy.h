@@ -383,28 +383,30 @@ static inline const char* trt_tfx_fg_depth_mode_name(int mode) {
   }
 }
 
-// ---- Phase 3: Adaptive Frame-Generation Governor & Hysteresis Rules ------
+// ---- Phase 3/4: Adaptive Frame-Generation Governor & Hysteresis Rules ----
 // Rule summary (recorded here so host, bridge, and tests share one source of truth):
 //   1. Disable triggers (never stutter to keep generating):
 //      - Already at 60 FPS: un-capped or >=60 cap with sync<=1 and guest_frame_ms <= 20.0ms
 //        for >= 3 consecutive frames -> disable ("already-60fps").
 //      - Critical headroom loss: headroom_ms < 3.0ms -> immediate 1-frame disable ("headroom-low").
 //      - Sustained low headroom: headroom_ms < 6.0ms for >= 2 consecutive frames -> disable ("headroom-low").
-//      - FG shader over-budget: fg_cost_ms > 5.0ms for >= 2 consecutive frames -> disable ("fg-overbudget").
-//      - 30fps-locked frame overrun: guest_frame_ms > 38.5ms for >= 2 consecutive frames -> disable ("frame-overrun").
+//      - FG+FSR1 shader over-budget: fg_cost_ms > 4.0ms for >= 2 consecutive frames -> disable ("fg-overbudget")
+//        (matches the <= 4.0ms total FG + FSR 1 Series S bar).
+//      - 30fps-locked frame overrun: guest_frame_ms > 35.5ms for >= 2 consecutive frames -> disable ("frame-overrun")
+//        (catches > ~2ms pacing overruns on 33.33ms 30fps targets before visible judder).
 //   2. Re-enable rule (anti-flap hysteresis):
 //      - Minimum cooldown window after any adaptive disable: 3000 ms (3.0 s).
 //      - Strictly higher re-enable headroom threshold: >= 9.0 ms (+3.0 ms hysteresis band
-//        above the 6.0 ms disable threshold) AND fg_cost_ms <= 4.0 ms AND not already-60fps.
+//        above the 6.0 ms disable threshold) AND fg_cost_ms <= 3.2 ms AND not already-60fps.
 //      - Sustained healthy streak: must observe >= 15 consecutive healthy frames AFTER/THROUGH
 //        the cooldown without any dip; any unhealthy frame resets the healthy streak to 0.
 //        Oscillating headroom therefore cannot toggle FG more than once per cooldown window.
 constexpr float TRT_TFX_ADAPTIVE_MIN_HEADROOM_MS = 6.0f;
 constexpr float TRT_TFX_ADAPTIVE_REENABLE_HEADROOM_MS = 9.0f;
 constexpr float TRT_TFX_ADAPTIVE_CRITICAL_HEADROOM_MS = 3.0f;
-constexpr float TRT_TFX_ADAPTIVE_MAX_FG_COST_MS = 5.0f;
-constexpr float TRT_TFX_ADAPTIVE_REENABLE_FG_COST_MS = 4.0f;
-constexpr float TRT_TFX_ADAPTIVE_OVERRUN_MS = 38.5f;
+constexpr float TRT_TFX_ADAPTIVE_MAX_FG_COST_MS = 4.0f;
+constexpr float TRT_TFX_ADAPTIVE_REENABLE_FG_COST_MS = 3.2f;
+constexpr float TRT_TFX_ADAPTIVE_OVERRUN_MS = 35.5f;
 constexpr float TRT_TFX_ADAPTIVE_ALREADY_60_MS = 20.0f;
 constexpr float TRT_TFX_ADAPTIVE_REENABLE_MIN_GUEST_MS = 25.0f;
 constexpr u32 TRT_TFX_ADAPTIVE_DROP_STREAK = 2u;
@@ -544,8 +546,9 @@ static inline bool trt_tfx_adaptive_update(trt_tfx_adaptive_state* st,
   return false;
 }
 
-// ---- Phase 3: Frame Pacing Engine (sub-2ms jitter) -------------------------
+// ---- Phase 3/4: Frame Pacing Engine (sub-2ms jitter) -----------------------
 constexpr i64 TRT_TFX_PACER_SPIN_MARGIN_NS = 2'000'000LL;
+constexpr i64 TRT_TFX_PACER_GRID_TOLERANCE_NS = 1'800'000LL;
 constexpr i64 TRT_TFX_PACER_30FPS_NS = 33'333'333LL;
 constexpr i64 TRT_TFX_PACER_60FPS_NS = 16'666'667LL;
 
@@ -602,7 +605,12 @@ static inline i64 trt_tfx_pacer_resolve_real_period_ns(
       if (diff30 <= 3'000'000LL) return TRT_TFX_PACER_30FPS_NS;
       return s <= 50'000'000LL ? s : 50'000'000LL;
     }
-    return TRT_TFX_PACER_30FPS_NS;
+    // Do not artificially throttle uncapped/60Hz-sync titles to 30fps during startup
+    // probing before observing an actual <60fps cadence (prevents masking already-60fps).
+    if (cap > 0 && !(sync >= 1u && vsync && cap >= 60)) {
+      return 1'000'000'000LL / cap;
+    }
+    return 0;
   }
   if (cap > 0 && !(sync >= 1u && vsync && cap >= 60)) {
     return 1'000'000'000LL / cap;
@@ -667,7 +675,16 @@ static inline trt_tfx_pacer_plan trt_tfx_pacer_plan_frame(
   } else {
     const i64 min_next = (st->last_display_ns > 0) ? (st->last_display_ns + half_ns) : now_ns;
     plan.gen_target_ns = now_ns >= min_next ? now_ns : min_next;
-    plan.real_target_ns = plan.gen_target_ns + half_ns;
+    const i64 grid_gen = st->anchor_ns + half_ns;
+    const i64 grid_real = st->anchor_ns + full_ns;
+    // Preserve VSync grid phase on small (<= 1.8ms) midpoint overshoots while
+    // keeping both real->gen and gen->real intervals within the < 2.0ms bar.
+    if (plan.gen_target_ns <= grid_gen + TRT_TFX_PACER_GRID_TOLERANCE_NS &&
+        grid_real >= plan.gen_target_ns + half_ns - TRT_TFX_PACER_GRID_TOLERANCE_NS) {
+      plan.real_target_ns = grid_real;
+    } else {
+      plan.real_target_ns = plan.gen_target_ns + half_ns;
+    }
   }
   st->anchor_ns = plan.real_target_ns;
   st->initialized = true;

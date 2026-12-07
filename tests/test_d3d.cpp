@@ -3112,6 +3112,190 @@ int main(int argc, char** argv) {
               "tfx_p3 (d): opted-out game (Celeste) & default-off match pre-TFX path, timing & bytes identically");
       }
 
+      // ---- Phase 4: Polish & Measurement-Backed Tuning Checks ---------------
+      printf("\nTFX Phase 4 (tuning: VSync grid drift, 60fps probe, tightened BAR thresholds, GPU headroom reporting):\n");
+      {
+        // 4a. Pacer late-midpoint grid alignment: 18.0ms (+1.33ms past half_ns) spikes keep
+        //     jitter < 2.0ms and produce 0.000ms cumulative VSync grid drift (vs +6.67ms unaligned).
+        trt_tfx_pacer_state grid_pacer{};
+        trt_tfx_pacer_reset(&grid_pacer);
+        i64 t_ns = 1'000'000'000LL;
+        const i64 t0_ns = t_ns;
+        for (int f = 0; f < 10; ++f) {
+          trt_tfx_pacer_observe_guest_entry(&grid_pacer, t_ns);
+          const trt_tfx_pacer_plan pl = trt_tfx_pacer_plan_frame(
+              &grid_pacer, t_ns, 30, 2u, true, true, f > 0);
+          if (f > 0 && pl.gen_target_ns > 0) {
+            trt_tfx_pacer_record_display(&grid_pacer, pl.gen_target_ns);
+          }
+          trt_tfx_pacer_record_display(&grid_pacer, pl.real_target_ns);
+          // Inject 18.0ms (+1.333ms past 16.667ms half_ns) spikes on odd frames, 8ms on even.
+          const i64 render_ns = (f % 2 == 0) ? 18'000'000LL : 8'000'000LL;
+          t_ns = pl.real_target_ns + render_ns;
+        }
+        const i64 expected_end_ns = t0_ns + 9LL * TRT_TFX_PACER_30FPS_NS;
+        const double grid_drift_ms =
+            fabs(static_cast<double>(grid_pacer.anchor_ns - expected_end_ns)) / 1e6;
+        printf("  [p4 pacer grid alignment] samples=%llu max_jitter_ms=%.4f cumulative_grid_drift_ms=%.4f\n",
+               (unsigned long long)grid_pacer.display_samples, grid_pacer.max_jitter_ms, grid_drift_ms);
+        CHECK(grid_pacer.max_jitter_ms < 2.0 && grid_drift_ms < 0.001,
+              "tfx_p4 (a): <=1.8ms midpoint overshoots hold <2ms jitter with 0.000ms cumulative VSync grid drift");
+
+        // 4b. Uncapped 60fps-native probe: cap=0, sync=1 at 16.67ms must NOT throttle to 30fps,
+        //     must generate 0 bogus frames, and must disable via already-60fps at frame 3;
+        //     whereas internally 30fps-locked (33.33ms) cap=0, sync=1 engages 30->60 FG cleanly.
+        trt_tfx_pacer_state p60{};
+        trt_tfx_pacer_reset(&p60);
+        trt_tfx_adaptive_state a60{};
+        trt_tfx_adaptive_reset(&a60, TRT_TFX_ADAPTIVE_COOLDOWN_NS);
+        i64 now60 = 1'000'000'000LL;
+        int gen60 = 0;
+        for (int f = 0; f < 6; ++f) {
+          const i64 prev_e = p60.last_guest_entry_ns;
+          trt_tfx_pacer_observe_guest_entry(&p60, now60);
+          const float dt_ms = (prev_e > 0) ? static_cast<float>(now60 - prev_e) / 1e6f : 0.0f;
+          trt_tfx_adaptive_input ad{};
+          ad.now_ns = now60;
+          ad.guest_frame_ms = dt_ms;
+          ad.frame_rate_cap = 0;
+          ad.present_sync = 1u;
+          const bool ok = trt_tfx_adaptive_update(&a60, ad);
+          const trt_tfx_pacer_plan pl =
+              trt_tfx_pacer_plan_frame(&p60, now60, 0, 1u, true, ok, f > 0);
+          if (ok && f > 0 && pl.active) ++gen60;
+          now60 += TRT_TFX_PACER_60FPS_NS;
+        }
+        trt_tfx_pacer_state p30{};
+        trt_tfx_pacer_reset(&p30);
+        trt_tfx_adaptive_state a30{};
+        trt_tfx_adaptive_reset(&a30, TRT_TFX_ADAPTIVE_COOLDOWN_NS);
+        i64 now30 = 1'000'000'000LL;
+        int gen30 = 0;
+        for (int f = 0; f < 4; ++f) {
+          const i64 prev_e = p30.last_guest_entry_ns;
+          trt_tfx_pacer_observe_guest_entry(&p30, now30);
+          const float dt_ms = (prev_e > 0) ? static_cast<float>(now30 - prev_e) / 1e6f : 0.0f;
+          trt_tfx_adaptive_input ad{};
+          ad.now_ns = now30;
+          ad.guest_frame_ms = dt_ms;
+          ad.frame_rate_cap = 0;
+          ad.present_sync = 1u;
+          const bool ok = trt_tfx_adaptive_update(&a30, ad);
+          const trt_tfx_pacer_plan pl =
+              trt_tfx_pacer_plan_frame(&p30, now30, 0, 1u, true, ok, f > 0);
+          if (ok && f > 0 && pl.active) ++gen30;
+          now30 += TRT_TFX_PACER_30FPS_NS;
+        }
+        printf("  [p4 60fps-vs-internal30 probe] native60_disabled=%d(%s,gen=%d) internal30_disabled=%d(gen=%d)\n",
+               a60.disabled ? 1 : 0, a60.reason, gen60, a30.disabled ? 1 : 0, gen30);
+        CHECK(a60.disabled && strcmp(a60.reason, "already-60fps") == 0 && gen60 == 0 &&
+                  !a30.disabled && gen30 == 3,
+              "tfx_p4 (b): cap=0/sync=1 never throttles 60fps games to 30fps while engaging internally 30fps-locked games");
+
+        // 4c. Tightened BAR thresholds: fg+fsr1 > 4.0ms (4.3ms) disables ("fg-overbudget") and
+        //     holds hysteresis at 3.7ms until <= 3.2ms; guest overrun > 35.5ms (36.5ms) disables ("frame-overrun").
+        trt_tfx_adaptive_state fg_bar{};
+        trt_tfx_adaptive_reset(&fg_bar, TRT_TFX_ADAPTIVE_COOLDOWN_NS);
+        for (int f = 0; f < 3; ++f) {
+          trt_tfx_adaptive_input in{};
+          in.now_ns = static_cast<i64>(f) * TRT_TFX_PACER_30FPS_NS;
+          in.guest_frame_ms = 33.333f;
+          in.fg_cost_ms = 4.3f;
+          in.has_headroom = true;
+          in.headroom_ms = 10.0f;
+          in.frame_rate_cap = 30;
+          in.present_sync = 2u;
+          trt_tfx_adaptive_update(&fg_bar, in);
+        }
+        const bool fg_dis_43 = fg_bar.disabled && strcmp(fg_bar.reason, "fg-overbudget") == 0;
+        const char* fg_trip_reason = fg_bar.reason ? fg_bar.reason : "";
+        bool saw_fg_rec = false;
+        for (int f = 0; f < 130; ++f) {
+          trt_tfx_adaptive_input in{};
+          in.now_ns = 3'500'000'000LL + static_cast<i64>(f) * TRT_TFX_PACER_30FPS_NS;
+          in.guest_frame_ms = 33.333f;
+          in.fg_cost_ms = (f < 105) ? 3.7f : 3.0f;  // 3.7ms held out by <=3.2ms hysteresis; 3.0ms recovers
+          in.has_headroom = true;
+          in.headroom_ms = 12.0f;
+          in.frame_rate_cap = 30;
+          in.present_sync = 2u;
+          trt_tfx_adaptive_update(&fg_bar, in);
+          if (!fg_bar.disabled && fg_bar.reenable_count >= 1u &&
+              strcmp(fg_bar.reason, "recovered") == 0) {
+            saw_fg_rec = true;
+          }
+          if (f == 104) {
+            CHECK(fg_bar.disabled, "tfx_p4 (c): 3.7ms FG+FSR1 stays held disabled by <=3.2ms hysteresis");
+          }
+        }
+        trt_tfx_adaptive_state ov_bar{};
+        trt_tfx_adaptive_reset(&ov_bar, TRT_TFX_ADAPTIVE_COOLDOWN_NS);
+        for (int f = 0; f < 3; ++f) {
+          trt_tfx_adaptive_input in{};
+          in.now_ns = static_cast<i64>(f) * TRT_TFX_PACER_30FPS_NS;
+          in.guest_frame_ms = 36.5f;  // > 35.5ms bar (was unchecked below 38.5ms)
+          in.fg_cost_ms = 2.5f;
+          in.frame_rate_cap = 30;
+          in.present_sync = 2u;
+          trt_tfx_adaptive_update(&ov_bar, in);
+        }
+        printf("  [p4 tightened BAR] fg4.3_dis=%d(%s) fg3.0_rec=%d(%s,saw=%d) ov36.5_dis=%d(%s)\n",
+               fg_dis_43 ? 1 : 0, fg_trip_reason, !fg_bar.disabled ? 1 : 0, fg_bar.reason,
+               saw_fg_rec ? 1 : 0, ov_bar.disabled ? 1 : 0, ov_bar.reason);
+        CHECK(fg_dis_43 && saw_fg_rec && !fg_bar.disabled &&
+                  (strcmp(fg_bar.reason, "recovered") == 0 || strcmp(fg_bar.reason, "ok") == 0) &&
+                  ov_bar.disabled && strcmp(ov_bar.reason, "frame-overrun") == 0,
+              "tfx_p4 (c): enforces <=4.0ms FG+FSR1 (3.2ms hysteresis) and >35.5ms 30fps overrun");
+
+        // 4d. Real non-forced GPU timing path (trt_gpu_report_tfx_timing): guest_gpu_ms=28.5ms
+        //     on 33.33ms budget -> headroom=4.83ms < 6.0ms -> headroom-low fallback -> 18.0ms recovery.
+        reset_test_settings();
+        g_test_tfx_fg_mode = 1;  // auto
+        g_test_tfx_profile_fg = 1;
+        g_test_frame_cap = 30;
+        g_test_vsync = 1;
+        hooks.upscale_d3d11_present = &mock_upscale_present;
+        hooks.prepare_d3d11_present = &prepare_present;
+        trt_gpu_set_hooks(&hooks);
+        trt_gpu_set_tfx_config(nullptr);
+        trt_gpu_reset_render_stats();
+        trt_gpu_set_tfx_forced_headroom(0, 0.0f);
+        trt_gpu_set_tfx_adaptive_cooldown_ms(120);
+        trt_gpu_report_tfx_timing(2.5f, 18.0f);  // 33.33 - 18.0 = 15.33ms headroom
+        for (int f = 0; f < 3; ++f) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+          CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_p4 (d): reported GPU healthy Present succeeds");
+        }
+        trt_tfx_stats st_gpu_ok{};
+        trt_gpu_get_tfx_stats(&st_gpu_ok);
+        trt_gpu_report_tfx_timing(2.5f, 28.5f);  // 33.33 - 28.5 = 4.83ms < 6.0ms (sustained 2 frames)
+        for (int f = 0; f < 3; ++f) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+          CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_p4 (d): reported GPU spike Present succeeds");
+        }
+        trt_tfx_stats st_gpu_drop{};
+        trt_gpu_get_tfx_stats(&st_gpu_drop);
+        trt_gpu_report_tfx_timing(2.5f, 18.0f);  // 15.33ms >= 9.0ms after cooldown
+        for (int f = 0; f < 18; ++f) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+          CHECK(((pres_t)tvt[8])(tfx_sc, 2, 0) == 0, "tfx_p4 (d): reported GPU recovery Present succeeds");
+        }
+        trt_tfx_stats st_gpu_rec{};
+        trt_gpu_get_tfx_stats(&st_gpu_rec);
+        printf("  [p4 real guest_gpu_ms] ok_hr=%.2f drop_dis=%u(%s,hr=%.2f) rec_dis=%u(hr=%.2f)\n",
+               st_gpu_ok.last_headroom_ms, st_gpu_drop.fg_adaptive_disabled,
+               st_gpu_drop.fg_adaptive_reason, st_gpu_drop.last_headroom_ms,
+               st_gpu_rec.fg_adaptive_disabled, st_gpu_rec.last_headroom_ms);
+        CHECK(st_gpu_ok.fg_adaptive_disabled == 0 && st_gpu_ok.last_headroom_ms > 14.0f &&
+                  st_gpu_drop.fg_adaptive_disabled == 1 &&
+                  strcmp(st_gpu_drop.fg_adaptive_reason, "headroom-low") == 0 &&
+                  st_gpu_drop.last_headroom_ms < 6.0f &&
+                  st_gpu_rec.fg_adaptive_disabled == 0 &&
+                  st_gpu_rec.last_headroom_ms > 14.0f,
+              "tfx_p4 (d): non-forced trt_gpu_report_tfx_timing drives headroom-low disable & recovery");
+        trt_gpu_set_tfx_adaptive_cooldown_ms(0);
+      }
+
       reset_test_settings();
     }
 

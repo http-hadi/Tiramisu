@@ -61,7 +61,10 @@
    "telemetry-2026-12-06"
   ],
   "tfx_upscale": false,
-  "tfx_mode": "integer"
+  "tfx_mode": "integer",
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "Native 2D card/shader title (integer scaling); stays ungenerated to protect crisp card text and shader feedback [CONSOLE-PENDING]"
  },
  {
   "game": "Bendy and the Ink Machine",
@@ -169,7 +172,7 @@
   "tfx_mode": "integer",
   "tfx_fg_enabled": false,
   "tfx_fg_depth": "flow-only",
-  "tfx_fg_reason": "60fps-native FNA/MonoGame pixel-art title; stays ungenerated"
+  "tfx_fg_reason": "60fps-native FNA/MonoGame pixel-art title (also uses direct FNA3D host swapchain path); stays ungenerated [CONSOLE-PENDING]"
  },
  {
   "game": "Content Warning",
@@ -240,7 +243,7 @@
   "tfx_upscale": false,
   "tfx_fg_enabled": true,
   "tfx_fg_depth": "flow-only",
-  "tfx_fg_reason": "30fps-capped D3D11 prototype (frame_rate_cap=30 at 1280x720 on Series S; 2D layered scene -> flow-only)"
+  "tfx_fg_reason": "30fps-capped D3D11 prototype (frame_rate_cap=30 at 1280x720 on Series S; 2D layered parallax -> flow-only, host GPU-query headroom guard active; parallax/HUD visual grade CONSOLE-PENDING)"
  },
  {
   "game": "Dead Cells",
@@ -261,7 +264,10 @@
    "telemetry-2026-12-06"
   ],
   "tfx_upscale": false,
-  "tfx_mode": "integer"
+  "tfx_mode": "integer",
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "60fps-native 2D Haxe/Heaps pixel-art action title; stays ungenerated to avoid sprite ghosting and preserve integer pixel grid [CONSOLE-PENDING]"
  },
  {
   "game": "ELDEN RING",
@@ -476,7 +482,10 @@
    "https://lutris.net/api/installers/holocure"
   ],
   "tfx_upscale": false,
-  "tfx_mode": "integer"
+  "tfx_mode": "integer",
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "60fps-native 2D sprite bullet-heaven title; stays ungenerated due to dense overlapping sprites/numbers triggering optical-flow false motion [CONSOLE-PENDING]"
  },
  {
   "game": "Knight Squad",
@@ -590,7 +599,7 @@
   "tfx_upscale": false,
   "tfx_fg_enabled": true,
   "tfx_fg_depth": "depth",
-  "tfx_fg_reason": "3D Unity Mono D3D11 title (depth-buffer available); adaptive FG falls back cleanly if late-stage GPU headroom drops"
+  "tfx_fg_reason": "3D Unity Mono D3D11 title (depth-buffer closeness active; host GPU-query headroom guard handles late-stage load; per-pixel particle/projection MVs parked for FSR 4 Lite) [CONSOLE-PENDING]"
  },
  {
   "game": "Rivals of Aether 2",
@@ -692,7 +701,10 @@
    "telemetry-2026-12-06"
   ],
   "tfx_upscale": false,
-  "tfx_mode": "integer"
+  "tfx_mode": "integer",
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "60fps-native MonoGame/FNA pixel-art title (direct FNA3D host swapchain path); stays ungenerated to protect pixel grid and UI text [CONSOLE-PENDING]"
  },
  {
   "game": "Terraria",
@@ -715,7 +727,10 @@
    "telemetry-2026-12-06"
   ],
   "tfx_upscale": false,
-  "tfx_mode": "integer"
+  "tfx_mode": "integer",
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "60fps-native XNA/FNA 2D pixel-art sandbox (direct FNA3D host swapchain path); stays ungenerated to preserve crisp tiles and UI [CONSOLE-PENDING]"
  },
  {
   "game": "Tony Hawk's™ Pro Skater™ 1 + 2",
@@ -779,7 +794,10 @@
    "telemetry-2026-12-06"
   ],
   "tfx_upscale": false,
-  "tfx_mode": "integer"
+  "tfx_mode": "integer",
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "GameMaker frame-locked pixel RPG; stays ungenerated to protect bitmap dialogue text and exact bullet-box timing [CONSOLE-PENDING]"
  },
  {
   "game": "Vampire Survivors",
@@ -799,7 +817,10 @@
    "https://lutris.net/api/installers/vampire-survivors"
   ],
   "tfx_upscale": false,
-  "tfx_mode": "integer"
+  "tfx_mode": "integer",
+  "tfx_fg_enabled": false,
+  "tfx_fg_depth": "flow-only",
+  "tfx_fg_reason": "2D horde/pixel-art title (integer scaling); stays ungenerated due to dense swarm sprites triggering optical-flow false motion [CONSOLE-PENDING]"
  },
  {
   "game": "WEBFISHING",

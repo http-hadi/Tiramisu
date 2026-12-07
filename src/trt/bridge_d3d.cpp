@@ -1503,6 +1503,7 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
       tfx_reset_frame_tracking_locked();
     }
     prepare_d3d11_or_tfx_present();
+    if (g_hooks.wait_tfx_present_slot) g_hooks.wait_tfx_present_slot(35u);
     if (pacer_plan.active && pacer_plan.real_target_ns > 0) {
       trt_tfx_pace_until(std::chrono::steady_clock::time_point(
           std::chrono::nanoseconds(pacer_plan.real_target_ns)));
@@ -1533,9 +1534,11 @@ int present_d3d11_or_tfx(void* sc, void* slot, u32 sync, u32 safe_flags,
       trt_tfx_select_pass(tfx_cfg, src_w, src_h, dst_w, dst_h);
 
   const u32 half_sync = (sync > 1u) ? 1u : sync;
+  const bool allow_auto_interp =
+      (tfx_cfg.fg_override != TRT_TFX_FG_OVERRIDE_AUTO) || pacer_plan.active;
   bool did_generate = false;
 
-  if (prev_ready && plan.pass != TRT_TFX_PASS_NONE && g_hooks.upscale_d3d11_present) {
+  if (prev_ready && allow_auto_interp && plan.pass != TRT_TFX_PASS_NONE && g_hooks.upscale_d3d11_present) {
     const trt_tfx_present_desc gen_desc =
         build_tfx_present_desc(tfx_cfg, plan, TRT_TFX_FG_STAGE_INTERPOLATE, &frame_snap);
     const int fg_hr = g_hooks.upscale_d3d11_present(&gen_desc);

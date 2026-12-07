@@ -1590,16 +1590,20 @@ struct tfx_timing_slot {
   winrt::com_ptr<ID3D11Query> disjoint;
   winrt::com_ptr<ID3D11Query> ts_begin;
   winrt::com_ptr<ID3D11Query> ts_end;
+  bool open = false;
   bool pending = false;
   float wall_ms = 0.0f;
 };
 struct tfx_timing_ring {
   tfx_timing_slot slots[kTfxTimingSlots];
+  tfx_timing_slot guest_slots[kTfxTimingSlots];
   u32 cursor = 0u;
+  u32 guest_cursor = 0u;
+  int guest_open_slot = -1;
   bool init_attempted = false;
   bool supported = false;
   float last_fg_gpu_ms = 0.0f;
-  std::chrono::steady_clock::time_point last_present_end{};
+  float last_guest_gpu_ms = 0.0f;
 } g_tfx_timing;
 
 void reset_tfx_timing_ring() {
@@ -1607,14 +1611,29 @@ void reset_tfx_timing_ring() {
     s.disjoint = nullptr;
     s.ts_begin = nullptr;
     s.ts_end = nullptr;
+    s.open = false;
     s.pending = false;
     s.wall_ms = 0.0f;
   }
+  for (auto& gs : g_tfx_timing.guest_slots) {
+    if (gs.open && g_ctx && gs.ts_end && gs.disjoint) {
+      g_ctx->End(gs.ts_end.get());
+      g_ctx->End(gs.disjoint.get());
+    }
+    gs.disjoint = nullptr;
+    gs.ts_begin = nullptr;
+    gs.ts_end = nullptr;
+    gs.open = false;
+    gs.pending = false;
+    gs.wall_ms = 0.0f;
+  }
   g_tfx_timing.cursor = 0u;
+  g_tfx_timing.guest_cursor = 0u;
+  g_tfx_timing.guest_open_slot = -1;
   g_tfx_timing.init_attempted = false;
   g_tfx_timing.supported = false;
   g_tfx_timing.last_fg_gpu_ms = 0.0f;
-  g_tfx_timing.last_present_end = {};
+  g_tfx_timing.last_guest_gpu_ms = 0.0f;
 }
 
 bool ensure_tfx_timing_ring() {
@@ -1623,10 +1642,15 @@ bool ensure_tfx_timing_ring() {
   g_tfx_timing.init_attempted = true;
   const D3D11_QUERY_DESC dq{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
   const D3D11_QUERY_DESC tq{D3D11_QUERY_TIMESTAMP, 0};
-  for (auto& s : g_tfx_timing.slots) {
+  for (u32 i = 0; i < kTfxTimingSlots; ++i) {
+    auto& s = g_tfx_timing.slots[i];
+    auto& gs = g_tfx_timing.guest_slots[i];
     if (FAILED(g_device->CreateQuery(&dq, s.disjoint.put())) ||
         FAILED(g_device->CreateQuery(&tq, s.ts_begin.put())) ||
-        FAILED(g_device->CreateQuery(&tq, s.ts_end.put()))) {
+        FAILED(g_device->CreateQuery(&tq, s.ts_end.put())) ||
+        FAILED(g_device->CreateQuery(&dq, gs.disjoint.put())) ||
+        FAILED(g_device->CreateQuery(&tq, gs.ts_begin.put())) ||
+        FAILED(g_device->CreateQuery(&tq, gs.ts_end.put()))) {
       reset_tfx_timing_ring();
       g_tfx_timing.init_attempted = true;
       return false;
@@ -1636,34 +1660,76 @@ bool ensure_tfx_timing_ring() {
   return true;
 }
 
+bool read_timing_slot_ms(tfx_timing_slot& s, float* out_ms) {
+  D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+  const HRESULT hr0 = g_ctx->GetData(s.disjoint.get(), &dj, sizeof(dj),
+                                     D3D11_ASYNC_GETDATA_DONOTFLUSH);
+  if (hr0 == S_FALSE) return false;
+  if (FAILED(hr0)) {
+    s.pending = false;
+    return true;
+  }
+  UINT64 t0 = 0, t1 = 0;
+  const HRESULT hr1 = g_ctx->GetData(s.ts_begin.get(), &t0, sizeof(t0),
+                                     D3D11_ASYNC_GETDATA_DONOTFLUSH);
+  const HRESULT hr2 = g_ctx->GetData(s.ts_end.get(), &t1, sizeof(t1),
+                                     D3D11_ASYNC_GETDATA_DONOTFLUSH);
+  if (hr1 == S_FALSE || hr2 == S_FALSE) return false;
+  s.pending = false;
+  if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && !dj.Disjoint && dj.Frequency > 0 && t1 >= t0) {
+    *out_ms = static_cast<float>(static_cast<double>(t1 - t0) * 1000.0 /
+                                 static_cast<double>(dj.Frequency));
+    return true;
+  }
+  return true;
+}
+
 void poll_tfx_timing_ring() {
   if (!g_tfx_timing.supported || !g_ctx) return;
   for (u32 off = 1u; off <= kTfxTimingSlots; ++off) {
     auto& s = g_tfx_timing.slots[(g_tfx_timing.cursor + off) % kTfxTimingSlots];
     if (!s.pending) continue;
-    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
-    const HRESULT hr0 = g_ctx->GetData(s.disjoint.get(), &dj, sizeof(dj),
-                                       D3D11_ASYNC_GETDATA_DONOTFLUSH);
-    if (hr0 == S_FALSE) break;
-    if (FAILED(hr0)) {
-      s.pending = false;
-      continue;
-    }
-    UINT64 t0 = 0, t1 = 0;
-    const HRESULT hr1 = g_ctx->GetData(s.ts_begin.get(), &t0, sizeof(t0),
-                                       D3D11_ASYNC_GETDATA_DONOTFLUSH);
-    const HRESULT hr2 = g_ctx->GetData(s.ts_end.get(), &t1, sizeof(t1),
-                                       D3D11_ASYNC_GETDATA_DONOTFLUSH);
-    if (hr1 == S_FALSE || hr2 == S_FALSE) break;
-    s.pending = false;
-    if (SUCCEEDED(hr1) && SUCCEEDED(hr2) && !dj.Disjoint && dj.Frequency > 0 && t1 >= t0) {
-      const float gpu_ms =
-          static_cast<float>(static_cast<double>(t1 - t0) * 1000.0 /
-                             static_cast<double>(dj.Frequency));
+    float gpu_ms = -1.0f;
+    if (!read_timing_slot_ms(s, &gpu_ms)) break;
+    if (gpu_ms >= 0.0f) {
       g_tfx_timing.last_fg_gpu_ms = gpu_ms;
       trt_gpu_report_tfx_timing(gpu_ms, -1.0f);
     }
   }
+  for (u32 off = 1u; off <= kTfxTimingSlots; ++off) {
+    auto& gs = g_tfx_timing.guest_slots[(g_tfx_timing.guest_cursor + off) % kTfxTimingSlots];
+    if (!gs.pending) continue;
+    float guest_ms = -1.0f;
+    if (!read_timing_slot_ms(gs, &guest_ms)) break;
+    if (guest_ms >= 0.0f) {
+      g_tfx_timing.last_guest_gpu_ms = guest_ms;
+      trt_gpu_report_tfx_timing(-1.0f, guest_ms);
+    }
+  }
+}
+
+void close_guest_gpu_timing_sample() {
+  if (!g_ctx || g_tfx_timing.guest_open_slot < 0) return;
+  auto& gs = g_tfx_timing.guest_slots[g_tfx_timing.guest_open_slot];
+  if (gs.open) {
+    g_ctx->End(gs.ts_end.get());
+    g_ctx->End(gs.disjoint.get());
+    gs.open = false;
+    gs.pending = true;
+  }
+  g_tfx_timing.guest_open_slot = -1;
+}
+
+void open_guest_gpu_timing_sample() {
+  if (!g_ctx || g_tfx_timing.guest_open_slot >= 0 || !ensure_tfx_timing_ring()) return;
+  const u32 idx = g_tfx_timing.guest_cursor;
+  auto& gs = g_tfx_timing.guest_slots[idx];
+  if (gs.pending || gs.open) return;
+  g_ctx->Begin(gs.disjoint.get());
+  g_ctx->End(gs.ts_begin.get());
+  gs.open = true;
+  g_tfx_timing.guest_open_slot = static_cast<int>(idx);
+  g_tfx_timing.guest_cursor = (idx + 1u) % kTfxTimingSlots;
 }
 
 bool compile_tfx_cs(const char* macro_name, winrt::com_ptr<ID3D11ComputeShader>& out_cs) {
@@ -2548,6 +2614,8 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
 
   const auto tfx_wall_start = std::chrono::steady_clock::now();
   tfx_timing_slot* timing_slot = nullptr;
+  close_guest_gpu_timing_sample();
+  poll_tfx_timing_ring();
 
   const auto budget = trt_tfx_estimate_memory(
       eff.pass, sd.Width, sd.Height, dd.Width, dd.Height, bpp, src_has_srv,
@@ -2578,7 +2646,6 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
         begin_guest_draw_sample();
         return (int)S_FALSE;
       }
-      poll_tfx_timing_ring();
       if (ensure_tfx_timing_ring()) {
         auto& cand = g_tfx_timing.slots[g_tfx_timing.cursor];
         if (!cand.pending) {
@@ -2820,8 +2887,10 @@ int TRT_GUEST_ABI upscale_d3d11_present(const trt_tfx_present_desc* desc) {
              static_cast<double>(budget.total_bytes) / (1024.0 * 1024.0));
     longan::log_line(line);
   }
-  if (ok && desc->frame_gen_stage != TRT_TFX_FG_STAGE_INTERPOLATE)
+  if (ok && desc->frame_gen_stage != TRT_TFX_FG_STAGE_INTERPOLATE) {
     measure_surface_pair(present_source, back.get());
+    open_guest_gpu_timing_sample();
+  }
   draw_guest_pointer();
   begin_guest_draw_sample();
   return ok ? (int)S_OK : (int)E_FAIL;
@@ -3038,6 +3107,7 @@ bool ensure_tfx_waitable_swapchain(bool want_waitable) {
 } // namespace
 
 void swapchain_reset_guest_draw_probe() {
+  reset_tfx_timing_ring();
   g_blit_failed_logged = false;
   g_guest_cursor_present_ms.store(0);
   g_guest_cursor_visible.store(false);
