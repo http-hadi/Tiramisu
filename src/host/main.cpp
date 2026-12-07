@@ -97,6 +97,7 @@ extern "C" unsigned int __stdcall timeBeginPeriod(unsigned int uPeriod);
 extern "C" int __stdcall TerminateThread(void* hThread,
                                          unsigned long dwExitCode);
 extern "C" void trt_gap_env_set(const char* name, const char* value);
+extern "C" const char* trt_gap_env_get(const char* name);
 // AddVectoredExceptionHandler is desktop-partition in the SDK headers, but
 // present in kernel32.dll and callable from the AppContainer at runtime.
 extern "C" void* __stdcall AddVectoredExceptionHandler(
@@ -2006,41 +2007,48 @@ guest_run_result run_game(const std::string& name, const std::string& exe,
     return r;
   }
 
+  struct launch_environment {
+    struct entry {
+      std::string name;
+      std::string previous;
+      bool existed;
+    };
+    std::vector<entry> guest;
+    void set(const std::string& name, const char* value) {
+      const char* prior = trt_gap_env_get(name.c_str());
+      guest.push_back({name, prior ? prior : "", prior != nullptr});
+      trt_gap_env_set(name.c_str(), value);
+    }
+    ~launch_environment() {
+      for (auto it = guest.rbegin(); it != guest.rend(); ++it)
+        trt_gap_env_set(it->name.c_str(), it->existed ? it->previous.c_str() : nullptr);
+    }
+  } env;
+
   // Unity's native launcher loads the game's embedded Mono runtime after the
   // profile is synthesized. mono_host.cpp configures the separate managed-EXE
   // path; expose the same supported SGen settings through the guest environment
   // bridge before UnityPlayer/mono.dll can read them.
   if (synth_prof.engine_type == TRT_ENGINE_UNITY_MONO) {
     constexpr const char* gc_params = "nursery-size=64m,major=marksweep";
-    trt_gap_env_set("MONO_GC_PARAMS", gc_params);
-    trt_gap_env_set("MONO_LOG_MASK", "gc");
-    trt_gap_env_set("MONO_LOG_LEVEL", "debug");
+    env.set("MONO_GC_PARAMS", gc_params);
+    env.set("MONO_LOG_MASK", "gc");
+    env.set("MONO_LOG_LEVEL", "debug");
     SetEnvironmentVariableW(L"MONO_GC_PARAMS", L"nursery-size=64m,major=marksweep");
     SetEnvironmentVariableW(L"MONO_LOG_MASK", L"gc");
     SetEnvironmentVariableW(L"MONO_LOG_LEVEL", L"debug");
     longan::log_line("host: Unity Mono guest env MONO_GC_PARAMS=nursery-size=64m,major=marksweep");
   }
 
-  // Per-game env flags from the needs database (0.2.42.0): applied to the
-  // guest environment before entry, same two channels as the MONO block
-  // above (gap bridge for the guest getenv, Win32 env for the process).
+  // Database flags apply to the guest only and are restored on every exit.
   for (const auto& flag : synth_prof.needs_env_flags) {
-    size_t eq = flag.find('=');
+    const size_t eq = flag.find('=');
     if (eq == std::string::npos || eq == 0) continue;
-    std::string key = flag.substr(0, eq);
-    std::string value = flag.substr(eq + 1);
-    trt_gap_env_set(key.c_str(), value.c_str());
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, key.c_str(), -1, nullptr, 0);
-    int vlen = MultiByteToWideChar(CP_UTF8, 0, value.c_str(), -1, nullptr, 0);
-    if (wlen > 0 && vlen > 0) {
-      std::wstring wkey((size_t)wlen, L'\0'), wval((size_t)vlen, L'\0');
-      MultiByteToWideChar(CP_UTF8, 0, key.c_str(), -1, wkey.data(), wlen);
-      MultiByteToWideChar(CP_UTF8, 0, value.c_str(), -1, wval.data(), vlen);
-      SetEnvironmentVariableW(wkey.c_str(), wval.c_str());
-    }
-    char env_msg[256];
-    snprintf(env_msg, sizeof(env_msg), "host: needs-db env %s=%s", key.c_str(), value.c_str());
-    longan::log_line(env_msg);
+    const std::string key = flag.substr(0, eq);
+    if (key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") !=
+        std::string::npos) continue;
+    env.set(key, flag.c_str() + eq + 1);
+    longan::log_line(("host: needs-db guest env " + key).c_str());
   }
 
   std::string effective_exe = exe;
@@ -3765,9 +3773,6 @@ struct tiramisu_host
     longan::motion::read_config(0, longan::motion::session.applied);
     update_system_motion_setting();
     const int applied = longan::settings_load(g_local_state);
-    // Live needs feed: the synthesizer reads the cached feed (if any)
-    // before the baked table; the update-check thread refreshes it.
-    trt_needs_live_set_cache_path((g_local_state + "\\needs-feed.json").c_str());
     // Live needs feed: the synthesizer reads the cached feed (if any)
     // before the baked table; the update-check thread refreshes it.
     trt_needs_live_set_cache_path((g_local_state + "\\needs-feed.json").c_str());

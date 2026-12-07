@@ -1481,7 +1481,8 @@ int main() {
     std::filesystem::create_directories(overlay);
     std::filesystem::create_directories(reports);
     const auto altered = overlay + "/Engine.exe";
-    make_pe_with_imports(altered, 0x10b, {"opengl32.dll", "d3dcompiler_42.dll"});
+    make_pe_with_imports(altered, 0x10b, {"opengl32.dll", "Helper.dll"});
+    make_pe_with_imports(overlay + "/Helper.dll", 0x10b, {"d3dcompiler_42.dll"});
     trt_mounted_launch launch{
         "Mounted title", root.c_str(), "bin/Engine.exe", altered.c_str(),
         reports.c_str(), 3146520, false,
@@ -1495,15 +1496,17 @@ int main() {
               mounted_profile.steam_appid == 3146520 &&
               std::binary_search(mounted_profile.startup_modules.begin(),
                                  mounted_profile.startup_modules.end(), "d3dcompiler_42.dll"),
-          "mounted launch scans the override bytes while keeping the guest path and install identity");
+          "mounted launch scans the override and its sibling DLL while keeping install identity");
     CHECK(std::filesystem::exists(reports + "/.tiramisu/profile.json"),
           "mounted launch stores diagnostics in its writable profile");
     launch.disc_image = true;
     CHECK(trt_synthesize_mounted_launch(&launch, &mounted_profile) &&
               mounted_profile.main_exe_rel == "bin/Engine.exe" &&
               mounted_profile.main_exe_abs == altered &&
-              mounted_profile.steam_appid == 3146520,
-          "mounted disc scans the materialized PE without losing its guest path or install identity");
+              mounted_profile.steam_appid == 3146520 &&
+              std::binary_search(mounted_profile.startup_modules.begin(),
+                                 mounted_profile.startup_modules.end(), "d3dcompiler_42.dll"),
+          "mounted disc follows materialized sibling DLL imports while keeping install identity");
 
     const std::string er = "tests/out/needs_games/Elden Ring";
     mkdir(er.c_str(), 0755);
@@ -1677,6 +1680,21 @@ int main() {
 
   printf("== 25. Live needs feed (fetched, overrides baked table) ==\n");
   {
+    std::ifstream published("data/game-needs-feed.json", std::ios::binary);
+    const std::string published_text((std::istreambuf_iterator<char>(published)),
+                                     std::istreambuf_iterator<char>());
+    CHECK(trt_needs_live_validate(published_text), "live-feed: published catalog validates");
+    CHECK(trt_needs_live_validate(" [{\"notes\":\"\\\"game\\\"\",\"game\":\"Caf\\u00e9\"}]\n"),
+          "live-feed: keys inside values and Unicode escapes are parsed correctly");
+    for (const char* invalid : {R"([])", R"([{"game":"A"},])", R"([{"game":"A"}] trailing)",
+                                R"([{"game":"A","runtimes":["xna",]}])",
+                                R"([{"game":"A","aliases":["B"]},{"game":"B"}])",
+                                R"([{"game":"A","steam_appid":9},{"game":"B","steam_appid":9}])",
+                                R"([{"game":"A","game":"B"}])", R"([{"game":"\q"}])"}) {
+      CHECK(!trt_needs_live_validate(invalid), "live-feed: invalid or ambiguous catalog is rejected");
+    }
+    CHECK(!trt_needs_live_validate(std::string(trt_needs_live_max_bytes + 1, ' ')),
+          "live-feed: oversized catalog is rejected");
     const std::string feed = "tests/out/needs_games/live-feed.json";
     {
       FILE* f = fopen(feed.c_str(), "w");

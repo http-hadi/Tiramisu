@@ -291,9 +291,6 @@ extern "C" bool trt_game_needs_lookup_for_app(uint32_t appid, const char* game_n
   // Live feed first (0.2.42.0): a fetched record wins over the baked table
   // for the same title, and titles only in the feed resolve at all.
   if (trt_needs_live_lookup(appid, game_name, exe_name, out)) return true;
-  // Live feed first (0.2.42.0): a fetched record wins over the baked table
-  // for the same title, and titles only in the feed resolve at all.
-  if (trt_needs_live_lookup(appid, game_name, exe_name, out)) return true;
   const trt_needs_row* hit = nullptr;
   if (appid) {
     for (const auto& row : k_game_needs) {
@@ -904,15 +901,35 @@ struct launch_imports {
 launch_imports collect_launch_imports(const std::string& game_dir,
                                       const std::string& executable,
                                       const pe_scan& main,
-                                      const std::vector<std::string>& files) {
+                                      const std::vector<std::string>& files,
+                                      const std::string& mounted_directory,
+                                      bool disc_image) {
   const auto exe_dir = lower_str(parent_directory(executable));
-  std::unordered_map<std::string, const std::string*> dll_paths;
+  struct dll_path {
+    std::string relative;
+    std::string physical;
+  };
+  std::unordered_map<std::string, dll_path> dll_paths;
   for (const auto& file : files) {
     if (!ends_with_ci(file, ".dll")) continue;
     const auto dir = lower_str(parent_directory(file));
-    if (!dir.empty() && dir != exe_dir) continue;
-    auto [existing, added] = dll_paths.emplace(lower_str(file), &file);
-    if (!added && file < *existing->second) existing->second = &file;
+    if (disc_image || (!dir.empty() && (dir != exe_dir || !mounted_directory.empty())))
+      continue;
+    auto [existing, added] = dll_paths.try_emplace(lower_str(file),
+                                                   dll_path{file, path_join(game_dir, file)});
+    if (!added && file < existing->second.relative)
+      existing->second = {file, path_join(game_dir, file)};
+  }
+  if (!mounted_directory.empty()) {
+    std::vector<std::string> siblings;
+    scan_dir_recursive(mounted_directory, {}, 0, 0, nullptr, &siblings);
+    std::sort(siblings.begin(), siblings.end(), std::greater<>());
+    for (const auto& file : siblings) {
+      if (!ends_with_ci(file, ".dll")) continue;
+      const auto relative = path_join(parent_directory(executable), file);
+      dll_paths.insert_or_assign(lower_str(relative),
+                                 dll_path{relative, path_join(mounted_directory, file)});
+    }
   }
 
   launch_imports result;
@@ -956,7 +973,7 @@ launch_imports collect_launch_imports(const std::string& game_dir,
         if (candidate == dll_paths.end()) candidate = dll_paths.find(path_join(exe_dir, module));
         if (candidate == dll_paths.end()) candidate = dll_paths.find(module);
         if (candidate != dll_paths.end()) {
-          edge.candidate = *candidate->second;
+          edge.candidate = candidate->second.relative;
           const auto seen = scanned_files.find(edge.candidate);
           if (seen != scanned_files.end()) {
             edge.probe = seen->second;
@@ -965,7 +982,7 @@ launch_imports collect_launch_imports(const std::string& game_dir,
           } else {
             --remaining;
             pe_scan dependency;
-            if (!scan_pe_file(path_join(game_dir, edge.candidate), &dependency)) {
+            if (!scan_pe_file(candidate->second.physical, &dependency)) {
               edge.probe = trt_import_probe::invalid_image;
             } else if (dependency.machine != main.machine ||
                        dependency.is_pe32 != main.is_pe32) {
@@ -1271,7 +1288,9 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
       scan_dir_recursive(base_dir, launch_dir, 0, 0, &ignored, &all_files);
     }
   }
-  auto imports = collect_launch_imports(base_dir, chosen.rel_path, scan, all_files);
+  auto imports = collect_launch_imports(base_dir, chosen.rel_path, scan, all_files,
+      override_exe ? parent_directory(chosen.full_path) : std::string{},
+      mounted && mounted->disc_image);
   out_profile->imported_modules = std::move(imports.all);
   out_profile->startup_modules = std::move(imports.startup);
   out_profile->dependencies = std::move(imports.dependencies);

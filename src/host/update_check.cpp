@@ -18,10 +18,14 @@
 #include <vector>
 
 #if defined(_WIN32)
+#include "../trt/needs_live.h"
+#include "bounded_https.h"
 #include "host_log.h"
 #include "settings.h"
 #include "telemetry.h"
 
+#include <unknwn.h>
+#include <windows.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -196,6 +200,40 @@ bool http_get(const std::string& url, std::string& out) {
     return !out.empty();
   } catch (...) {
     return false;
+  }
+}
+
+void refresh_needs_feed(const std::string& url) {
+  if (url.empty()) return;
+  const std::string dir = settings_local_state();
+  if (dir.empty()) return;
+  const std::string path = dir + "\\needs-feed.json";
+  try {
+    const auto bytes = fetch_bounded_https(url, trt_needs_live_max_bytes,
+                                          https_clock::now() + std::chrono::seconds(7));
+    if (bytes.empty()) {
+      log_line("needs-db: live feed unavailable; keeping cached or baked records");
+      return;
+    }
+    const std::string feed(bytes.begin(), bytes.end());
+    if (!trt_needs_live_validate(feed)) {
+      log_line("needs-db: rejected invalid live feed; keeping cached or baked records");
+      return;
+    }
+    const std::string temporary = path + ".tmp";
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+    out.write(feed.data(), static_cast<std::streamsize>(feed.size()));
+    out.close();
+    if (out && MoveFileExA(temporary.c_str(), path.c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      log_line("needs-db: refreshed live feed");
+    } else {
+      std::error_code error;
+      std::filesystem::remove(temporary, error);
+      log_line("needs-db: could not replace the live feed cache");
+    }
+  } catch (const winrt::hresult_error&) {
+    log_line("needs-db: live feed unavailable; keeping cached or baked records");
   }
 }
 
@@ -416,6 +454,7 @@ void update_check_start_async() {
     // Let the launcher finish booting before the check settles.
     std::this_thread::sleep_for(std::chrono::seconds(10));
     const host_settings s = settings_get_global();
+    refresh_needs_feed(s.needs_feed_url);
     const std::string current = telemetry_app_version();
     if (!s.check_for_updates) {
       log_update_line(current, "", update_decision::disabled);
@@ -440,27 +479,6 @@ void update_check_start_async() {
     }
     log_update_line(current, latest, d);
 
-    // Live needs feed (0.2.42.0): best-effort refresh of the game-needs
-    // database. A stale or missing cache is fine — the synthesizer falls
-    // back to the baked table, so this never blocks a launch.
-    if (!s.needs_feed_url.empty()) {
-      std::string feed;
-      if (http_get(s.needs_feed_url, feed) && feed.size() > 2 &&
-          feed[0] == '[' && feed.size() < 2 * 1024 * 1024) {
-        const std::string dir = settings_local_state();
-        if (!dir.empty()) {
-          const std::string tmp = dir + "\\needs-feed.json.tmp";
-          const std::string dst = dir + "\\needs-feed.json";
-          std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-          if (out) {
-            out << feed;
-            out.close();
-            std::error_code ec;
-            std::filesystem::rename(tmp, dst, ec);
-          }
-        }
-      }
-    }
   }).detach();
 #endif
 }

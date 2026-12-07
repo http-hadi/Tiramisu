@@ -6,12 +6,16 @@
 // parses that file into live rows and answers lookups BEFORE the baked
 // table. Any failure (missing file, bad JSON, empty) falls back to the
 // baked table silently — the live feed is an overlay, never a dependency.
-// Pointers returned in trt_game_needs point into the live rows and stay
-// valid until the file is reloaded (mtime/size change).
+// A lookup's strings remain valid until the next successful live lookup on
+// that thread, even when another thread reloads the cache.
+#include <cstddef>
 #include <cstdint>
+#include <string>
 
 struct trt_game_needs;
 
+inline constexpr std::size_t trt_needs_live_max_bytes = 2 * 1024 * 1024;
+bool trt_needs_live_validate(const std::string& text);
 void trt_needs_live_set_cache_path(const char* path);
 bool trt_needs_live_lookup(uint32_t appid, const char* game_name,
                            const char* exe_name, trt_game_needs* out);

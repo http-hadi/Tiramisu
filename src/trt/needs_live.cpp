@@ -6,11 +6,15 @@
 #include "needs_live.h"
 
 #include "engine_synthesizer.h"
+#include "../common/json_cursor.h"
 
-#include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -32,6 +36,7 @@ struct live_row {
 
 std::string g_cache_path;
 std::vector<live_row> g_rows;
+std::mutex g_cache_lock;
 std::filesystem::file_time_type g_mtime{};
 uintmax_t g_size = 0;
 bool g_loaded = false;
@@ -58,156 +63,95 @@ bool alias_matches(const live_row& row, const std::string& key) {
   return false;
 }
 
-void skip_ws(std::string_view& in) {
-  const auto n = in.find_first_not_of(" \t\r\n");
-  in.remove_prefix(n == std::string_view::npos ? in.size() : n);
-}
-
-bool parse_json_string(std::string_view& in, std::string& out) {
-  skip_ws(in);
-  if (in.empty() || in[0] != '"') return false;
-  in.remove_prefix(1);
-  out.clear();
-  while (!in.empty()) {
-    char c = in[0];
-    in.remove_prefix(1);
-    if (c == '"') return true;
-    if (c == '\\' && !in.empty()) {
-      char e = in[0];
-      in.remove_prefix(1);
-      switch (e) {
-        case 'n': out += '\n'; break;
-        case 't': out += '\t'; break;
-        case 'r': out += '\r'; break;
-        case 'u':
-          if (in.size() >= 4) in.remove_prefix(4);
-          out += '?';
-          break;
-        default: out += e; break;
-      }
-      continue;
-    }
-    out += c;
-  }
-  return false;
-}
-
-// Find "key" : value inside obj; on success val starts at the value.
-bool find_value(std::string_view obj, const char* key, std::string_view& val) {
-  std::string pat = std::string("\"") + key + "\"";
-  size_t pos = obj.find(pat);
-  if (pos == std::string_view::npos) return false;
-  std::string_view rest = obj.substr(pos + pat.size());
-  skip_ws(rest);
-  if (rest.empty() || rest[0] != ':') return false;
-  rest.remove_prefix(1);
-  skip_ws(rest);
-  val = rest;
-  return true;
-}
-
-bool key_string(std::string_view obj, const char* key, std::string& out) {
-  std::string_view val;
-  if (!find_value(obj, key, val)) return false;
-  return parse_json_string(val, out);
-}
-
-bool key_string_array(std::string_view obj, const char* key, std::string& csv) {
-  std::string_view val;
-  if (!find_value(obj, key, val)) return false;
-  if (val.empty() || val[0] != '[') return false;
-  val.remove_prefix(1);
-  csv.clear();
-  while (true) {
-    skip_ws(val);
-    if (val.empty()) return false;
-    if (val[0] == ']') return true;
+bool parse_array(longan::detail::json_cursor& json, std::string& csv, bool aliases) {
+  if (!json.consume('[')) return false;
+  if (json.consume(']')) return true;
+  do {
     std::string item;
-    if (!parse_json_string(val, item)) return false;
+    if (!json.read_string(&item) || item.find('\0') != std::string::npos ||
+        item.find(',') != std::string::npos) return false;
+    if (aliases) item = live_norm(item.c_str());
+    if (item.empty()) continue;
     if (!csv.empty()) csv += ',';
     csv += item;
-    skip_ws(val);
-    if (!val.empty() && val[0] == ',') {
-      val.remove_prefix(1);
-      continue;
-    }
-    if (!val.empty() && val[0] == ']') return true;
-    return false;
-  }
+  } while (json.consume(','));
+  return json.consume(']');
 }
 
-bool key_uint(std::string_view obj, const char* key, uint32_t& out) {
-  std::string_view val;
-  if (!find_value(obj, key, val)) return false;
-  uint64_t n = 0;
-  size_t i = 0;
-  while (i < val.size() && val[i] >= '0' && val[i] <= '9') {
-    n = n * 10 + (uint64_t)(val[i] - '0');
-    if (n > 0xffffffffULL) return false;
-    ++i;
-  }
-  if (i == 0) return false;
-  out = (uint32_t)n;
-  return true;
+bool parse_row(longan::detail::json_cursor& json, live_row& row) {
+  using field = std::pair<std::string_view, std::string live_row::*>;
+  static constexpr field strings[] = {
+      {"game", &live_row::name}, {"engine_detail", &live_row::engine_detail},
+      {"scripting", &live_row::scripting}, {"notes", &live_row::notes}};
+  static constexpr field arrays[] = {
+      {"runtimes", &live_row::runtimes}, {"shims", &live_row::shims},
+      {"sources", &live_row::sources}, {"aliases", &live_row::aliases},
+      {"dll_overrides", &live_row::dll_overrides}, {"env_flags", &live_row::env_flags}};
+  if (!json.consume('{')) return false;
+  std::unordered_set<std::string> seen;
+  do {
+    std::string key;
+    if (!json.read_string(&key) || !json.consume(':') || !seen.insert(key).second)
+      return false;
+    bool handled = false;
+    for (auto [name, member] : strings) {
+      if (key != name) continue;
+      auto& value = row.*member;
+      if (!json.read_string(&value) || value.find('\0') != std::string::npos)
+        return false;
+      handled = true;
+      break;
+    }
+    for (auto [name, member] : arrays) {
+      if (key != name) continue;
+      if (!parse_array(json, row.*member, name == "aliases")) return false;
+      handled = true;
+      break;
+    }
+    if (handled) continue;
+    if (key == "steam_appid") {
+      std::string number;
+      if (!json.read_raw_number(&number) ||
+          (number.size() > 1 && number.front() == '0')) return false;
+      const auto end = number.data() + number.size();
+      const auto parsed = std::from_chars(number.data(), end, row.appid);
+      if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+    } else if (key == "anticheat") {
+      std::string value;
+      if (!json.read_string(&value) || value.find('\0') != std::string::npos)
+        return false;
+      const auto state = live_norm(value.c_str());
+      row.anticheat = !state.empty() && state != "none";
+    } else if (!json.skip_value()) {
+      return false;
+    }
+  } while (json.consume(','));
+  row.key = live_norm(row.name.c_str());
+  return !row.key.empty() && json.consume('}');
 }
 
 bool parse_feed(const std::string& text, std::vector<live_row>& rows) {
-  std::string_view in(text);
-  skip_ws(in);
-  if (in.empty() || in[0] != '[') return false;
-  in.remove_prefix(1);
-  while (true) {
-    skip_ws(in);
-    if (in.empty()) return false;
-    if (in[0] == ']') return true;
-    if (in[0] == ',') {
-      in.remove_prefix(1);
-      continue;
-    }
-    if (in[0] != '{') return false;
-    size_t depth = 0;
-    bool in_str = false;
-    bool esc = false;
-    size_t end = std::string_view::npos;
-    for (size_t i = 0; i < in.size(); ++i) {
-      char c = in[i];
-      if (in_str) {
-        if (esc) esc = false;
-        else if (c == '\\') esc = true;
-        else if (c == '"') in_str = false;
-        continue;
-      }
-      if (c == '"') in_str = true;
-      else if (c == '{') ++depth;
-      else if (c == '}') {
-        if (--depth == 0) {
-          end = i;
-          break;
-        }
-      }
-    }
-    if (end == std::string_view::npos) return false;
-    std::string_view obj = in.substr(0, end + 1);
-    in.remove_prefix(end + 1);
+  if (text.size() > trt_needs_live_max_bytes) return false;
+  longan::detail::json_cursor json{text, 0, true};
+  if (!json.consume('[')) return false;
+  std::unordered_set<std::string> keys;
+  std::unordered_set<uint32_t> appids;
+  do {
     live_row row;
-    if (!key_string(obj, "game", row.name)) continue;
-    row.key = live_norm(row.name.c_str());
-    if (row.key.empty()) continue;
-    key_string(obj, "engine_detail", row.engine_detail);
-    key_string(obj, "scripting", row.scripting);
-    key_string(obj, "notes", row.notes);
-    key_string_array(obj, "runtimes", row.runtimes);
-    key_string_array(obj, "shims", row.shims);
-    key_string_array(obj, "sources", row.sources);
-    key_string_array(obj, "aliases", row.aliases);
-    key_string_array(obj, "dll_overrides", row.dll_overrides);
-    key_string_array(obj, "env_flags", row.env_flags);
-    std::string ac;
-    if (key_string(obj, "anticheat", ac))
-      row.anticheat = !(ac.empty() || ac == "none");
-    key_uint(obj, "steam_appid", row.appid);
+    if (!parse_row(json, row) || !keys.insert(row.key).second ||
+        (row.appid && !appids.insert(row.appid).second)) return false;
+    std::string_view aliases = row.aliases;
+    while (!aliases.empty()) {
+      const auto end = aliases.find(',');
+      if (!keys.emplace(aliases.substr(0, end)).second) return false;
+      if (end == std::string_view::npos) break;
+      aliases.remove_prefix(end + 1);
+    }
     rows.push_back(std::move(row));
-  }
+  } while (json.consume(','));
+  if (!json.consume(']')) return false;
+  json.skip_ws();
+  return json.pos == text.size();
 }
 
 bool reload_if_changed() {
@@ -225,47 +169,43 @@ bool reload_if_changed() {
     g_loaded = false;
     return false;
   }
-  if (g_loaded && mt == g_mtime && sz == g_size) return true;
-  FILE* f = fopen(g_cache_path.c_str(), "rb");
-  if (!f) {
-    g_rows.clear();
-    g_loaded = false;
-    return false;
-  }
-  std::string text;
-  char buf[8192];
-  size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
-  fclose(f);
+  if (g_loaded && mt == g_mtime && sz == g_size) return !g_rows.empty();
   std::vector<live_row> rows;
-  if (!parse_feed(text, rows)) {
-    g_rows.clear();
-    g_loaded = false;
-    return false;
+  if (sz <= trt_needs_live_max_bytes) {
+    std::ifstream file(g_cache_path, std::ios::binary);
+    std::string text(sz, '\0');
+    if (!file.read(text.data(), static_cast<std::streamsize>(sz)) ||
+        file.peek() != std::char_traits<char>::eof() || !parse_feed(text, rows))
+      rows.clear();
   }
   g_rows.swap(rows);
   g_mtime = mt;
   g_size = sz;
   g_loaded = true;
-  return true;
+  return !g_rows.empty();
 }
 }  // namespace
 
+bool trt_needs_live_validate(const std::string& text) {
+  std::vector<live_row> rows;
+  return parse_feed(text, rows);
+}
+
 void trt_needs_live_set_cache_path(const char* path) {
+  std::lock_guard<std::mutex> lock(g_cache_lock);
   g_cache_path = path ? path : "";
   g_rows.clear();
   g_loaded = false;
 }
 
 void trt_needs_live_reset_for_test() {
-  g_cache_path.clear();
-  g_rows.clear();
-  g_loaded = false;
+  trt_needs_live_set_cache_path(nullptr);
 }
 
 bool trt_needs_live_lookup(uint32_t appid, const char* game_name,
                            const char* exe_name, trt_game_needs* out) {
   if (!out) return false;
+  std::lock_guard<std::mutex> lock(g_cache_lock);
   if (!reload_if_changed()) return false;
   const live_row* hit = nullptr;
   if (appid) {
@@ -303,6 +243,9 @@ bool trt_needs_live_lookup(uint32_t appid, const char* game_name,
     }
   }
   if (!hit) return false;
+  static thread_local live_row snapshot;
+  snapshot = *hit;
+  hit = &snapshot;
   *out = trt_game_needs{};
   out->found = true;
   out->engine_detail = hit->engine_detail.c_str();
