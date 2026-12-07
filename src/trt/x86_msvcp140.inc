@@ -26,6 +26,19 @@ constexpr uint32_t kX86SbLoc = 52u;
 constexpr uint32_t kX86BiosFillch = 64u;
 constexpr uint32_t kX86LocSize = 8u;
 
+u16 pe32_read_u16(void* user, u64 va) {
+  auto* ctx = static_cast<x86_context*>(user);
+  const uint32_t a = static_cast<uint32_t>(va);
+  if (!ctx || !a || !x86_span_mapped(ctx, a, 2u)) return 0;
+  return x86_mem_read16(ctx, a);
+}
+void pe32_write_u16(void* user, u64 va, u16 val) {
+  auto* ctx = static_cast<x86_context*>(user);
+  const uint32_t a = static_cast<uint32_t>(va);
+  if (ctx && a && x86_span_mapped(ctx, a, 2u))
+    x86_mem_write16(ctx, a, val);
+}
+
 u64 pe32_read_ptr(void* user, u64 va) {
   auto* ctx = static_cast<x86_context*>(user);
   const uint32_t a = static_cast<uint32_t>(va);
@@ -215,9 +228,101 @@ void x86_msvcp140_ensure_tables(x86_context* ctx, x86_crt_state& st) {
   st.msvcp_vbtable_iostream2 = make_vbtable(16);
   st.msvcp_setprec_trap =
       trt_pe32_bind_dynamic("msvcp140.dll", "__tiramisu_setprecision_apply", 0, nullptr);
+
+  // Module 3 (msvcp120) vtables + cout/cerr host-stream vtables
+  auto alloc_vtable = [&](const char* mod, const char* const* syms, size_t count) -> uint32_t {
+    const uint32_t va = x86_guest_alloc(ctx, static_cast<uint32_t>(count * 4u), 1);
+    if (va) {
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t trap = trt_pe32_bind_dynamic(mod, syms[i], 0, nullptr);
+        x86_mem_write32(ctx, va + static_cast<uint32_t>(i * 4u), trap);
+      }
+    }
+    return va;
+  };
+  static const char* const k_locimp_syms[3] = {
+      "??_E_Locimp@locale@std@@MAEPAXI@Z",
+      "?_Incref@facet@locale@std@@UAEXXZ",
+      "?_Decref@facet@locale@std@@UAEPAV123@XZ",
+  };
+  static const char* const k_codecvt_base_syms[6] = {
+      "??_Ecodecvt_base@std@@MAEPAXI@Z",
+      "?_Incref@facet@locale@std@@UAEXXZ",
+      "?_Decref@facet@locale@std@@UAEPAV123@XZ",
+      "?do_always_noconv@codecvt_base@std@@MBE_NXZ",
+      "?do_max_length@codecvt_base@std@@MBEHXZ",
+      "?do_encoding@codecvt_base@std@@MBEHXZ",
+  };
+  static const char* const k_codecvt_wchar_syms[10] = {
+      "??_E?$codecvt@_WDH@std@@MAEPAXI@Z",
+      "?_Incref@facet@locale@std@@UAEXXZ",
+      "?_Decref@facet@locale@std@@UAEPAV123@XZ",
+      "?do_always_noconv@?$codecvt@_WDH@std@@MBE_NXZ",
+      "?do_max_length@?$codecvt@_WDH@std@@MBEHXZ",
+      "?do_encoding@?$codecvt@_WDH@std@@MBEHXZ",
+      "?do_in@?$codecvt@_WDH@std@@MBEHAAHPBD1AAPBDPA_W3AAPA_W@Z",
+      "?do_out@?$codecvt@_WDH@std@@MBEHAAHPB_W1AAPB_WPAD3AAPAD@Z",
+      "?do_unshift@?$codecvt@_WDH@std@@MBEHAAHPAD1AAPAD@Z",
+      "?do_length@?$codecvt@_WDH@std@@MBEHAAHPBD1I@Z",
+  };
+  st.msvcp120_vtable_locimp = alloc_vtable("msvcp120.dll", k_locimp_syms, 3);
+  st.msvcp120_vtable_codecvt_base = alloc_vtable("msvcp120.dll", k_codecvt_base_syms, 6);
+  st.msvcp120_vtable_codecvt_wchar = alloc_vtable("msvcp120.dll", k_codecvt_wchar_syms, 10);
+
+  auto make_std_sb_vtable = [&](const char* ov_sym, const char* xs_sym, const char* sy_sym) -> uint32_t {
+    const uint32_t va = x86_guest_alloc(ctx, 15u * 4u, 1);
+    if (va && st.msvcp_vtable_sb) {
+      memcpy(ctx->mem.base + va, ctx->mem.base + st.msvcp_vtable_sb, 15u * 4u);
+      x86_mem_write32(ctx, va + 3u * 4u, trt_pe32_bind_dynamic("msvcp120.dll", ov_sym, 0, nullptr));
+      x86_mem_write32(ctx, va + 9u * 4u, trt_pe32_bind_dynamic("msvcp120.dll", xs_sym, 0, nullptr));
+      x86_mem_write32(ctx, va + 13u * 4u, trt_pe32_bind_dynamic("msvcp120.dll", sy_sym, 0, nullptr));
+    }
+    return va;
+  };
+  st.msvcp120_vtable_cout_sb = make_std_sb_vtable(
+      "__tiramisu_stdout_overflow", "__tiramisu_stdout_xsputn", "__tiramisu_stdout_sync");
+  st.msvcp120_vtable_cerr_sb = make_std_sb_vtable(
+      "__tiramisu_stderr_overflow", "__tiramisu_stderr_xsputn", "__tiramisu_stderr_sync");
 }
 
-trt_msvcp140_env make_pe32_msvcp_env(x86_context* ctx);
+trt_msvcp140_env make_pe32_msvcp_env(x86_context* ctx, u32 ver = 140);
+
+void x86_msvcp120_ensure_data(x86_context* ctx, x86_crt_state& st) {
+  if (!ctx || !ctx->mem.base) return;
+  x86_msvcp140_ensure_tables(ctx, st);
+  if (st.msvcp120_cout_va) return;
+
+  st.msvcp120_cout_sb_va = x86_guest_alloc(ctx, 64u, 1);
+  st.msvcp120_cerr_sb_va = x86_guest_alloc(ctx, 64u, 1);
+  st.msvcp120_cout_va = x86_guest_alloc(ctx, 96u, 1);
+  st.msvcp120_cerr_va = x86_guest_alloc(ctx, 96u, 1);
+  st.msvcp120_codecvt_wchar_id_va = x86_guest_alloc(ctx, 4u, 1);
+  st.msvcp120_finf_va = x86_guest_alloc(ctx, 4u, 1);
+  st.msvcp120_fnan_va = x86_guest_alloc(ctx, 4u, 1);
+  st.msvcp120_inf_va = x86_guest_alloc(ctx, 8u, 1);
+  st.msvcp120_nan_va = x86_guest_alloc(ctx, 8u, 1);
+
+  if (st.msvcp120_finf_va) x86_mem_write32(ctx, st.msvcp120_finf_va, 0x7f800000u);
+  if (st.msvcp120_fnan_va) x86_mem_write32(ctx, st.msvcp120_fnan_va, 0x7fc00000u);
+  if (st.msvcp120_inf_va) {
+    x86_mem_write32(ctx, st.msvcp120_inf_va, 0u);
+    x86_mem_write32(ctx, st.msvcp120_inf_va + 4u, 0x7ff00000u);
+  }
+  if (st.msvcp120_nan_va) {
+    x86_mem_write32(ctx, st.msvcp120_nan_va, 0u);
+    x86_mem_write32(ctx, st.msvcp120_nan_va + 4u, 0x7ff80000u);
+  }
+
+  const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, 120u);
+  if (st.msvcp120_cout_va && st.msvcp120_cout_sb_va) {
+    trt_msvcp120_init_std_ostream(&env, st.msvcp120_cout_va, st.msvcp120_cout_sb_va,
+                                  st.msvcp120_vtable_cout_sb, 0, false);
+  }
+  if (st.msvcp120_cerr_va && st.msvcp120_cerr_sb_va) {
+    trt_msvcp120_init_std_ostream(&env, st.msvcp120_cerr_va, st.msvcp120_cerr_sb_va,
+                                  st.msvcp120_vtable_cerr_sb, st.msvcp120_cout_va, true);
+  }
+}
 
 uint32_t pe32_sb_override_slot(x86_context* ctx, uint32_t sb_va, size_t slot_idx) {
   if (!ctx || !sb_va || !x86_span_mapped(ctx, sb_va, 4u)) return 0;
@@ -267,9 +372,25 @@ void pe32_vcall_sb_unlock(void* user, u64 sb_va) {
   const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
   trt_msvcp140_streambuf_unlock(&env, sb_va);
 }
+i32 pe32_emit_host_char(FILE* fp, i32 ch) {
+  if (ch != EOF) fputc(ch & 0xff, fp);
+  return ch & 0xff;
+}
+i64 pe32_emit_host_span(x86_context* ctx, FILE* fp, uint32_t src_va, i64 count) {
+  if (!ctx || !src_va || count <= 0 || !x86_span_mapped(ctx, src_va, static_cast<uint32_t>(count)))
+    return 0;
+  return static_cast<i64>(fwrite(ctx->mem.base + src_va, 1, static_cast<size_t>(count), fp));
+}
+
 i32 pe32_vcall_sb_overflow(void* user, u64 sb_va, i32 ch) {
   auto* ctx = static_cast<x86_context*>(user);
   const uint32_t sb = static_cast<uint32_t>(sb_va);
+  if (ctx && sb && x86_span_mapped(ctx, sb, 4u)) {
+    const x86_crt_state& st = x86_crt_for(ctx);
+    const uint32_t vptr = x86_mem_read32(ctx, sb);
+    if (vptr && vptr == st.msvcp120_vtable_cout_sb) return pe32_emit_host_char(stdout, ch);
+    if (vptr && vptr == st.msvcp120_vtable_cerr_sb) return pe32_emit_host_char(stderr, ch);
+  }
   if (const uint32_t fn = pe32_sb_override_slot(ctx, sb, 3)) {
     const uint32_t a = static_cast<uint32_t>(ch);
     return static_cast<i32>(static_cast<uint32_t>(pe32_call_thiscall(ctx, fn, sb, &a, 1)));
@@ -327,6 +448,14 @@ i64 pe32_vcall_sb_xsgetn(void* user, u64 sb_va, u64 dst_va, i64 count) {
 i64 pe32_vcall_sb_xsputn(void* user, u64 sb_va, u64 src_va, i64 count) {
   auto* ctx = static_cast<x86_context*>(user);
   const uint32_t sb = static_cast<uint32_t>(sb_va);
+  if (ctx && sb && x86_span_mapped(ctx, sb, 4u)) {
+    const x86_crt_state& st = x86_crt_for(ctx);
+    const uint32_t vptr = x86_mem_read32(ctx, sb);
+    if (vptr && vptr == st.msvcp120_vtable_cout_sb)
+      return pe32_emit_host_span(ctx, stdout, static_cast<uint32_t>(src_va), count);
+    if (vptr && vptr == st.msvcp120_vtable_cerr_sb)
+      return pe32_emit_host_span(ctx, stderr, static_cast<uint32_t>(src_va), count);
+  }
   if (const uint32_t fn = pe32_sb_override_slot(ctx, sb, 9)) {
     const uint64_t c = static_cast<uint64_t>(count);
     const uint32_t a[3] = {static_cast<uint32_t>(src_va),
@@ -384,6 +513,12 @@ u64 pe32_vcall_sb_setbuf(void* user, u64 sb_va, u64 buf_va, i64 count) {
 i32 pe32_vcall_sb_sync(void* user, u64 sb_va) {
   auto* ctx = static_cast<x86_context*>(user);
   const uint32_t sb = static_cast<uint32_t>(sb_va);
+  if (ctx && sb && x86_span_mapped(ctx, sb, 4u)) {
+    const x86_crt_state& st = x86_crt_for(ctx);
+    const uint32_t vptr = x86_mem_read32(ctx, sb);
+    if (vptr && vptr == st.msvcp120_vtable_cout_sb) return fflush(stdout) == 0 ? 0 : -1;
+    if (vptr && vptr == st.msvcp120_vtable_cerr_sb) return fflush(stderr) == 0 ? 0 : -1;
+  }
   if (const uint32_t fn = pe32_sb_override_slot(ctx, sb, 13)) {
     return static_cast<i32>(static_cast<uint32_t>(pe32_call_thiscall(ctx, fn, sb, nullptr, 0)));
   }
@@ -402,19 +537,135 @@ void pe32_vcall_sb_imbue(void* user, u64 sb_va, u64 loc_va) {
   trt_msvcp140_streambuf_imbue(&env, sb_va, loc_va);
 }
 
-trt_msvcp140_env make_pe32_msvcp_env(x86_context* ctx) {
+i32 pe32_vcall_codecvt_do_in(void* user, u64 self_va, u64 state_va, u64 from_va, u64 from_end_va,
+                             u64 from_next_va, u64 to_va, u64 to_end_va, u64 to_next_va) {
+  auto* ctx = static_cast<x86_context*>(user);
+  const uint32_t self = static_cast<uint32_t>(self_va);
+  if (ctx && self && ctx->seh_sentinel && ctx->running && x86_span_mapped(ctx, self, 4u)) {
+    const x86_crt_state& st = x86_crt_for(ctx);
+    const uint32_t vptr = x86_mem_read32(ctx, self);
+    if (vptr && vptr != st.msvcp120_vtable_codecvt_wchar &&
+        x86_span_mapped(ctx, vptr + 6u * 4u, 4u)) {
+      const uint32_t fn = x86_mem_read32(ctx, vptr + 6u * 4u);
+      if (fn && (trt_pe32_is_trap(fn) || x86_span_mapped(ctx, fn, 1u))) {
+        const uint32_t a[7] = {
+            static_cast<uint32_t>(state_va),     static_cast<uint32_t>(from_va),
+            static_cast<uint32_t>(from_end_va),  static_cast<uint32_t>(from_next_va),
+            static_cast<uint32_t>(to_va),        static_cast<uint32_t>(to_end_va),
+            static_cast<uint32_t>(to_next_va),
+        };
+        return static_cast<i32>(static_cast<uint32_t>(pe32_call_thiscall(ctx, fn, self, a, 7)));
+      }
+    }
+  }
+  const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, 120u);
+  return trt_msvcp120_codecvt_wchar_do_in(&env, self_va, state_va, from_va, from_end_va,
+                                          from_next_va, to_va, to_end_va, to_next_va);
+}
+
+i32 pe32_vcall_codecvt_do_out(void* user, u64 self_va, u64 state_va, u64 from_va, u64 from_end_va,
+                              u64 from_next_va, u64 to_va, u64 to_end_va, u64 to_next_va) {
+  auto* ctx = static_cast<x86_context*>(user);
+  const uint32_t self = static_cast<uint32_t>(self_va);
+  if (ctx && self && ctx->seh_sentinel && ctx->running && x86_span_mapped(ctx, self, 4u)) {
+    const x86_crt_state& st = x86_crt_for(ctx);
+    const uint32_t vptr = x86_mem_read32(ctx, self);
+    if (vptr && vptr != st.msvcp120_vtable_codecvt_wchar &&
+        x86_span_mapped(ctx, vptr + 7u * 4u, 4u)) {
+      const uint32_t fn = x86_mem_read32(ctx, vptr + 7u * 4u);
+      if (fn && (trt_pe32_is_trap(fn) || x86_span_mapped(ctx, fn, 1u))) {
+        const uint32_t a[7] = {
+            static_cast<uint32_t>(state_va),     static_cast<uint32_t>(from_va),
+            static_cast<uint32_t>(from_end_va),  static_cast<uint32_t>(from_next_va),
+            static_cast<uint32_t>(to_va),        static_cast<uint32_t>(to_end_va),
+            static_cast<uint32_t>(to_next_va),
+        };
+        return static_cast<i32>(static_cast<uint32_t>(pe32_call_thiscall(ctx, fn, self, a, 7)));
+      }
+    }
+  }
+  const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, 120u);
+  return trt_msvcp120_codecvt_wchar_do_out(&env, self_va, state_va, from_va, from_end_va,
+                                           from_next_va, to_va, to_end_va, to_next_va);
+}
+
+void pe32_vcall_facet_incref(void* user, u64 facet_va) {
+  auto* ctx = static_cast<x86_context*>(user);
+  const uint32_t f = static_cast<uint32_t>(facet_va);
+  if (ctx && f && ctx->seh_sentinel && ctx->running && x86_span_mapped(ctx, f, 4u)) {
+    const x86_crt_state& st = x86_crt_for(ctx);
+    const uint32_t vptr = x86_mem_read32(ctx, f);
+    if (vptr && vptr != st.msvcp120_vtable_locimp && vptr != st.msvcp120_vtable_codecvt_wchar &&
+        vptr != st.msvcp120_vtable_codecvt_base && x86_span_mapped(ctx, vptr + 4u, 4u)) {
+      const uint32_t fn = x86_mem_read32(ctx, vptr + 4u);
+      if (fn && (trt_pe32_is_trap(fn) || x86_span_mapped(ctx, fn, 1u))) {
+        pe32_call_thiscall(ctx, fn, f, nullptr, 0);
+        return;
+      }
+    }
+  }
+  const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, 120u);
+  trt_msvcp120_locale_facet_incref(&env, facet_va);
+}
+
+u64 pe32_vcall_facet_decref(void* user, u64 facet_va) {
+  auto* ctx = static_cast<x86_context*>(user);
+  const uint32_t f = static_cast<uint32_t>(facet_va);
+  if (ctx && f && ctx->seh_sentinel && ctx->running && x86_span_mapped(ctx, f, 4u)) {
+    const x86_crt_state& st = x86_crt_for(ctx);
+    const uint32_t vptr = x86_mem_read32(ctx, f);
+    if (vptr && vptr != st.msvcp120_vtable_locimp && vptr != st.msvcp120_vtable_codecvt_wchar &&
+        vptr != st.msvcp120_vtable_codecvt_base && x86_span_mapped(ctx, vptr + 8u, 4u)) {
+      const uint32_t fn = x86_mem_read32(ctx, vptr + 8u);
+      if (fn && (trt_pe32_is_trap(fn) || x86_span_mapped(ctx, fn, 1u))) {
+        return static_cast<uint32_t>(pe32_call_thiscall(ctx, fn, f, nullptr, 0));
+      }
+    }
+  }
+  const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, 120u);
+  return trt_msvcp120_locale_facet_decref(&env, facet_va);
+}
+
+void pe32_vcall_facet_dtor(void* user, u64 facet_va) {
+  auto* ctx = static_cast<x86_context*>(user);
+  const uint32_t f = static_cast<uint32_t>(facet_va);
+  if (ctx && f && ctx->seh_sentinel && ctx->running && x86_span_mapped(ctx, f, 4u)) {
+    const uint32_t vptr = x86_mem_read32(ctx, f);
+    if (vptr && x86_span_mapped(ctx, vptr, 4u)) {
+      const uint32_t fn = x86_mem_read32(ctx, vptr);
+      if (fn && (trt_pe32_is_trap(fn) || x86_span_mapped(ctx, fn, 1u))) {
+        const uint32_t fl = 1u;
+        pe32_call_thiscall(ctx, fn, f, &fl, 1);
+        return;
+      }
+    }
+  }
+  const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, 120u);
+  if (ctx && f && x86_span_mapped(ctx, f, 4u)) {
+    const x86_crt_state& st = x86_crt_for(ctx);
+    const uint32_t vptr = x86_mem_read32(ctx, f);
+    if (vptr == st.msvcp120_vtable_locimp) trt_msvcp120_locimp_dtor(&env, facet_va);
+    else if (vptr == st.msvcp120_vtable_codecvt_wchar) trt_msvcp120_codecvt_wchar_dtor(&env, facet_va);
+  }
+  if (ctx && f) x86_guest_free(ctx, f);
+}
+
+trt_msvcp140_env make_pe32_msvcp_env(x86_context* ctx, u32 ver) {
   x86_crt_state& st = x86_crt_for(ctx);
   x86_msvcp140_ensure_tables(ctx, st);
   trt_msvcp140_env env{};
   env.user = ctx;
   env.is_64 = false;
   env.ptr_size = 4;
+  env.msvcp_ver = ver;
   env.read_ptr = &pe32_read_ptr;
   env.write_ptr = &pe32_write_ptr;
   env.read_i32 = &pe32_read_i32;
   env.write_i32 = &pe32_write_i32;
   env.read_i64 = &pe32_read_i64;
   env.write_i64 = &pe32_write_i64;
+  env.read_u16 = &pe32_read_u16;
+  env.write_u16 = &pe32_write_u16;
   env.read_u8 = &pe32_read_u8;
   env.write_u8 = &pe32_write_u8;
   env.host_ptr = &pe32_host_ptr;
@@ -437,6 +688,11 @@ trt_msvcp140_env make_pe32_msvcp_env(x86_context* ctx) {
   env.vcall_sb_setbuf = &pe32_vcall_sb_setbuf;
   env.vcall_sb_sync = &pe32_vcall_sb_sync;
   env.vcall_sb_imbue = &pe32_vcall_sb_imbue;
+  env.vcall_codecvt_do_in = &pe32_vcall_codecvt_do_in;
+  env.vcall_codecvt_do_out = &pe32_vcall_codecvt_do_out;
+  env.vcall_facet_incref = &pe32_vcall_facet_incref;
+  env.vcall_facet_decref = &pe32_vcall_facet_decref;
+  env.vcall_facet_dtor = &pe32_vcall_facet_dtor;
   env.call_ios_pfunc = &pe32_call_ios_pfunc;
   env.throw_failure = &pe32_throw_failure;
   env.vtable_sb = st.msvcp_vtable_sb;
@@ -444,6 +700,9 @@ trt_msvcp140_env make_pe32_msvcp_env(x86_context* ctx) {
   env.vtable_istream = st.msvcp_vtable_istream;
   env.vtable_ostream = st.msvcp_vtable_ostream;
   env.vtable_iostream = st.msvcp_vtable_iostream;
+  env.vtable_codecvt_base = st.msvcp120_vtable_codecvt_base;
+  env.vtable_codecvt_wchar = st.msvcp120_vtable_codecvt_wchar;
+  env.vtable_locimp = st.msvcp120_vtable_locimp;
   env.vbtable_istream = st.msvcp_vbtable_istream;
   env.vbtable_ostream = st.msvcp_vbtable_ostream;
   env.vbtable_iostream1 = st.msvcp_vbtable_iostream1;
@@ -493,14 +752,188 @@ void pe32_sb_pbump(x86_context* ctx, uint32_t sb_va, i32 delta) {
 
 }  // namespace
 
+static uint32_t x86_resolve_msvcp_data_export(x86_context* ctx, const char* module,
+                                              const char* symbol) {
+  if (!ctx || !ctx->mem.base || !module || !symbol) return 0;
+  if (strncasecmp(module, "msvcp120", 8) != 0) return 0;
+  x86_crt_state& st = x86_crt_for(ctx);
+  x86_msvcp120_ensure_data(ctx, st);
+  if (sym_eq(symbol, "??_7?$codecvt@_WDH@std@@6B@")) return st.msvcp120_vtable_codecvt_wchar;
+  if (sym_eq(symbol, "??_7codecvt_base@std@@6B@")) return st.msvcp120_vtable_codecvt_base;
+  if (sym_eq(symbol, "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"))
+    return st.msvcp120_cout_va;
+  if (sym_eq(symbol, "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A"))
+    return st.msvcp120_cerr_va;
+  if (sym_eq(symbol, "?id@?$codecvt@_WDH@std@@2V0locale@2@A"))
+    return st.msvcp120_codecvt_wchar_id_va;
+  if (sym_eq(symbol, "_FInf")) return st.msvcp120_finf_va;
+  if (sym_eq(symbol, "_FNan")) return st.msvcp120_fnan_va;
+  if (sym_eq(symbol, "_Inf"))  return st.msvcp120_inf_va;
+  if (sym_eq(symbol, "_Nan"))  return st.msvcp120_nan_va;
+  return 0;
+}
+
 static int x86_special_msvcp140(x86_context* ctx, const char* module,
                                 const char* symbol, const uint32_t* args,
                                 uint32_t* out) {
   if (!ctx || !module || !symbol) return 0;
   const bool is_msvcp140 = strncasecmp(module, "msvcp140", 8) == 0;
-  if (!is_msvcp140 && symbol[0] != '?') return 0;
+  const bool is_msvcp120 = strncasecmp(module, "msvcp120", 8) == 0;
+  if (!is_msvcp140 && !is_msvcp120 && symbol[0] != '?') return 0;
+  const u32 ver = is_msvcp120 ? 120u : 140u;
 
   const uint32_t self = ctx->regs.ecx;
+
+  if (const uint32_t data_va = x86_resolve_msvcp_data_export(ctx, module, symbol)) {
+    *out = data_va;
+    return 1;
+  }
+
+  if (sym_eq(symbol, "?uncaught_exception@std@@YA_NXZ")) {
+    *out = static_cast<uint32_t>(trt_msvcp120_uncaught_exception() ? 1u : 0u);
+    return 1;
+  }
+
+  // Synthesized cout / cerr host-stream traps
+  if (sym_eq(symbol, "__tiramisu_stdout_overflow")) {
+    *out = static_cast<uint32_t>(pe32_emit_host_char(stdout, static_cast<i32>(args[0])));
+    return 1;
+  }
+  if (sym_eq(symbol, "__tiramisu_stderr_overflow")) {
+    *out = static_cast<uint32_t>(pe32_emit_host_char(stderr, static_cast<i32>(args[0])));
+    return 1;
+  }
+  if (sym_eq(symbol, "__tiramisu_stdout_xsputn")) {
+    pe32_ret_i64(ctx, out, pe32_emit_host_span(ctx, stdout, args[0], pe32_i64_arg(args[1], args[2])));
+    return 1;
+  }
+  if (sym_eq(symbol, "__tiramisu_stderr_xsputn")) {
+    pe32_ret_i64(ctx, out, pe32_emit_host_span(ctx, stderr, args[0], pe32_i64_arg(args[1], args[2])));
+    return 1;
+  }
+  if (sym_eq(symbol, "__tiramisu_stdout_sync")) {
+    *out = static_cast<uint32_t>(fflush(stdout) == 0 ? 0 : -1);
+    return 1;
+  }
+  if (sym_eq(symbol, "__tiramisu_stderr_sync")) {
+    *out = static_cast<uint32_t>(fflush(stderr) == 0 ? 0 : -1);
+    return 1;
+  }
+
+  // _Yarn<char>::operator=(const char*)
+  if (sym_eq(symbol, "??4?$_Yarn@D@std@@QAEAAV01@PBD@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_yarn_assign_cstr(&env, self, args[0]));
+    return 1;
+  }
+
+  // locale::facet & _Locimp
+  if (sym_eq(symbol, "?_Incref@facet@locale@std@@UAEXXZ")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    trt_msvcp120_locale_facet_incref(&env, self);
+    *out = 0;
+    return 1;
+  }
+  if (sym_eq(symbol, "?_Decref@facet@locale@std@@UAEPAV123@XZ")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_locale_facet_decref(&env, self));
+    return 1;
+  }
+  if (sym_eq(symbol, "?_New_Locimp@_Locimp@locale@std@@CAPAV123@ABV123@@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_locimp_new_copy(&env, args[0]));
+    return 1;
+  }
+  if (sym_eq(symbol, "?_Locimp_Addfac@_Locimp@locale@std@@CAXPAV123@PAVfacet@23@I@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    trt_msvcp120_locimp_addfac(&env, args[0], args[1], args[2]);
+    *out = 0;
+    return 1;
+  }
+  if (sym_eq(symbol, "??_E_Locimp@locale@std@@MAEPAXI@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    trt_msvcp120_locimp_dtor(&env, self);
+    if (args[0] & 1u) x86_guest_free(ctx, self);
+    *out = self;
+    return 1;
+  }
+
+  // codecvt<wchar_t, char, int> & codecvt_base
+  if (sym_eq(symbol, "??0?$codecvt@_WDH@std@@QAE@I@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_codecvt_wchar_ctor(&env, self, args[0]));
+    return 1;
+  }
+  if (sym_eq(symbol, "??_E?$codecvt@_WDH@std@@MAEPAXI@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    trt_msvcp120_codecvt_wchar_dtor(&env, self);
+    if (args[0] & 1u) x86_guest_free(ctx, self);
+    *out = self;
+    return 1;
+  }
+  if (sym_eq(symbol, "??_Ecodecvt_base@std@@MAEPAXI@Z")) {
+    if (args[0] & 1u) x86_guest_free(ctx, self);
+    *out = self;
+    return 1;
+  }
+  if (sym_eq(symbol, "?_Getcat@?$codecvt@_WDH@std@@SAIPAPBVfacet@locale@2@PBV42@@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_codecvt_wchar_getcat(&env, args[0], args[1]));
+    return 1;
+  }
+  if (sym_eq(symbol, "?in@?$codecvt@_WDH@std@@QBEHAAHPBD1AAPBDPA_W3AAPA_W@Z") ||
+      sym_eq(symbol, "?do_in@?$codecvt@_WDH@std@@MBEHAAHPBD1AAPBDPA_W3AAPA_W@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    const bool virt = symbol[1] == 'i';
+    *out = static_cast<uint32_t>(
+        virt ? trt_msvcp120_codecvt_wchar_in(&env, self, args[0], args[1], args[2], args[3], args[4], args[5], args[6])
+             : trt_msvcp120_codecvt_wchar_do_in(&env, self, args[0], args[1], args[2], args[3], args[4], args[5], args[6]));
+    return 1;
+  }
+  if (sym_eq(symbol, "?out@?$codecvt@_WDH@std@@QBEHAAHPB_W1AAPB_WPAD3AAPAD@Z") ||
+      sym_eq(symbol, "?do_out@?$codecvt@_WDH@std@@MBEHAAHPB_W1AAPB_WPAD3AAPAD@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    const bool virt = symbol[1] == 'o';
+    *out = static_cast<uint32_t>(
+        virt ? trt_msvcp120_codecvt_wchar_out(&env, self, args[0], args[1], args[2], args[3], args[4], args[5], args[6])
+             : trt_msvcp120_codecvt_wchar_do_out(&env, self, args[0], args[1], args[2], args[3], args[4], args[5], args[6]));
+    return 1;
+  }
+  if (sym_eq(symbol, "?do_always_noconv@codecvt_base@std@@MBE_NXZ") ||
+      sym_eq(symbol, "?do_always_noconv@?$codecvt@_WDH@std@@MBE_NXZ")) {
+    *out = 0u;
+    return 1;
+  }
+  if (sym_eq(symbol, "?do_max_length@codecvt_base@std@@MBEHXZ")) { *out = 1u; return 1; }
+  if (sym_eq(symbol, "?do_encoding@codecvt_base@std@@MBEHXZ")) { *out = 1u; return 1; }
+  if (sym_eq(symbol, "?do_max_length@?$codecvt@_WDH@std@@MBEHXZ")) { *out = 5u; return 1; }
+  if (sym_eq(symbol, "?do_encoding@?$codecvt@_WDH@std@@MBEHXZ")) { *out = 0u; return 1; }
+  if (sym_eq(symbol, "?do_unshift@?$codecvt@_WDH@std@@MBEHAAHPAD1AAPAD@Z")) {
+    if (args[3] && x86_span_mapped(ctx, args[3], 4u)) x86_mem_write32(ctx, args[3], args[1]);
+    *out = 0u;
+    return 1;
+  }
+  if (sym_eq(symbol, "?do_length@?$codecvt@_WDH@std@@MBEHAAHPBD1I@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    u32 max_chars = args[3];
+    if (max_chars > 256u) max_chars = 256u;
+    const u64 scratch = max_chars ? pe32_alloc(ctx, static_cast<size_t>(max_chars) * 2u) : 0;
+    const u64 fn_va = pe32_alloc(ctx, 4u);
+    const u64 tn_va = pe32_alloc(ctx, 4u);
+    if (scratch && fn_va && tn_va) {
+      x86_mem_write32(ctx, static_cast<uint32_t>(fn_va), args[1]);
+      x86_mem_write32(ctx, static_cast<uint32_t>(tn_va), static_cast<uint32_t>(scratch));
+      trt_msvcp120_codecvt_wchar_do_in(&env, self, args[0], args[1], args[2], fn_va,
+                                       scratch, scratch + static_cast<u64>(max_chars) * 2u, tn_va);
+      *out = x86_mem_read32(ctx, static_cast<uint32_t>(fn_va)) - args[1];
+    } else {
+      *out = 0u;
+    }
+    if (scratch) pe32_free(ctx, scratch);
+    if (fn_va) pe32_free(ctx, fn_va);
+    if (tn_va) pe32_free(ctx, tn_va);
+    return 1;
+  }
 
   // _Xlength_error: log + raise MSVC C++ exception (0xE06D7363).
   if (sym_eq(symbol, "?_Xlength_error@std@@YAXPBD@Z")) {
@@ -546,45 +979,50 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
 
   // basic_ios<char>
   if (sym_eq(symbol, "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IAE@XZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp140_basic_ios_ctor(&env, self));
     return 1;
   }
   if (sym_eq(symbol, "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UAE@XZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     trt_msvcp140_basic_ios_dtor(&env, self);
     *out = self;
     return 1;
   }
   if (sym_eq(symbol, "??_E?$basic_ios@DU?$char_traits@D@std@@@std@@UAEPAXI@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     trt_msvcp140_basic_ios_dtor(&env, self);
     if (args[0] & 1u) x86_guest_free(ctx, self);
     *out = self;
     return 1;
   }
   if (sym_eq(symbol, "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QAEXH_N@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     trt_msvcp140_basic_ios_clear(&env, self, static_cast<i32>(args[0]), (args[1] & 0xffu) != 0);
     *out = 0;
     return 1;
   }
   if (sym_eq(symbol, "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QAEXH_N@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     trt_msvcp140_basic_ios_setstate(&env, self, static_cast<i32>(args[0]), (args[1] & 0xffu) != 0);
     *out = 0;
     return 1;
   }
   if (sym_eq(symbol, "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QBEPAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@XZ") ||
       sym_eq(symbol, "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QBEPAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp140_basic_ios_rdbuf_get(&env, self));
     return 1;
   }
   if (sym_eq(symbol, "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QBEPAV?$basic_ostream@DU?$char_traits@D@std@@@std@@XZ") ||
       sym_eq(symbol, "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QBEPAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp140_basic_ios_tie_get(&env, self));
+    return 1;
+  }
+  if (sym_eq(symbol, "?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QBEDD@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_basic_ios_widen(&env, self, static_cast<u8>(args[0] & 0xffu)));
     return 1;
   }
   if (sym_eq(symbol, "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QBEDXZ")) {
@@ -596,37 +1034,37 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
 
   // basic_streambuf<char>
   if (sym_eq(symbol, "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAE@XZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp140_streambuf_ctor(&env, self));
     return 1;
   }
   if (sym_eq(symbol, "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UAE@XZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     trt_msvcp140_streambuf_dtor(&env, self);
     *out = self;
     return 1;
   }
   if (sym_eq(symbol, "??_E?$basic_streambuf@DU?$char_traits@D@std@@@std@@UAEPAXI@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     trt_msvcp140_streambuf_dtor(&env, self);
     if (args[0] & 1u) x86_guest_free(ctx, self);
     *out = self;
     return 1;
   }
   if (sym_eq(symbol, "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXXZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     trt_msvcp140_streambuf_init_empty(&env, self);
     *out = 0;
     return 1;
   }
   if (sym_eq(symbol, "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UAEXXZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     trt_msvcp140_streambuf_lock(&env, self);
     *out = 0;
     return 1;
   }
   if (sym_eq(symbol, "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UAEXXZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     trt_msvcp140_streambuf_unlock(&env, self);
     *out = 0;
     return 1;
@@ -637,7 +1075,7 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
     return 1;
   }
   if (sym_eq(symbol, "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHH@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp140_streambuf_pbackfail(&env, self, static_cast<i32>(args[0])));
     return 1;
   }
@@ -646,41 +1084,63 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
     return 1;
   }
   if (sym_eq(symbol, "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHXZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp140_streambuf_uflow(&env, self));
     return 1;
   }
+  if (sym_eq(symbol, "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHXZ")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_streambuf_sgetc(&env, self));
+    return 1;
+  }
+  if (sym_eq(symbol, "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHXZ")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_streambuf_sbumpc(&env, self));
+    return 1;
+  }
+  if (sym_eq(symbol, "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHXZ")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_streambuf_snextc(&env, self));
+    return 1;
+  }
+  if (sym_eq(symbol, "?sgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAE_JPAD_J@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    pe32_ret_i64(ctx, out, trt_msvcp120_streambuf_sgetn(&env, self, args[0], pe32_i64_arg(args[1], args[2])));
+    return 1;
+  }
   if (sym_eq(symbol, "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHD@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp140_streambuf_sputc(&env, self, static_cast<i32>(args[0] & 0xffu)));
     return 1;
   }
   if (sym_eq(symbol, "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAE_JPBD_J@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     pe32_ret_i64(ctx, out, trt_msvcp140_streambuf_sputn(&env, self, args[0], pe32_i64_arg(args[1], args[2])));
     return 1;
   }
   if (sym_eq(symbol, "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE_JPBD_J@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     pe32_ret_i64(ctx, out, trt_msvcp140_streambuf_xsputn(&env, self, args[0], pe32_i64_arg(args[1], args[2])));
     return 1;
   }
   if (sym_eq(symbol, "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE_JPAD_J@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     pe32_ret_i64(ctx, out, trt_msvcp140_streambuf_xsgetn(&env, self, args[0], pe32_i64_arg(args[1], args[2])));
     return 1;
   }
   if (sym_eq(symbol, "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2@_JHH@Z") ||
-      sym_eq(symbol, "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+      sym_eq(symbol, "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2") ||
+      sym_eq(symbol, "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@H@2@_JHH@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp140_streambuf_seekoff(
         &env, self, args[0], pe32_i64_arg(args[1], args[2]),
         static_cast<i32>(args[3]), static_cast<i32>(args[4])));
     return 1;
   }
   if (sym_eq(symbol, "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2@V32@H@Z") ||
-      sym_eq(symbol, "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+      sym_eq(symbol, "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@U_Mbstatet@@@2") ||
+      sym_eq(symbol, "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@H@2@V32@H@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     const uint32_t pos_va = ctx->regs.esp + 8u;
     *out = static_cast<uint32_t>(trt_msvcp140_streambuf_seekpos(
         &env, self, args[0], pos_va, static_cast<i32>(args[7])));
@@ -867,13 +1327,39 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
     *out = static_cast<uint32_t>(trt_msvcp140_basic_istream_tellg(&env, self, args[0]));
     return 1;
   }
+  if (sym_eq(symbol, "??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QAEXXZ")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    trt_msvcp120_basic_istream_vbase_dtor(&env, self);
+    *out = 0;
+    return 1;
+  }
+  if (sym_eq(symbol, "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QAE_N_N@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = trt_msvcp120_basic_istream_ipfx(&env, self, (args[0] & 0xffu) != 0) ? 1u : 0u;
+    return 1;
+  }
+  if (sym_eq(symbol, "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEHXZ")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_basic_istream_get(&env, self));
+    return 1;
+  }
+  if (sym_eq(symbol, "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV01@AAM@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_basic_istream_read_float(&env, self, args[0]));
+    return 1;
+  }
+  if (sym_eq(symbol, "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV01@AAN@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_basic_istream_read_double(&env, self, args[0]));
+    return 1;
+  }
 
   // basic_ostream<char>
   if (sym_eq(symbol, "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z") ||
       sym_eq(symbol, "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z") ||
       sym_eq(symbol, "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z") ||
       sym_eq(symbol, "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_t")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     const bool has_isstd = strstr(symbol, "_N@Z") != nullptr ||
                            sym_eq(symbol, "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_t");
     const bool isstd = has_isstd ? ((args[1] & 0xffu) != 0) : false;
@@ -883,24 +1369,52 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
     return 1;
   }
   if (sym_eq(symbol, "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@XZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp140_basic_ostream_flush(&env, self));
     return 1;
   }
   if (sym_eq(symbol, "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEXXZ")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     trt_msvcp140_basic_ostream_osfx(&env, self);
     *out = 0;
     return 1;
   }
+  if (sym_eq(symbol, "?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@D@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(
+        trt_msvcp120_basic_ostream_put(&env, self, static_cast<u8>(args[0] & 0xffu)));
+    return 1;
+  }
+  if (sym_eq(symbol, "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@H@2@XZ")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_basic_ostream_tellp(&env, self, args[0]));
+    return 1;
+  }
   if (sym_eq(symbol, "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@PBD_J@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(trt_msvcp140_basic_ostream_write(
         &env, self, args[0], pe32_i64_arg(args[1], args[2])));
     return 1;
   }
+  if (sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@G@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(
+        trt_msvcp120_basic_ostream_print_ulong(&env, self, args[0] & 0xffffu));
+    return 1;
+  }
+  if (sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@I@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(trt_msvcp120_basic_ostream_print_ulong(&env, self, args[0]));
+    return 1;
+  }
+  if (sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@_N@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(
+        trt_msvcp120_basic_ostream_print_bool(&env, self, (args[0] & 0xffu) != 0));
+    return 1;
+  }
   if (sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@N@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     const uint64_t bits = static_cast<uint64_t>(args[0]) | (static_cast<uint64_t>(args[1]) << 32);
     double d = 0.0;
     memcpy(&d, &bits, sizeof(d));
@@ -908,16 +1422,22 @@ static int x86_special_msvcp140(x86_context* ctx, const char* module,
     return 1;
   }
   if (sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@M@Z")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     float f = 0.0f;
     memcpy(&f, &args[0], sizeof(f));
     *out = static_cast<uint32_t>(
         trt_msvcp140_basic_ostream_print_double(&env, self, static_cast<double>(f)));
     return 1;
   }
+  if (sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@P6AAAV01@AAV01@@Z@Z")) {
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
+    *out = static_cast<uint32_t>(
+        trt_msvcp120_basic_ostream_print_func_ostream(&env, self, args[0]));
+    return 1;
+  }
   if (sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@P6AAAVios_base@1@AAV21@@Z@Z") ||
       sym_eq(symbol, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@P6AAAVios_base@1@AAV21@@Z@")) {
-    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx);
+    const trt_msvcp140_env env = make_pe32_msvcp_env(ctx, ver);
     *out = static_cast<uint32_t>(
         trt_msvcp140_basic_ostream_print_func_ios_base(&env, self, args[0]));
     return 1;

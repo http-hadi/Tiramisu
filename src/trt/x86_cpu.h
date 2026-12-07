@@ -354,5 +354,7 @@ void x86_update_flags_logic(x86_context* ctx, uint32_t result);
 // When guest calls an imported function, this resolves and calls the 64-bit bridge
 // Returns the 32-bit result
 uint32_t x86_call_bridge(x86_context* ctx, const char* module, const char* symbol, uint32_t* args, int nargs);
+void x86_patch_pe32_data_imports(x86_context* ctx, uint32_t img_guest_va, uint32_t img_size);
+void x86_crt_reset(x86_context* ctx);
 
 #endif // TRT_X86_CPU_H

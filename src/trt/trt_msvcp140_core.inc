@@ -1,16 +1,17 @@
-// trt_msvcp140_core.inc — shared msvcp140 iostream/locale/MP core for the
-// Wine-port "having" engine (module 2).
+// trt_msvcp140_core.inc — shared msvcp120 / msvcp140 iostream/locale/MP core
+// for the Wine-port "having" engine (modules 2 & 3).
 //
 // Included by src/trt/bridge_msvcrt.cpp (compiled into libtrt.a). DEFINES
-// every trt_msvcp140_* function declared in src/trt/bridge_msvcrt.h — the
-// single shared host implementation used by BOTH lanes:
-//   - PE64 bridge table (k_msvcp140_fns in bridge_msvcrt.cpp)
+// every trt_msvcp140_* and trt_msvcp120_* function declared in
+// src/trt/bridge_msvcrt.h — the single shared host implementation used by BOTH:
+//   - PE64 bridge tables (k_msvcp140_fns & k_msvcp120_fns in bridge_msvcrt.cpp)
 //   - PE32 trap lane (x86_special_msvcp140 in x86_bridge.cpp / x86_msvcp140.inc)
+// Parameterized by env->msvcp_ver (140 vs 120, e.g. locale sizeof 8/16 vs 4/8).
 // One implementation, two calling conventions; never duplicate logic.
 //
-// Wine source: dlls/msvcp90/{ios.c, locale.c, exception.c, msvcp90.h}
-// compiled for _MSVCP_VER=140 per dlls/msvcp140/Makefile.in at pinned
-// commit 42c95e676ec8 (wine-mirror/wine, Release 12.0-rc1, 2026-12-04).
+// Wine source: dlls/msvcp90/{ios.c, locale.c, string.c, exception.c, msvcp90.h}
+// compiled for _MSVCP_VER=120 / 140 per dlls/msvcp{120,140}/Makefile.in at
+// pinned commit 42c95e676ec8 (wine-mirror/wine, Release 12.0-rc1, 2026-12-04).
 // Attribution: see THIRD-PARTY.md and THIRD_PARTY_NOTICES.md (LGPL-2.1).
 //
 // POSIX->UWP adapter mapping (~/workspace/wine-port-design.md section 3):
@@ -22,13 +23,19 @@
 //   No host pointers ever appear in PE32 guest memory.
 // - C++ EH throw: Wine _CxxThrowException -> existing crt__CxxThrowException
 //   (PE64) / x86_raise_guest_or_halt 0xE06D7363 (PE32). Catch/unwind out of scope.
-// - Locale/facets: Wine locale.c -> C-locale pass-through for codecvt<char>,
-//   locale pointer management for imbue, portable snprintf for operator<<(double).
-//   Full dynamic locale facet registry excluded (out of scope).
+// - Locale/facets: Wine locale.c -> codecvt<char> pass-through, codecvt<wchar>
+//   UTF-16/byte conversion (page 0 C-locale + 65001 UTF-8), _Locimp facet vector
+//   store (_New_Locimp / _Locimp_Addfac), locale pointer management for imbue,
+//   C-locale portable float/double/int/bool formatting & parsing.
+// - _Yarn<char>::op= / _New_Locimp: not in Wine msvcp90.spec; verified against
+//   MSVC ABI and Wine internal string.c:1633 / locale.c:12164 layouts.
 // - _MP_*: Wine msvcp140.spec @ 42c95e676ec8 marks these @ stub; implemented
 //   as pure 5x32-bit-limb arithmetic matching MSVC STL <random> _MP_arr.
 
+#include <ctype.h>
+#include <errno.h>
 #include <limits.h>
+#include <locale.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,9 +54,13 @@ enum msvcp140_fmtflags : i32 {
   kFmtRight = 0x0080,
   kFmtInternal = 0x0100,
   kFmtDec = 0x0200,
-  kFmtFixed = 0x2000,
+  kFmtOct = 0x0400,
+  kFmtHex = 0x0800,
   kFmtScientific = 0x1000,
+  kFmtFixed = 0x2000,
+  kFmtBoolalpha = 0x4000,
   kFmtAdjustfield = kFmtLeft | kFmtRight | kFmtInternal,
+  kFmtBasefield = kFmtDec | kFmtOct | kFmtHex,
   kFmtFloatfield = kFmtFixed | kFmtScientific,
   kFmtMask = 0xffff
 };
@@ -81,16 +92,9 @@ enum msvcp140_codecvt_res : i32 {
   kCodecvtNoconv = 3
 };
 
-// Exact MSVC ABI offsets verified against Wine dlls/msvcp90/msvcp90.h,
-// dlls/msvcp90/ios.c, and dlls/msvcp140/Makefile.in (_MSVCP_VER=140,
-// BASIC_IOS_VTORDISP=1) at pinned commit 42c95e676ec8.
-// Note on 32-bit vs 64-bit offsets:
-//   - msvcp90.h:29-31 defines streamsize/streamoff as INT64 when _MSVCP_VER>=100.
-//   - ios.c:158-164 defines basic_istream_char as { vbtable*, streamsize count }.
-//     On MSVC x86 (/Zp8), INT64 aligns to 8 bytes after the 4-byte vbptr,
-//     placing count (_Chcount) at offset 8 and making sizeof(basic_istream_char)==16
-//     on both 32-bit and 64-bit; hence basic_iostream_char::base2 (ios.c:174-180)
-//     starts at offset 16 on both lanes.
+constexpr i32 kLcCtype = 2;
+constexpr u64 kLocaleLockKey = 0x7FFE1201ULL;
+
 struct msvcp140_abi_offsets {
   // basic_streambuf<char>
   u32 sb_rbuf, sb_wbuf, sb_prbuf, sb_pwbuf;
@@ -106,18 +110,35 @@ struct msvcp140_abi_offsets {
   // basic_istream<char> & basic_iostream<char>
   u32 is_chcount;
   u32 iostream_base2;
-  // locale
+  // locale, _Yarn<char>, locale::facet, _Locimp, _Cvtvec, codecvt<wchar>
   u32 loc_size;
+  u32 loc_ptr_off;
+  u32 yarn_null_off;
+  u32 yarn_size;
+  u32 facet_refs;
+  u32 facet_size;
+  u32 locimp_facetvec;
+  u32 locimp_facet_cnt;
+  u32 locimp_catmask;
+  u32 locimp_transparent;
+  u32 locimp_name;
+  u32 locimp_size;
+  u32 codecvt_cvt;
+  u32 codecvt_size;
 };
 
-static inline msvcp140_abi_offsets get_abi_offsets(bool is_64) {
+static inline msvcp140_abi_offsets get_abi_offsets(bool is_64, u32 msvcp_ver = 140) {
+  const bool ver140 = (msvcp_ver == 0 || msvcp_ver >= 140);
   if (is_64) {
     return {
         /* sb */ 8, 16, 24, 32, 40, 48, 56, 64, 72, 76, 80, 88, 96, 104,
         /* ib */ 8, 16, 20, 24, 32, 40, 48, 56, 64,
         /* bios */ 72, 80, 88, 96,
         /* is / iostream */ 8, 16,
-        /* loc */ 16,
+        /* loc */ ver140 ? 16u : 8u, ver140 ? 8u : 0u,
+        /* yarn / facet */ 8, 16, 8, 16,
+        /* locimp */ 16, 24, 32, 36, 40, 56,
+        /* codecvt<wchar> */ 16, 64,
     };
   }
   return {
@@ -125,8 +146,15 @@ static inline msvcp140_abi_offsets get_abi_offsets(bool is_64) {
       /* ib */ 8, 12, 16, 20, 24, 32, 40, 44, 48,
       /* bios */ 56, 60, 64, 72,
       /* is / iostream */ 8, 16,
-      /* loc */ 8,
+      /* loc */ ver140 ? 8u : 4u, ver140 ? 4u : 0u,
+      /* yarn / facet */ 4, 8, 4, 8,
+      /* locimp */ 8, 12, 16, 20, 24, 32,
+      /* codecvt<wchar> */ 8, 52,
   };
+}
+
+static inline msvcp140_abi_offsets get_abi_offsets_env(const trt_msvcp140_env* env) {
+  return get_abi_offsets(env->is_64, env->msvcp_ver);
 }
 
 static inline u64 get_basic_ios_va(const trt_msvcp140_env* env, u64 stream_va) {
@@ -190,6 +218,57 @@ static inline void sb_pbump_inline(const trt_msvcp140_env* env, const msvcp140_a
   env->write_i32(env->user, pwsize, cnt - delta);
 }
 
+static inline u16 read_u16_safe(const trt_msvcp140_env* env, u64 va) {
+  if (env->read_u16) return env->read_u16(env->user, va);
+  return (u16)env->read_u8(env->user, va) | ((u16)env->read_u8(env->user, va + 1) << 8);
+}
+
+static inline void write_u16_safe(const trt_msvcp140_env* env, u64 va, u16 val) {
+  if (env->write_u16) {
+    env->write_u16(env->user, va, val);
+    return;
+  }
+  env->write_u8(env->user, va, (u8)(val & 0xffu));
+  env->write_u8(env->user, va + 1, (u8)(val >> 8));
+}
+
+static inline i32 sb_sgetc_inline(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                                  u64 sb_va) {
+  if (!sb_va) return -1;
+  if (sb_gnavail(env, off, sb_va) > 0) {
+    const u64 prpos = env->read_ptr(env->user, sb_va + off.sb_prpos);
+    const u64 cur = prpos ? env->read_ptr(env->user, prpos) : 0;
+    return cur ? (i32)env->read_u8(env->user, cur) : -1;
+  }
+  return env->vcall_sb_underflow ? env->vcall_sb_underflow(env->user, sb_va) : -1;
+}
+
+static inline i32 sb_sbumpc_inline(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                                   u64 sb_va) {
+  if (!sb_va) return -1;
+  if (sb_gnavail(env, off, sb_va) > 0) {
+    const u64 prpos = env->read_ptr(env->user, sb_va + off.sb_prpos);
+    const u64 cur = prpos ? env->read_ptr(env->user, prpos) : 0;
+    if (!cur) return -1;
+    const i32 ret = (i32)env->read_u8(env->user, cur);
+    sb_gbump_inline(env, off, sb_va, 1);
+    return ret;
+  }
+  return env->vcall_sb_uflow ? env->vcall_sb_uflow(env->user, sb_va)
+                             : trt_msvcp140_streambuf_uflow(env, sb_va);
+}
+
+static inline i32 sb_snextc_inline(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                                   u64 sb_va) {
+  if (!sb_va) return -1;
+  if (sb_gnavail(env, off, sb_va) > 1) {
+    sb_gbump_inline(env, off, sb_va, 1);
+    return sb_sgetc_inline(env, off, sb_va);
+  }
+  if (sb_sbumpc_inline(env, off, sb_va) == -1) return -1;
+  return sb_sgetc_inline(env, off, sb_va);
+}
+
 // Wine dlls/msvcp90/ios.c (basic_ostream_char_sentry_create / destroy @ 42c95e676ec8)
 static bool ostream_sentry_create(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
                                   u64 ostr_va) {
@@ -215,22 +294,12 @@ static void ostream_sentry_destroy(const trt_msvcp140_env* env, const msvcp140_a
 
 // Wine dlls/msvcp90/ios.c (basic_istream_char_sentry_create / destroy @ 42c95e676ec8)
 static bool istream_sentry_create(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
-                                  u64 istr_va) {
+                                  u64 istr_va, bool noskip = true) {
   const u64 bios_va = get_basic_ios_va(env, istr_va);
   if (!bios_va) return false;
   const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
   if (sb_va && env->vcall_sb_lock) env->vcall_sb_lock(env->user, sb_va);
-  i32 state = env->read_i32(env->user, bios_va + off.ib_state);
-  if (state == kIoGoodbit) {
-    const u64 tie_va = env->read_ptr(env->user, bios_va + off.bios_stream);
-    if (tie_va) trt_msvcp140_basic_ostream_flush(env, tie_va);
-    state = env->read_i32(env->user, bios_va + off.ib_state);
-  }
-  if (state != kIoGoodbit) {
-    trt_msvcp140_basic_ios_setstate(env, bios_va, kIoFailbit, false);
-    return false;
-  }
-  return true;
+  return trt_msvcp120_basic_istream_ipfx(env, istr_va, noskip);
 }
 
 static void istream_sentry_destroy(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
@@ -239,6 +308,98 @@ static void istream_sentry_destroy(const trt_msvcp140_env* env, const msvcp140_a
   if (!bios_va) return;
   const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
   if (sb_va && env->vcall_sb_unlock) env->vcall_sb_unlock(env->user, sb_va);
+}
+
+static i32 ostream_emit_padded(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                               u64 bios_va, u64 sb_va, const char* out_str, int len,
+                               bool allow_internal_prefix) {
+  i32 err_state = kIoGoodbit;
+  const i32 fmtfl = env->read_i32(env->user, bios_va + off.ib_fmtfl);
+  const i64 wide = env->read_i64(env->user, bios_va + off.ib_wide);
+  i64 pad = (wide > len) ? (wide - len) : 0;
+  env->write_i64(env->user, bios_va + off.ib_wide, 0);
+  const u8 fill = env->read_u8(env->user, bios_va + off.bios_fillch);
+  const i32 adj = fmtfl & kFmtAdjustfield;
+  const char* p = out_str;
+  int rem = len;
+
+  if (allow_internal_prefix && (adj & kFmtInternal) && rem > 0) {
+    if (p[0] == '-' || p[0] == '+') {
+      if (trt_msvcp140_streambuf_sputc(env, sb_va, (u8)*p) == -1) err_state = kIoBadbit;
+      ++p;
+      --rem;
+    } else if (rem >= 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+      if (trt_msvcp140_streambuf_sputc(env, sb_va, (u8)p[0]) == -1 ||
+          trt_msvcp140_streambuf_sputc(env, sb_va, (u8)p[1]) == -1) {
+        err_state = kIoBadbit;
+      }
+      p += 2;
+      rem -= 2;
+    }
+  }
+  if (err_state == kIoGoodbit && adj != kFmtLeft) {
+    while (pad-- > 0) {
+      if (trt_msvcp140_streambuf_sputc(env, sb_va, fill) == -1) {
+        err_state = kIoBadbit;
+        break;
+      }
+    }
+  }
+  if (err_state == kIoGoodbit) {
+    for (int i = 0; i < rem; ++i) {
+      if (trt_msvcp140_streambuf_sputc(env, sb_va, (u8)p[i]) == -1) {
+        err_state = kIoBadbit;
+        break;
+      }
+    }
+  }
+  if (err_state == kIoGoodbit && adj == kFmtLeft) {
+    while (pad-- > 0) {
+      if (trt_msvcp140_streambuf_sputc(env, sb_va, fill) == -1) {
+        err_state = kIoBadbit;
+        break;
+      }
+    }
+  }
+  return err_state;
+}
+
+#ifdef _MSC_VER
+static _locale_t c_num_locale() {
+  static _locale_t loc = _create_locale(LC_NUMERIC, "C");
+  return loc;
+}
+static inline float c_strtof(const char* s, char** endp) {
+  const _locale_t cloc = c_num_locale();
+  return cloc ? _strtof_l(s, endp, cloc) : strtof(s, endp);
+}
+static inline double c_strtod(const char* s, char** endp) {
+  const _locale_t cloc = c_num_locale();
+  return cloc ? _strtod_l(s, endp, cloc) : strtod(s, endp);
+}
+#else
+static locale_t c_num_locale() {
+  static locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+  return loc;
+}
+static inline float c_strtof(const char* s, char** endp) {
+  const locale_t cloc = c_num_locale();
+  return cloc ? strtof_l(s, endp, cloc) : strtof(s, endp);
+}
+static inline double c_strtod(const char* s, char** endp) {
+  const locale_t cloc = c_num_locale();
+  return cloc ? strtod_l(s, endp, cloc) : strtod(s, endp);
+}
+#endif
+
+static bool str_ends_utf8_ci(const char* s) {
+  if (!s || !*s) return false;
+  char low[128];
+  size_t n = 0;
+  for (; s[n] && n + 1 < sizeof(low); ++n) low[n] = (char)tolower((unsigned char)s[n]);
+  low[n] = '\0';
+  return strstr(low, ".65001") != nullptr || strstr(low, "utf-8") != nullptr ||
+         strstr(low, "utf8") != nullptr;
 }
 
 // Wine dlls/msvcp90/locale.c (num_put_char__Ffmt @ 42c95e676ec8)
@@ -377,7 +538,7 @@ extern "C" u64 trt_msvcp140_setprecision(const trt_msvcp140_env* env, u64 ret_va
 extern "C" void trt_msvcp140_setprecision_apply(const trt_msvcp140_env* env, u64 ios_base_va,
                                                 i64 prec) {
   if (!env || !ios_base_va) return;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   env->write_i64(env->user, ios_base_va + off.ib_prec, prec);
 }
 
@@ -386,7 +547,7 @@ extern "C" void trt_msvcp140_setprecision_apply(const trt_msvcp140_env* env, u64
 extern "C" void trt_msvcp140_streambuf_setp(const trt_msvcp140_env* env, u64 self_va,
                                             u64 first, u64 next, u64 last) {
   if (!env || !self_va) return;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   env->write_ptr(env->user, self_va + off.sb_wbuf, first);
   env->write_ptr(env->user, self_va + off.sb_wpos, next);
   env->write_i32(env->user, self_va + off.sb_wsize, (i32)((i64)last - (i64)next));
@@ -395,7 +556,7 @@ extern "C" void trt_msvcp140_streambuf_setp(const trt_msvcp140_env* env, u64 sel
 extern "C" void trt_msvcp140_streambuf_setg(const trt_msvcp140_env* env, u64 self_va,
                                             u64 first, u64 next, u64 last) {
   if (!env || !self_va) return;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   env->write_ptr(env->user, self_va + off.sb_rbuf, first);
   env->write_ptr(env->user, self_va + off.sb_rpos, next);
   env->write_i32(env->user, self_va + off.sb_rsize, (i32)((i64)last - (i64)next));
@@ -403,7 +564,7 @@ extern "C" void trt_msvcp140_streambuf_setg(const trt_msvcp140_env* env, u64 sel
 
 extern "C" void trt_msvcp140_streambuf_init_empty(const trt_msvcp140_env* env, u64 self_va) {
   if (!env || !self_va) return;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   env->write_ptr(env->user, self_va + off.sb_prbuf, self_va + off.sb_rbuf);
   env->write_ptr(env->user, self_va + off.sb_pwbuf, self_va + off.sb_wbuf);
   env->write_ptr(env->user, self_va + off.sb_prpos, self_va + off.sb_rpos);
@@ -417,7 +578,7 @@ extern "C" void trt_msvcp140_streambuf_init_empty(const trt_msvcp140_env* env, u
 extern "C" void trt_msvcp140_streambuf_init(const trt_msvcp140_env* env, u64 self_va,
                                             u64 gf, u64 gn, u64 gc, u64 pf, u64 pn, u64 pc) {
   if (!env || !self_va) return;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   env->write_ptr(env->user, self_va + off.sb_prbuf, gf);
   env->write_ptr(env->user, self_va + off.sb_pwbuf, pf);
   env->write_ptr(env->user, self_va + off.sb_prpos, gn);
@@ -428,9 +589,12 @@ extern "C" void trt_msvcp140_streambuf_init(const trt_msvcp140_env* env, u64 sel
 
 extern "C" u64 trt_msvcp140_streambuf_ctor(const trt_msvcp140_env* env, u64 self_va) {
   if (!env || !self_va) return self_va;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   env->write_ptr(env->user, self_va, env->vtable_sb);
   const u64 loc_va = env->alloc(env->user, off.loc_size);
+  if (loc_va) {
+    for (u32 i = 0; i < off.loc_size; ++i) env->write_u8(env->user, loc_va + i, 0);
+  }
   env->write_ptr(env->user, self_va + off.sb_loc, loc_va);
   trt_msvcp140_streambuf_init_empty(env, self_va);
   return self_va;
@@ -438,7 +602,7 @@ extern "C" u64 trt_msvcp140_streambuf_ctor(const trt_msvcp140_env* env, u64 self
 
 extern "C" void trt_msvcp140_streambuf_dtor(const trt_msvcp140_env* env, u64 self_va) {
   if (!env || !self_va) return;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   if (env->mtx_destroy) env->mtx_destroy(env->user, self_va);
   const u64 loc_va = env->read_ptr(env->user, self_va + off.sb_loc);
   if (loc_va) {
@@ -459,7 +623,7 @@ extern "C" void trt_msvcp140_streambuf_unlock(const trt_msvcp140_env* env, u64 s
 
 extern "C" i32 trt_msvcp140_streambuf_sputc(const trt_msvcp140_env* env, u64 self_va, i32 ch) {
   if (!env || !self_va) return -1;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   if (sb_pnavail(env, off, self_va) > 0) {
     const u64 pwpos = env->read_ptr(env->user, self_va + off.sb_pwpos);
     const u64 cur = env->read_ptr(env->user, pwpos);
@@ -473,7 +637,7 @@ extern "C" i32 trt_msvcp140_streambuf_sputc(const trt_msvcp140_env* env, u64 sel
 extern "C" i64 trt_msvcp140_streambuf_xsputn(const trt_msvcp140_env* env, u64 self_va,
                                              u64 ptr_va, i64 count) {
   if (!env || !self_va || !ptr_va || count <= 0) return 0;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   i64 copied = 0;
   while (copied < count) {
     i64 chunk = sb_pnavail(env, off, self_va);
@@ -512,7 +676,7 @@ extern "C" i32 trt_msvcp140_streambuf_uflow(const trt_msvcp140_env* env, u64 sel
   if (!env || !self_va) return -1;
   const i32 u = env->vcall_sb_underflow ? env->vcall_sb_underflow(env->user, self_va) : -1;
   if (u == -1) return -1;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 prpos = env->read_ptr(env->user, self_va + off.sb_prpos);
   if (!prpos) return -1;
   const u64 cur = env->read_ptr(env->user, prpos);
@@ -525,7 +689,7 @@ extern "C" i32 trt_msvcp140_streambuf_uflow(const trt_msvcp140_env* env, u64 sel
 extern "C" i64 trt_msvcp140_streambuf_xsgetn(const trt_msvcp140_env* env, u64 self_va,
                                              u64 ptr_va, i64 count) {
   if (!env || !self_va || !ptr_va || count <= 0) return 0;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   i64 copied = 0;
   while (copied < count) {
     i64 chunk = sb_gnavail(env, off, self_va);
@@ -615,7 +779,7 @@ extern "C" void trt_msvcp140_basic_ios_init(const trt_msvcp140_env* env, u64 sel
                                             u64 strbuf_va, bool isstd) {
   if (!env || !self_va) return;
   (void)isstd;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   env->write_ptr(env->user, self_va + off.ib_stdstr, 0);
   env->write_i32(env->user, self_va + off.ib_state, kIoGoodbit);
   env->write_i32(env->user, self_va + off.ib_except, kIoGoodbit);
@@ -625,6 +789,9 @@ extern "C" void trt_msvcp140_basic_ios_init(const trt_msvcp140_env* env, u64 sel
   env->write_ptr(env->user, self_va + off.ib_arr, 0);
   env->write_ptr(env->user, self_va + off.ib_calls, 0);
   const u64 loc_va = env->alloc(env->user, off.loc_size);
+  if (loc_va) {
+    for (u32 i = 0; i < off.loc_size; ++i) env->write_u8(env->user, loc_va + i, 0);
+  }
   env->write_ptr(env->user, self_va + off.ib_loc, loc_va);
   env->write_ptr(env->user, self_va + off.bios_strbuf, strbuf_va);
   env->write_ptr(env->user, self_va + off.bios_stream, 0);
@@ -634,7 +801,7 @@ extern "C" void trt_msvcp140_basic_ios_init(const trt_msvcp140_env* env, u64 sel
 
 extern "C" void trt_msvcp140_basic_ios_dtor(const trt_msvcp140_env* env, u64 self_va) {
   if (!env || !self_va) return;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 loc_va = env->read_ptr(env->user, self_va + off.ib_loc);
   if (loc_va) {
     env->free_mem(env->user, loc_va);
@@ -659,7 +826,7 @@ extern "C" void trt_msvcp140_basic_ios_dtor(const trt_msvcp140_env* env, u64 sel
 extern "C" void trt_msvcp140_basic_ios_clear(const trt_msvcp140_env* env, u64 self_va,
                                              i32 state, bool reraise) {
   if (!env || !self_va) return;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 strbuf_va = env->read_ptr(env->user, self_va + off.bios_strbuf);
   const i32 new_state = (state | (strbuf_va ? kIoGoodbit : kIoBadbit)) & kIoMask;
   env->write_i32(env->user, self_va + off.ib_state, new_state);
@@ -683,7 +850,7 @@ extern "C" void trt_msvcp140_basic_ios_setstate(const trt_msvcp140_env* env, u64
                                                 i32 state, bool reraise) {
   if (!env || !self_va) return;
   if (state != kIoGoodbit) {
-    const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+    const msvcp140_abi_offsets off = get_abi_offsets_env(env);
     const i32 cur = env->read_i32(env->user, self_va + off.ib_state);
     trt_msvcp140_basic_ios_clear(env, self_va, cur | state, reraise);
   }
@@ -691,13 +858,13 @@ extern "C" void trt_msvcp140_basic_ios_setstate(const trt_msvcp140_env* env, u64
 
 extern "C" u64 trt_msvcp140_basic_ios_rdbuf_get(const trt_msvcp140_env* env, u64 self_va) {
   if (!env || !self_va) return 0;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   return env->read_ptr(env->user, self_va + off.bios_strbuf);
 }
 
 extern "C" u64 trt_msvcp140_basic_ios_tie_get(const trt_msvcp140_env* env, u64 self_va) {
   if (!env || !self_va) return 0;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   return env->read_ptr(env->user, self_va + off.bios_stream);
 }
 
@@ -707,7 +874,7 @@ extern "C" u64 trt_msvcp140_basic_istream_ctor(const trt_msvcp140_env* env, u64 
                                                u64 strbuf_va, bool isstd, bool noinit,
                                                bool virt_init) {
   if (!env || !self_va) return self_va;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   u64 base_va = 0;
   if (virt_init) {
     env->write_ptr(env->user, self_va, env->vbtable_istream);
@@ -728,7 +895,7 @@ extern "C" u64 trt_msvcp140_basic_istream_ctor(const trt_msvcp140_env* env, u64 
 extern "C" u64 trt_msvcp140_basic_istream_read(const trt_msvcp140_env* env, u64 self_va,
                                                u64 dst_va, i64 count) {
   if (!env || !self_va) return self_va;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 bios_va = get_basic_ios_va(env, self_va);
   if (!bios_va) return self_va;
   i32 state = kIoGoodbit;
@@ -750,7 +917,7 @@ extern "C" u64 trt_msvcp140_basic_istream_read(const trt_msvcp140_env* env, u64 
 extern "C" u64 trt_msvcp140_basic_istream_seekg(const trt_msvcp140_env* env, u64 self_va,
                                                 i64 offset, i32 dir) {
   if (!env || !self_va) return self_va;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 bios_va = get_basic_ios_va(env, self_va);
   if (!bios_va) return self_va;
   const i32 state = env->read_i32(env->user, bios_va + off.ib_state);
@@ -778,7 +945,7 @@ extern "C" u64 trt_msvcp140_basic_istream_tellg(const trt_msvcp140_env* env, u64
   if (!env || !ret_va) return ret_va;
   write_fpos_invalid(env, ret_va);
   if (!self_va) return ret_va;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 bios_va = get_basic_ios_va(env, self_va);
   if (!bios_va) return ret_va;
   if (istream_sentry_create(env, off, self_va)) {
@@ -836,7 +1003,7 @@ extern "C" u64 trt_msvcp140_basic_ostream_ctor_uninit(const trt_msvcp140_env* en
 
 extern "C" u64 trt_msvcp140_basic_ostream_flush(const trt_msvcp140_env* env, u64 self_va) {
   if (!env || !self_va) return self_va;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 bios_va = get_basic_ios_va(env, self_va);
   if (!bios_va) return self_va;
   const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
@@ -851,7 +1018,7 @@ extern "C" u64 trt_msvcp140_basic_ostream_flush(const trt_msvcp140_env* env, u64
 
 extern "C" void trt_msvcp140_basic_ostream_osfx(const trt_msvcp140_env* env, u64 self_va) {
   if (!env || !self_va) return;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 bios_va = get_basic_ios_va(env, self_va);
   if (!bios_va) return;
   if (env->read_i32(env->user, bios_va + off.ib_fmtfl) & kFmtUnitbuf) {
@@ -862,7 +1029,7 @@ extern "C" void trt_msvcp140_basic_ostream_osfx(const trt_msvcp140_env* env, u64
 extern "C" u64 trt_msvcp140_basic_ostream_write(const trt_msvcp140_env* env, u64 self_va,
                                                 u64 src_va, i64 count) {
   if (!env || !self_va) return self_va;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 bios_va = get_basic_ios_va(env, self_va);
   if (!bios_va) return self_va;
   const bool ok = ostream_sentry_create(env, off, self_va);
@@ -881,7 +1048,7 @@ extern "C" u64 trt_msvcp140_basic_ostream_write(const trt_msvcp140_env* env, u64
 extern "C" u64 trt_msvcp140_basic_ostream_print_double(const trt_msvcp140_env* env, u64 self_va,
                                                        double val) {
   if (!env || !self_va) return self_va;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 bios_va = get_basic_ios_va(env, self_va);
   if (!bios_va) return self_va;
   i32 err_state = kIoGoodbit;
@@ -912,44 +1079,7 @@ extern "C" u64 trt_msvcp140_basic_ostream_print_double(const trt_msvcp140_env* e
         }
       }
       if (len < 0) len = 0;
-
-      const i64 wide = env->read_i64(env->user, bios_va + off.ib_wide);
-      i64 pad = (wide > len) ? (wide - len) : 0;
-      env->write_i64(env->user, bios_va + off.ib_wide, 0);
-      const u8 fill = env->read_u8(env->user, bios_va + off.bios_fillch);
-      const i32 adj = fmtfl & kFmtAdjustfield;
-      const char* p = out_str;
-      int rem = len;
-
-      if ((adj & kFmtInternal) && rem > 0 && (p[0] == '-' || p[0] == '+')) {
-        if (trt_msvcp140_streambuf_sputc(env, sb_va, (u8)*p) == -1) err_state = kIoBadbit;
-        ++p;
-        --rem;
-      }
-      if (err_state == kIoGoodbit && adj != kFmtLeft) {
-        while (pad-- > 0) {
-          if (trt_msvcp140_streambuf_sputc(env, sb_va, fill) == -1) {
-            err_state = kIoBadbit;
-            break;
-          }
-        }
-      }
-      if (err_state == kIoGoodbit) {
-        for (int i = 0; i < rem; ++i) {
-          if (trt_msvcp140_streambuf_sputc(env, sb_va, (u8)p[i]) == -1) {
-            err_state = kIoBadbit;
-            break;
-          }
-        }
-      }
-      if (err_state == kIoGoodbit && adj == kFmtLeft) {
-        while (pad-- > 0) {
-          if (trt_msvcp140_streambuf_sputc(env, sb_va, fill) == -1) {
-            err_state = kIoBadbit;
-            break;
-          }
-        }
-      }
+      err_state = ostream_emit_padded(env, off, bios_va, sb_va, out_str, len, true);
       free(dbuf);
     }
   } else {
@@ -975,7 +1105,7 @@ extern "C" u64 trt_msvcp140_basic_ostream_print_func_ios_base(const trt_msvcp140
 extern "C" u64 trt_msvcp140_basic_iostream_ctor(const trt_msvcp140_env* env, u64 self_va,
                                                 u64 strbuf_va, bool virt_init) {
   if (!env || !self_va) return self_va;
-  const msvcp140_abi_offsets off = get_abi_offsets(env->is_64);
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 base2_va = self_va + off.iostream_base2;
   u64 base_va = 0;
   if (virt_init) {
@@ -993,4 +1123,715 @@ extern "C" u64 trt_msvcp140_basic_iostream_ctor(const trt_msvcp140_env* env, u64
   trt_msvcp140_basic_ostream_ctor_uninit(env, base2_va, 0, false, false);
   if (base_va) env->write_ptr(env->user, base_va, env->vtable_iostream);
   return self_va;
+}
+
+// ============================================================================
+// Wine-port module 3: msvcp120 shared extensions
+// ============================================================================
+
+// Wine dlls/msvcp90/exception.c:1079 (MSVCP__uncaught_exception @ 42c95e676ec8)
+// Returns 0 (no EH unwind tracking yet; matches pre-existing PE32 behavior).
+extern "C" i32 trt_msvcp120_uncaught_exception(void) {
+  return 0;
+}
+
+// Wine dlls/msvcp90/ios.c (basic_streambuf_char_sgetc/sbumpc/snextc/sgetn @ 42c95e676ec8)
+// Note: msvcp120 (_MSVCP_VER>=100) uses 64-bit streamsize (_J) for sgetn.
+extern "C" i32 trt_msvcp120_streambuf_sgetc(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return -1;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  return sb_sgetc_inline(env, off, self_va);
+}
+
+extern "C" i32 trt_msvcp120_streambuf_sbumpc(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return -1;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  return sb_sbumpc_inline(env, off, self_va);
+}
+
+extern "C" i32 trt_msvcp120_streambuf_snextc(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return -1;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  return sb_snextc_inline(env, off, self_va);
+}
+
+extern "C" i64 trt_msvcp120_streambuf_sgetn(const trt_msvcp140_env* env, u64 self_va,
+                                            u64 dst_va, i64 count) {
+  if (!env || !self_va) return 0;
+  if (env->vcall_sb_xsgetn) return env->vcall_sb_xsgetn(env->user, self_va, dst_va, count);
+  return trt_msvcp140_streambuf_xsgetn(env, self_va, dst_va, count);
+}
+
+// Wine dlls/msvcp90/ios.c:5978 (basic_ios_char_widen) & locale.c:1954 @ 42c95e676ec8
+extern "C" u8 trt_msvcp120_basic_ios_widen(const trt_msvcp140_env* env, u64 self_va, u8 ch) {
+  (void)env;
+  (void)self_va;
+  return ch;
+}
+
+// Wine dlls/msvcp90/ios.c:8284 (basic_istream_char_vbase_dtor @ 42c95e676ec8)
+extern "C" void trt_msvcp120_basic_istream_vbase_dtor(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return;
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (bios_va) trt_msvcp140_basic_ios_dtor(env, bios_va);
+}
+
+// Wine dlls/msvcp90/ios.c:8320 (basic_istream_char__Ipfx @ 42c95e676ec8)
+extern "C" bool trt_msvcp120_basic_istream_ipfx(const trt_msvcp140_env* env, u64 self_va,
+                                                bool noskip) {
+  if (!env || !self_va) return false;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return false;
+
+  if (env->read_i32(env->user, bios_va + off.ib_state) == kIoGoodbit) {
+    const u64 tie_va = env->read_ptr(env->user, bios_va + off.bios_stream);
+    if (tie_va) trt_msvcp140_basic_ostream_flush(env, tie_va);
+
+    const i32 fmtfl = env->read_i32(env->user, bios_va + off.ib_fmtfl);
+    if (!noskip && (fmtfl & kFmtSkipws)) {
+      const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+      if (sb_va) {
+        for (i32 ch = sb_sgetc_inline(env, off, sb_va);;
+             ch = sb_snextc_inline(env, off, sb_va)) {
+          if (ch == -1) {
+            trt_msvcp140_basic_ios_setstate(env, bios_va, kIoEofbit, false);
+            break;
+          }
+          if (!(ch == ' ' || (ch >= '\t' && ch <= '\r'))) break;
+        }
+      }
+    }
+  }
+
+  if (env->read_i32(env->user, bios_va + off.ib_state) != kIoGoodbit) {
+    trt_msvcp140_basic_ios_setstate(env, bios_va, kIoFailbit, false);
+    return false;
+  }
+  return true;
+}
+
+// Wine dlls/msvcp90/ios.c:8404 (basic_istream_char_get @ 42c95e676ec8)
+extern "C" i32 trt_msvcp120_basic_istream_get(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return -1;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return -1;
+  env->write_i64(env->user, self_va + off.is_chcount, 0);
+  if (!istream_sentry_create(env, off, self_va, true)) {
+    istream_sentry_destroy(env, off, self_va);
+    return -1;
+  }
+  const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+  const i32 ret = sb_va ? sb_sbumpc_inline(env, off, sb_va) : -1;
+  istream_sentry_destroy(env, off, self_va);
+  if (ret == -1) {
+    trt_msvcp140_basic_ios_setstate(env, bios_va, kIoEofbit | kIoFailbit, false);
+  } else {
+    env->write_i64(env->user, self_va + off.is_chcount, 1);
+  }
+  return ret;
+}
+
+namespace {
+
+// Wine dlls/msvcp90/locale.c:6946, 7313, 7367 (_Getffld / do_get_double / do_get_float
+// @ 42c95e676ec8): shared C-locale floating-point reader for operator>>(float&/double&).
+template <typename T>
+u64 istream_read_real(const trt_msvcp140_env* env, u64 self_va, u64 dst_va) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  i32 state = kIoGoodbit;
+
+  if (istream_sentry_create(env, off, self_va, false)) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    if (!sb_va) {
+      state = kIoFailbit | kIoEofbit;
+    } else {
+      char buf[64];
+      size_t pos = 0;
+      i32 ch = sb_sgetc_inline(env, off, sb_va);
+      if (ch == '+' || ch == '-') {
+        if (pos + 1 < sizeof(buf)) buf[pos++] = (char)ch;
+        ch = sb_snextc_inline(env, off, sb_va);
+      }
+      bool got_digit = false;
+      while (ch >= '0' && ch <= '9') {
+        got_digit = true;
+        if (pos + 1 < sizeof(buf)) buf[pos++] = (char)ch;
+        ch = sb_snextc_inline(env, off, sb_va);
+      }
+      if (ch == '.') {
+        if (pos + 1 < sizeof(buf)) buf[pos++] = '.';
+        ch = sb_snextc_inline(env, off, sb_va);
+        while (ch >= '0' && ch <= '9') {
+          got_digit = true;
+          if (pos + 1 < sizeof(buf)) buf[pos++] = (char)ch;
+          ch = sb_snextc_inline(env, off, sb_va);
+        }
+      }
+      bool bad_exp = false;
+      if (got_digit && (ch == 'e' || ch == 'E')) {
+        if (pos + 1 < sizeof(buf)) buf[pos++] = (char)ch;
+        ch = sb_snextc_inline(env, off, sb_va);
+        if (ch == '+' || ch == '-') {
+          if (pos + 1 < sizeof(buf)) buf[pos++] = (char)ch;
+          ch = sb_snextc_inline(env, off, sb_va);
+        }
+        bool exp_digits = false;
+        while (ch >= '0' && ch <= '9') {
+          exp_digits = true;
+          if (pos + 1 < sizeof(buf)) buf[pos++] = (char)ch;
+          ch = sb_snextc_inline(env, off, sb_va);
+        }
+        if (!exp_digits) bad_exp = true;
+      }
+      if (ch == -1) state |= kIoEofbit;
+
+      buf[pos] = '\0';
+      if (!got_digit || bad_exp) {
+        state |= kIoFailbit;
+      } else {
+        errno = 0;
+        char* endp = nullptr;
+        if (sizeof(T) == 4) {
+          const float v = c_strtof(buf, &endp);
+          if (endp != buf && !(errno == ERANGE && (v == HUGE_VALF || v == -HUGE_VALF))) {
+            i32 bits = 0;
+            memcpy(&bits, &v, 4);
+            if (dst_va) env->write_i32(env->user, dst_va, bits);
+          } else {
+            state |= kIoFailbit;
+          }
+        } else {
+          const double v = c_strtod(buf, &endp);
+          if (endp != buf && !(errno == ERANGE && (v == HUGE_VAL || v == -HUGE_VAL))) {
+            i64 bits = 0;
+            memcpy(&bits, &v, 8);
+            if (dst_va) env->write_i64(env->user, dst_va, bits);
+          } else {
+            state |= kIoFailbit;
+          }
+        }
+      }
+    }
+  }
+  istream_sentry_destroy(env, off, self_va);
+  trt_msvcp140_basic_ios_setstate(env, bios_va, state, false);
+  return self_va;
+}
+
+}  // namespace
+
+extern "C" u64 trt_msvcp120_basic_istream_read_float(const trt_msvcp140_env* env, u64 self_va,
+                                                     u64 dst_va) {
+  return istream_read_real<float>(env, self_va, dst_va);
+}
+
+extern "C" u64 trt_msvcp120_basic_istream_read_double(const trt_msvcp140_env* env, u64 self_va,
+                                                      u64 dst_va) {
+  return istream_read_real<double>(env, self_va, dst_va);
+}
+
+// Wine dlls/msvcp90/ios.c:6503 (basic_ostream_char_put @ 42c95e676ec8)
+extern "C" u64 trt_msvcp120_basic_ostream_put(const trt_msvcp140_env* env, u64 self_va, u8 ch) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  const bool ok = ostream_sentry_create(env, off, self_va);
+  const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+  const i32 rc = (ok && sb_va) ? trt_msvcp140_streambuf_sputc(env, sb_va, (i32)ch) : -1;
+  ostream_sentry_destroy(env, off, self_va);
+  if (rc == -1) trt_msvcp140_basic_ios_setstate(env, bios_va, kIoBadbit, false);
+  return self_va;
+}
+
+// Wine dlls/msvcp90/ios.c:6567 (basic_ostream_char_tellp @ 42c95e676ec8)
+// Note: fpos<int> layout { i64 off; i64 pos; i32 state; u32 pad; } == 24 bytes.
+extern "C" u64 trt_msvcp120_basic_ostream_tellp(const trt_msvcp140_env* env, u64 self_va,
+                                                u64 ret_va) {
+  if (!env || !ret_va) return ret_va;
+  write_fpos_invalid(env, ret_va);
+  if (!self_va) return ret_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return ret_va;
+  const i32 state = env->read_i32(env->user, bios_va + off.ib_state);
+  if (!(state & (kIoFailbit | kIoBadbit))) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    if (sb_va && env->vcall_sb_seekoff) {
+      env->vcall_sb_seekoff(env->user, sb_va, ret_va, 0, kSeekCur, kModeOut);
+    }
+  }
+  return ret_va;
+}
+
+// Wine dlls/msvcp90/ios.c:6638,6692 & locale.c (num_put_char_do_put_ulong @ 42c95e676ec8)
+extern "C" u64 trt_msvcp120_basic_ostream_print_ulong(const trt_msvcp140_env* env, u64 self_va,
+                                                      u32 val) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  i32 err_state = kIoGoodbit;
+  if (ostream_sentry_create(env, off, self_va)) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    if (!sb_va) {
+      err_state = kIoBadbit;
+    } else {
+      const i32 fmtfl = env->read_i32(env->user, bios_va + off.ib_fmtfl);
+      const i32 base = fmtfl & kFmtBasefield;
+      const char* fmt = "%u";
+      if (base == kFmtHex) {
+        if (fmtfl & kFmtShowbase) fmt = (fmtfl & kFmtUppercase) ? "%#X" : "%#x";
+        else fmt = (fmtfl & kFmtUppercase) ? "%X" : "%x";
+      } else if (base == kFmtOct) {
+        fmt = (fmtfl & kFmtShowbase) ? "%#o" : "%o";
+      }
+      char tmp[48];
+      int len = snprintf(tmp, sizeof(tmp), fmt, (unsigned int)val);
+      if (len < 0) len = 0;
+      err_state = ostream_emit_padded(env, off, bios_va, sb_va, tmp, len, true);
+    }
+  } else {
+    err_state = kIoBadbit;
+  }
+  ostream_sentry_destroy(env, off, self_va);
+  trt_msvcp140_basic_ios_setstate(env, bios_va, err_state, false);
+  return self_va;
+}
+
+// Wine dlls/msvcp90/ios.c:6898 & locale.c:8436 (num_put_char_do_put_bool @ 42c95e676ec8)
+extern "C" u64 trt_msvcp120_basic_ostream_print_bool(const trt_msvcp140_env* env, u64 self_va,
+                                                     bool val) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  const i32 fmtfl = env->read_i32(env->user, bios_va + off.ib_fmtfl);
+  if (!(fmtfl & kFmtBoolalpha)) {
+    return trt_msvcp120_basic_ostream_print_ulong(env, self_va, val ? 1u : 0u);
+  }
+  i32 err_state = kIoGoodbit;
+  if (ostream_sentry_create(env, off, self_va)) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    if (!sb_va) {
+      err_state = kIoBadbit;
+    } else {
+      const char* s = val ? "true" : "false";
+      err_state = ostream_emit_padded(env, off, bios_va, sb_va, s, (int)strlen(s), false);
+    }
+  } else {
+    err_state = kIoBadbit;
+  }
+  ostream_sentry_destroy(env, off, self_va);
+  trt_msvcp140_basic_ios_setstate(env, bios_va, err_state, false);
+  return self_va;
+}
+
+// Wine dlls/msvcp90/ios.c:7089 (basic_ostream_char_print_func @ 42c95e676ec8)
+extern "C" u64 trt_msvcp120_basic_ostream_print_func_ostream(const trt_msvcp140_env* env,
+                                                             u64 self_va, u64 pfunc_va) {
+  if (!env || !self_va) return self_va;
+  if (pfunc_va && env->call_ios_pfunc) {
+    env->call_ios_pfunc(env->user, pfunc_va, self_va);
+  }
+  return self_va;
+}
+
+extern "C" void trt_msvcp120_init_std_ostream(const trt_msvcp140_env* env, u64 ostr_va, u64 sb_va,
+                                              u64 sb_vtable_va, u64 tie_va, bool unitbuf) {
+  if (!env || !ostr_va || !sb_va) return;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  trt_msvcp140_streambuf_ctor(env, sb_va);
+  if (sb_vtable_va) env->write_ptr(env->user, sb_va, sb_vtable_va);
+  trt_msvcp140_basic_ostream_ctor(env, ostr_va, sb_va, true, true);
+  const u64 bios_va = get_basic_ios_va(env, ostr_va);
+  if (bios_va) {
+    if (unitbuf) {
+      const i32 fmtfl = env->read_i32(env->user, bios_va + off.ib_fmtfl);
+      env->write_i32(env->user, bios_va + off.ib_fmtfl, fmtfl | kFmtUnitbuf);
+    }
+    if (tie_va) env->write_ptr(env->user, bios_va + off.bios_stream, tie_va);
+  }
+}
+
+// _Yarn<char>::operator=(const char*)
+// Note: NOT exported in Wine msvcp90.spec at 42c95e676ec8; implemented to match
+// the MSVC ABI (_Yarn<char> = { char* str; char null_str; }, cf. Wine string.c:1633).
+extern "C" u64 trt_msvcp120_yarn_assign_cstr(const trt_msvcp140_env* env, u64 self_va,
+                                             u64 str_va) {
+  if (!env || !self_va) return self_va;
+  const u64 cur_va = env->read_ptr(env->user, self_va);
+  if (cur_va != str_va) {
+    if (cur_va) {
+      env->free_mem(env->user, cur_va);
+      env->write_ptr(env->user, self_va, 0);
+    }
+    if (str_va) {
+      size_t len = 0;
+      while (len < (1u << 20) && env->read_u8(env->user, str_va + (u64)len) != 0) ++len;
+      const u64 copy_va = env->alloc(env->user, len + 1);
+      if (copy_va) {
+        for (size_t i = 0; i < len; ++i)
+          env->write_u8(env->user, copy_va + (u64)i, env->read_u8(env->user, str_va + (u64)i));
+        env->write_u8(env->user, copy_va + (u64)len, 0);
+        env->write_ptr(env->user, self_va, copy_va);
+      }
+    }
+  }
+  return self_va;
+}
+
+// Wine dlls/msvcp90/locale.c (_Incref / _Decref / _Locimp @ 42c95e676ec8)
+// Note: ?_New_Locimp@_Locimp@locale@std@@CAPAV123@ABV123@@Z has no Wine msvcp90.spec
+// export; layout & cloning match MSVC ABI (cf. Wine locale.c:90, 12085, 12164).
+extern "C" void trt_msvcp120_locale_facet_incref(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const i32 r = env->read_i32(env->user, self_va + off.facet_refs);
+  env->write_i32(env->user, self_va + off.facet_refs, r + 1);
+}
+
+extern "C" u64 trt_msvcp120_locale_facet_decref(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return 0;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u32 r = (u32)env->read_i32(env->user, self_va + off.facet_refs);
+  if (r > 0) {
+    const u32 nr = r - 1u;
+    env->write_i32(env->user, self_va + off.facet_refs, (i32)nr);
+    if (nr == 0) return self_va;
+  }
+  return 0;
+}
+
+static inline void facet_incref_dispatch(const trt_msvcp140_env* env, u64 facet_va) {
+  if (!facet_va) return;
+  if (env->vcall_facet_incref) env->vcall_facet_incref(env->user, facet_va);
+  else trt_msvcp120_locale_facet_incref(env, facet_va);
+}
+
+static inline void facet_decref_destroy(const trt_msvcp140_env* env, u64 facet_va) {
+  if (!facet_va) return;
+  const u64 doomed = env->vcall_facet_decref
+                         ? env->vcall_facet_decref(env->user, facet_va)
+                         : trt_msvcp120_locale_facet_decref(env, facet_va);
+  if (doomed) {
+    if (env->vcall_facet_dtor) env->vcall_facet_dtor(env->user, doomed);
+    else env->free_mem(env->user, doomed);
+  }
+}
+
+extern "C" u64 trt_msvcp120_locimp_new_copy(const trt_msvcp140_env* env, u64 copy_va) {
+  if (!env) return 0;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 obj_va = env->alloc(env->user, off.locimp_size);
+  if (!obj_va) return 0;
+  for (u32 i = 0; i < off.locimp_size; ++i) env->write_u8(env->user, obj_va + i, 0);
+
+  if (env->mtx_lock) env->mtx_lock(env->user, kLocaleLockKey);
+  env->write_ptr(env->user, obj_va, env->vtable_locimp);
+  env->write_i32(env->user, obj_va + off.facet_refs, 1);
+
+  if (copy_va) {
+    env->write_i32(env->user, obj_va + off.locimp_catmask,
+                   env->read_i32(env->user, copy_va + off.locimp_catmask));
+    env->write_u8(env->user, obj_va + off.locimp_transparent,
+                  env->read_u8(env->user, copy_va + off.locimp_transparent));
+    const u64 src_vec = env->read_ptr(env->user, copy_va + off.locimp_facetvec);
+    const u64 cnt = env->read_ptr(env->user, copy_va + off.locimp_facet_cnt);
+    if (src_vec && cnt > 0 && cnt <= 4096) {
+      const u64 dst_vec = env->alloc(env->user, (size_t)cnt * env->ptr_size);
+      if (dst_vec) {
+        for (u64 i = 0; i < cnt; ++i) {
+          const u64 f = env->read_ptr(env->user, src_vec + i * env->ptr_size);
+          env->write_ptr(env->user, dst_vec + i * env->ptr_size, f);
+          if (f) facet_incref_dispatch(env, f);
+        }
+        env->write_ptr(env->user, obj_va + off.locimp_facetvec, dst_vec);
+        env->write_ptr(env->user, obj_va + off.locimp_facet_cnt, cnt);
+      }
+    }
+    const u64 name_ptr = env->read_ptr(env->user, copy_va + off.locimp_name);
+    trt_msvcp120_yarn_assign_cstr(env, obj_va + off.locimp_name, name_ptr);
+  }
+  if (env->mtx_unlock) env->mtx_unlock(env->user, kLocaleLockKey);
+  return obj_va;
+}
+
+extern "C" void trt_msvcp120_locimp_dtor(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 vec = env->read_ptr(env->user, self_va + off.locimp_facetvec);
+  const u64 cnt = env->read_ptr(env->user, self_va + off.locimp_facet_cnt);
+  if (vec) {
+    for (u64 i = 0; i < cnt && i < 4096; ++i) {
+      const u64 f = env->read_ptr(env->user, vec + i * env->ptr_size);
+      if (f) facet_decref_destroy(env, f);
+    }
+    env->free_mem(env->user, vec);
+    env->write_ptr(env->user, self_va + off.locimp_facetvec, 0);
+    env->write_ptr(env->user, self_va + off.locimp_facet_cnt, 0);
+  }
+  trt_msvcp120_yarn_assign_cstr(env, self_va + off.locimp_name, 0);
+}
+
+// Wine dlls/msvcp90/locale.c:12188 (locale__Locimp__Locimp_Addfac @ 42c95e676ec8)
+extern "C" void trt_msvcp120_locimp_addfac(const trt_msvcp140_env* env, u64 locimp_va,
+                                           u64 facet_va, u64 id) {
+  if (!env || !locimp_va || id > 4096) return;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  if (env->mtx_lock) env->mtx_lock(env->user, kLocaleLockKey);
+
+  u64 vec = env->read_ptr(env->user, locimp_va + off.locimp_facetvec);
+  u64 cnt = env->read_ptr(env->user, locimp_va + off.locimp_facet_cnt);
+  if (id >= cnt) {
+    u64 new_cnt = id + 1;
+    if (new_cnt < 40) new_cnt = 40;
+    const u64 new_vec = env->alloc(env->user, (size_t)new_cnt * env->ptr_size);
+    if (!new_vec) {
+      if (env->mtx_unlock) env->mtx_unlock(env->user, kLocaleLockKey);
+      return;
+    }
+    for (u64 i = 0; i < new_cnt; ++i) {
+      const u64 old_f = (vec && i < cnt) ? env->read_ptr(env->user, vec + i * env->ptr_size) : 0;
+      env->write_ptr(env->user, new_vec + i * env->ptr_size, old_f);
+    }
+    if (vec) env->free_mem(env->user, vec);
+    env->write_ptr(env->user, locimp_va + off.locimp_facetvec, new_vec);
+    env->write_ptr(env->user, locimp_va + off.locimp_facet_cnt, new_cnt);
+    vec = new_vec;
+  }
+
+  const u64 slot_va = vec + id * env->ptr_size;
+  const u64 old_facet = env->read_ptr(env->user, slot_va);
+  if (old_facet) facet_decref_destroy(env, old_facet);
+  env->write_ptr(env->user, slot_va, facet_va);
+  if (facet_va) facet_incref_dispatch(env, facet_va);
+
+  if (env->mtx_unlock) env->mtx_unlock(env->user, kLocaleLockKey);
+}
+
+// ---- codecvt<wchar_t, char, int> -------------------------------------------
+// Wine dlls/msvcp90/locale.c:3507-3902 (_Getcat, ctor, dtor, do_in/in, do_out/out
+// @ 42c95e676ec8). Note: guest wchar_t is UTF-16 (2 bytes), never host wchar_t.
+static void codecvt_wchar_init_cvtvec(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                                      u64 self_va, const char* loc_name) {
+  for (u32 i = 0; i < 44; ++i) env->write_u8(env->user, self_va + off.codecvt_cvt + i, 0);
+  const bool utf8 = str_ends_utf8_ci(loc_name);
+  env->write_i32(env->user, self_va + off.codecvt_cvt + 0, utf8 ? 65001 : 0);  // cvt.page
+  env->write_i32(env->user, self_va + off.codecvt_cvt + 4, utf8 ? 4 : 1);      // cvt.mb_max
+}
+
+extern "C" u64 trt_msvcp120_codecvt_wchar_ctor(const trt_msvcp140_env* env, u64 self_va, u64 refs) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  env->write_ptr(env->user, self_va, env->vtable_codecvt_wchar);
+  env->write_i32(env->user, self_va + off.facet_refs, (i32)refs);
+  codecvt_wchar_init_cvtvec(env, off, self_va, "C");
+  return self_va;
+}
+
+extern "C" void trt_msvcp120_codecvt_wchar_dtor(const trt_msvcp140_env* env, u64 self_va) {
+  (void)env;
+  (void)self_va;
+}
+
+extern "C" u64 trt_msvcp120_codecvt_wchar_getcat(const trt_msvcp140_env* env, u64 pfacet_va,
+                                                 u64 loc_va) {
+  if (!env) return (u64)kLcCtype;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  if (pfacet_va && env->read_ptr(env->user, pfacet_va) == 0) {
+    char loc_name[128] = "C";
+    if (loc_va) {
+      const u64 locimp_va = env->read_ptr(env->user, loc_va + off.loc_ptr_off);
+      if (locimp_va) {
+        const u64 str_va = env->read_ptr(env->user, locimp_va + off.locimp_name);
+        if (str_va) {
+          size_t n = 0;
+          for (; n + 1 < sizeof(loc_name); ++n) {
+            const u8 c = env->read_u8(env->user, str_va + (u64)n);
+            if (!c) break;
+            loc_name[n] = (char)c;
+          }
+          loc_name[n] = '\0';
+        }
+      }
+    }
+    const u64 obj_va = env->alloc(env->user, off.codecvt_size);
+    if (obj_va) {
+      env->write_ptr(env->user, obj_va, env->vtable_codecvt_wchar);
+      env->write_i32(env->user, obj_va + off.facet_refs, 0);
+      codecvt_wchar_init_cvtvec(env, off, obj_va, loc_name);
+      env->write_ptr(env->user, pfacet_va, obj_va);
+    }
+  }
+  return (u64)kLcCtype;
+}
+
+extern "C" i32 trt_msvcp120_codecvt_wchar_do_in(const trt_msvcp140_env* env, u64 self_va,
+                                                u64 state_va, u64 from_va, u64 from_end_va,
+                                                u64 from_next_va, u64 to_va, u64 to_end_va,
+                                                u64 to_next_va) {
+  if (!env) return kCodecvtError;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  u64 cur_in = from_va;
+  u64 cur_out = to_va;
+  const i32 page = self_va ? env->read_i32(env->user, self_va + off.codecvt_cvt) : 0;
+  i32 res = kCodecvtOk;
+
+  if (page == 65001) {
+    while (cur_in < from_end_va && cur_out + 2 <= to_end_va) {
+      const u8 b0 = env->read_u8(env->user, cur_in);
+      if (b0 < 0x80u) {
+        write_u16_safe(env, cur_out, (u16)b0);
+        cur_in += 1;
+        cur_out += 2;
+      } else if ((b0 & 0xE0u) == 0xC0u) {
+        if (b0 < 0xC2u) { res = kCodecvtError; break; }
+        if (from_end_va - cur_in < 2) { res = kCodecvtPartial; break; }
+        const u8 b1 = env->read_u8(env->user, cur_in + 1);
+        if ((b1 & 0xC0u) != 0x80u) { res = kCodecvtError; break; }
+        write_u16_safe(env, cur_out, (u16)(((u32)(b0 & 0x1Fu) << 6) | (b1 & 0x3Fu)));
+        cur_in += 2;
+        cur_out += 2;
+      } else if ((b0 & 0xF0u) == 0xE0u) {
+        if (from_end_va - cur_in < 3) { res = kCodecvtPartial; break; }
+        const u8 b1 = env->read_u8(env->user, cur_in + 1);
+        const u8 b2 = env->read_u8(env->user, cur_in + 2);
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) { res = kCodecvtError; break; }
+        const u32 cp = ((u32)(b0 & 0x0Fu) << 12) | ((u32)(b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+        if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) { res = kCodecvtError; break; }
+        write_u16_safe(env, cur_out, (u16)cp);
+        cur_in += 3;
+        cur_out += 2;
+      } else if ((b0 & 0xF8u) == 0xF0u) {
+        if (from_end_va - cur_in < 4) { res = kCodecvtPartial; break; }
+        if (to_end_va - cur_out < 4) { res = kCodecvtPartial; break; }
+        const u8 b1 = env->read_u8(env->user, cur_in + 1);
+        const u8 b2 = env->read_u8(env->user, cur_in + 2);
+        const u8 b3 = env->read_u8(env->user, cur_in + 3);
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+          res = kCodecvtError;
+          break;
+        }
+        const u32 cp = ((u32)(b0 & 0x07u) << 18) | ((u32)(b1 & 0x3Fu) << 12) |
+                       ((u32)(b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+        if (cp < 0x10000u || cp > 0x10FFFFu) { res = kCodecvtError; break; }
+        const u32 adj = cp - 0x10000u;
+        write_u16_safe(env, cur_out, (u16)(0xD800u + (adj >> 10)));
+        write_u16_safe(env, cur_out + 2, (u16)(0xDC00u + (adj & 0x3FFu)));
+        cur_in += 4;
+        cur_out += 4;
+      } else {
+        res = kCodecvtError;
+        break;
+      }
+    }
+  } else {
+    while (cur_in < from_end_va && cur_out + 2 <= to_end_va) {
+      write_u16_safe(env, cur_out, (u16)env->read_u8(env->user, cur_in));
+      cur_in += 1;
+      cur_out += 2;
+    }
+  }
+  if (state_va && res == kCodecvtOk) env->write_i32(env->user, state_va, 0);
+  if (from_next_va) env->write_ptr(env->user, from_next_va, cur_in);
+  if (to_next_va) env->write_ptr(env->user, to_next_va, cur_out);
+  return res;
+}
+
+extern "C" i32 trt_msvcp120_codecvt_wchar_do_out(const trt_msvcp140_env* env, u64 self_va,
+                                                 u64 state_va, u64 from_va, u64 from_end_va,
+                                                 u64 from_next_va, u64 to_va, u64 to_end_va,
+                                                 u64 to_next_va) {
+  if (!env) return kCodecvtError;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  u64 cur_in = from_va;
+  u64 cur_out = to_va;
+  const i32 page = self_va ? env->read_i32(env->user, self_va + off.codecvt_cvt) : 0;
+  i32 res = kCodecvtOk;
+
+  if (page == 65001) {
+    while (cur_in + 2 <= from_end_va && cur_out < to_end_va) {
+      const u16 w0 = read_u16_safe(env, cur_in);
+      if (w0 < 0x80u) {
+        env->write_u8(env->user, cur_out, (u8)w0);
+        cur_in += 2;
+        cur_out += 1;
+      } else if (w0 < 0x800u) {
+        if (to_end_va - cur_out < 2) { res = kCodecvtPartial; break; }
+        env->write_u8(env->user, cur_out, (u8)(0xC0u | (w0 >> 6)));
+        env->write_u8(env->user, cur_out + 1, (u8)(0x80u | (w0 & 0x3Fu)));
+        cur_in += 2;
+        cur_out += 2;
+      } else if (w0 >= 0xD800u && w0 <= 0xDBFFu) {
+        if (from_end_va - cur_in < 4) { res = kCodecvtPartial; break; }
+        const u16 w1 = read_u16_safe(env, cur_in + 2);
+        if (w1 < 0xDC00u || w1 > 0xDFFFu) { res = kCodecvtError; break; }
+        if (to_end_va - cur_out < 4) { res = kCodecvtPartial; break; }
+        const u32 cp = 0x10000u + (((u32)(w0 - 0xD800u) << 10) | (u32)(w1 - 0xDC00u));
+        env->write_u8(env->user, cur_out, (u8)(0xF0u | (cp >> 18)));
+        env->write_u8(env->user, cur_out + 1, (u8)(0x80u | ((cp >> 12) & 0x3Fu)));
+        env->write_u8(env->user, cur_out + 2, (u8)(0x80u | ((cp >> 6) & 0x3Fu)));
+        env->write_u8(env->user, cur_out + 3, (u8)(0x80u | (cp & 0x3Fu)));
+        cur_in += 4;
+        cur_out += 4;
+      } else if (w0 >= 0xDC00u && w0 <= 0xDFFFu) {
+        res = kCodecvtError;
+        break;
+      } else {
+        if (to_end_va - cur_out < 3) { res = kCodecvtPartial; break; }
+        env->write_u8(env->user, cur_out, (u8)(0xE0u | (w0 >> 12)));
+        env->write_u8(env->user, cur_out + 1, (u8)(0x80u | ((w0 >> 6) & 0x3Fu)));
+        env->write_u8(env->user, cur_out + 2, (u8)(0x80u | (w0 & 0x3Fu)));
+        cur_in += 2;
+        cur_out += 3;
+      }
+    }
+  } else {
+    while (cur_in + 2 <= from_end_va && cur_out < to_end_va) {
+      const u16 wc = read_u16_safe(env, cur_in);
+      if (wc > 0xFFu) {
+        res = kCodecvtError;
+        break;
+      }
+      env->write_u8(env->user, cur_out, (u8)wc);
+      cur_in += 2;
+      cur_out += 1;
+    }
+  }
+  if (state_va && res == kCodecvtOk) env->write_i32(env->user, state_va, 0);
+  if (from_next_va) env->write_ptr(env->user, from_next_va, cur_in);
+  if (to_next_va) env->write_ptr(env->user, to_next_va, cur_out);
+  return res;
+}
+
+extern "C" i32 trt_msvcp120_codecvt_wchar_in(const trt_msvcp140_env* env, u64 self_va,
+                                             u64 state_va, u64 from_va, u64 from_end_va,
+                                             u64 from_next_va, u64 to_va, u64 to_end_va,
+                                             u64 to_next_va) {
+  if (!env) return kCodecvtError;
+  if (env->vcall_codecvt_do_in) {
+    return env->vcall_codecvt_do_in(env->user, self_va, state_va, from_va, from_end_va,
+                                    from_next_va, to_va, to_end_va, to_next_va);
+  }
+  return trt_msvcp120_codecvt_wchar_do_in(env, self_va, state_va, from_va, from_end_va,
+                                          from_next_va, to_va, to_end_va, to_next_va);
+}
+
+extern "C" i32 trt_msvcp120_codecvt_wchar_out(const trt_msvcp140_env* env, u64 self_va,
+                                              u64 state_va, u64 from_va, u64 from_end_va,
+                                              u64 from_next_va, u64 to_va, u64 to_end_va,
+                                              u64 to_next_va) {
+  if (!env) return kCodecvtError;
+  if (env->vcall_codecvt_do_out) {
+    return env->vcall_codecvt_do_out(env->user, self_va, state_va, from_va, from_end_va,
+                                     from_next_va, to_va, to_end_va, to_next_va);
+  }
+  return trt_msvcp120_codecvt_wchar_do_out(env, self_va, state_va, from_va, from_end_va,
+                                           from_next_va, to_va, to_end_va, to_next_va);
 }

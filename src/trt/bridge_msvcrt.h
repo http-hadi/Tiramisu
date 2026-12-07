@@ -11,6 +11,7 @@ extern "C" {
 
 int trt_bridge_register_msvcrt(void);
 int trt_bridge_register_vcruntime_fallback(void);
+int trt_bridge_register_msvcp120(void);
 
 // Shared CRT types & host primitives used by both PE64 tables
 // (bridge_msvcrt.cpp) and the PE32 trap lane (x86_bridge.cpp).
@@ -122,6 +123,7 @@ struct trt_msvcp140_env {
   void* user;
   bool is_64;
   u32 ptr_size;
+  u32 msvcp_ver;  // 0 or 140 => _MSVCP_VER=140, 120 => _MSVCP_VER=120
 
   u64  (*read_ptr)(void* user, u64 va);
   void (*write_ptr)(void* user, u64 va, u64 val);
@@ -129,6 +131,8 @@ struct trt_msvcp140_env {
   void (*write_i32)(void* user, u64 va, i32 val);
   i64  (*read_i64)(void* user, u64 va);
   void (*write_i64)(void* user, u64 va, i64 val);
+  u16  (*read_u16)(void* user, u64 va);
+  void (*write_u16)(void* user, u64 va, u16 val);
   u8   (*read_u8)(void* user, u64 va);
   void (*write_u8)(void* user, u64 va, u8 val);
   void* (*host_ptr)(void* user, u64 va, size_t bytes);
@@ -155,7 +159,16 @@ struct trt_msvcp140_env {
   u64  (*vcall_sb_setbuf)(void* user, u64 sb_va, u64 buf_va, i64 count);
   i32  (*vcall_sb_sync)(void* user, u64 sb_va);
   void (*vcall_sb_imbue)(void* user, u64 sb_va, u64 loc_va);
-  void (*call_ios_pfunc)(void* user, u64 fn_va, u64 ios_base_va);
+  i32  (*vcall_codecvt_do_in)(void* user, u64 self_va, u64 state_va,
+                              u64 from_va, u64 from_end_va, u64 from_next_va,
+                              u64 to_va, u64 to_end_va, u64 to_next_va);
+  i32  (*vcall_codecvt_do_out)(void* user, u64 self_va, u64 state_va,
+                               u64 from_va, u64 from_end_va, u64 from_next_va,
+                               u64 to_va, u64 to_end_va, u64 to_next_va);
+  void (*vcall_facet_incref)(void* user, u64 facet_va);
+  u64  (*vcall_facet_decref)(void* user, u64 facet_va);
+  void (*vcall_facet_dtor)(void* user, u64 facet_va);
+  void (*call_ios_pfunc)(void* user, u64 fn_va, u64 arg_va);
   void (*throw_failure)(void* user, const char* msg, bool reraise);
 
   u64 vtable_sb;
@@ -163,6 +176,9 @@ struct trt_msvcp140_env {
   u64 vtable_istream;
   u64 vtable_ostream;
   u64 vtable_iostream;
+  u64 vtable_codecvt_base;
+  u64 vtable_codecvt_wchar;
+  u64 vtable_locimp;
   u64 vbtable_istream;
   u64 vbtable_ostream;
   u64 vbtable_iostream1;
@@ -229,6 +245,51 @@ u64  trt_msvcp140_basic_ostream_print_double(const trt_msvcp140_env* env, u64 se
 u64  trt_msvcp140_basic_ostream_print_func_ios_base(const trt_msvcp140_env* env, u64 self_va, u64 pfunc_va);
 
 u64  trt_msvcp140_basic_iostream_ctor(const trt_msvcp140_env* env, u64 self_va, u64 strbuf_va, bool virt_init);
+
+// ---- Wine-port module 3: msvcp120 extensions (shared core) ----------------
+i32  trt_msvcp120_uncaught_exception(void);
+i32  trt_msvcp120_streambuf_sgetc(const trt_msvcp140_env* env, u64 self_va);
+i32  trt_msvcp120_streambuf_sbumpc(const trt_msvcp140_env* env, u64 self_va);
+i32  trt_msvcp120_streambuf_snextc(const trt_msvcp140_env* env, u64 self_va);
+i64  trt_msvcp120_streambuf_sgetn(const trt_msvcp140_env* env, u64 self_va, u64 dst_va, i64 count);
+
+u8   trt_msvcp120_basic_ios_widen(const trt_msvcp140_env* env, u64 self_va, u8 ch);
+void trt_msvcp120_basic_istream_vbase_dtor(const trt_msvcp140_env* env, u64 self_va);
+bool trt_msvcp120_basic_istream_ipfx(const trt_msvcp140_env* env, u64 self_va, bool noskip);
+i32  trt_msvcp120_basic_istream_get(const trt_msvcp140_env* env, u64 self_va);
+u64  trt_msvcp120_basic_istream_read_float(const trt_msvcp140_env* env, u64 self_va, u64 dst_va);
+u64  trt_msvcp120_basic_istream_read_double(const trt_msvcp140_env* env, u64 self_va, u64 dst_va);
+
+u64  trt_msvcp120_basic_ostream_put(const trt_msvcp140_env* env, u64 self_va, u8 ch);
+u64  trt_msvcp120_basic_ostream_tellp(const trt_msvcp140_env* env, u64 self_va, u64 ret_va);
+u64  trt_msvcp120_basic_ostream_print_ulong(const trt_msvcp140_env* env, u64 self_va, u32 val);
+u64  trt_msvcp120_basic_ostream_print_bool(const trt_msvcp140_env* env, u64 self_va, bool val);
+u64  trt_msvcp120_basic_ostream_print_func_ostream(const trt_msvcp140_env* env, u64 self_va, u64 pfunc_va);
+void trt_msvcp120_init_std_ostream(const trt_msvcp140_env* env, u64 ostr_va, u64 sb_va,
+                                   u64 sb_vtable_va, u64 tie_va, bool unitbuf);
+
+u64  trt_msvcp120_yarn_assign_cstr(const trt_msvcp140_env* env, u64 self_va, u64 str_va);
+void trt_msvcp120_locale_facet_incref(const trt_msvcp140_env* env, u64 self_va);
+u64  trt_msvcp120_locale_facet_decref(const trt_msvcp140_env* env, u64 self_va);
+u64  trt_msvcp120_locimp_new_copy(const trt_msvcp140_env* env, u64 copy_va);
+void trt_msvcp120_locimp_dtor(const trt_msvcp140_env* env, u64 self_va);
+void trt_msvcp120_locimp_addfac(const trt_msvcp140_env* env, u64 locimp_va, u64 facet_va, u64 id);
+
+u64  trt_msvcp120_codecvt_wchar_ctor(const trt_msvcp140_env* env, u64 self_va, u64 refs);
+void trt_msvcp120_codecvt_wchar_dtor(const trt_msvcp140_env* env, u64 self_va);
+u64  trt_msvcp120_codecvt_wchar_getcat(const trt_msvcp140_env* env, u64 pfacet_va, u64 loc_va);
+i32  trt_msvcp120_codecvt_wchar_do_in(const trt_msvcp140_env* env, u64 self_va, u64 state_va,
+                                      u64 from_va, u64 from_end_va, u64 from_next_va,
+                                      u64 to_va, u64 to_end_va, u64 to_next_va);
+i32  trt_msvcp120_codecvt_wchar_do_out(const trt_msvcp140_env* env, u64 self_va, u64 state_va,
+                                       u64 from_va, u64 from_end_va, u64 from_next_va,
+                                       u64 to_va, u64 to_end_va, u64 to_next_va);
+i32  trt_msvcp120_codecvt_wchar_in(const trt_msvcp140_env* env, u64 self_va, u64 state_va,
+                                   u64 from_va, u64 from_end_va, u64 from_next_va,
+                                   u64 to_va, u64 to_end_va, u64 to_next_va);
+i32  trt_msvcp120_codecvt_wchar_out(const trt_msvcp140_env* env, u64 self_va, u64 state_va,
+                                    u64 from_va, u64 from_end_va, u64 from_next_va,
+                                    u64 to_va, u64 to_end_va, u64 to_next_va);
 
 #ifdef __cplusplus
 }

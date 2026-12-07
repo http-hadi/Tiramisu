@@ -19,6 +19,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2662,6 +2663,600 @@ static void test_wineport_msvcp140() {
   x86_mem_free(&ctx);
 }
 
+static void init_minimal_pe32(std::vector<u8>& buf, u32 size_of_image);
+
+// Wine-port module 3 regression: msvcp120 iostream/locale/codecvt<wchar>/DATA
+// exports (PE64 bridge table + PE32 trap lane + PE32 DATA IAT patching).
+static void test_wineport_msvcp120() {
+  // ---- 1. PE64 resolution across all 43 telemetry symbols (x86 + PE64 forms) ----
+  static const char* const k_syms_120[] = {
+      "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IAE@XZ",
+      "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ",
+      "??0?$codecvt@_WDH@std@@QAE@I@Z",
+      "??0?$codecvt@_WDH@std@@QEAA@_K@Z",
+      "??4?$_Yarn@D@std@@QAEAAV01@PBD@Z",
+      "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z",
+      "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV01@AAM@Z",
+      "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z",
+      "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV01@AAN@Z",
+      "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@G@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@I@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@P6AAAV01@AAV01@@Z@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@_N@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z",
+      "??_7?$codecvt@_WDH@std@@6B@",
+      "??_7codecvt_base@std@@6B@",
+      "??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QAEXXZ",
+      "??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+      "?_Getcat@?$codecvt@_WDH@std@@SAIPAPBVfacet@locale@2@PBV42@@Z",
+      "?_Getcat@?$codecvt@_WDH@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+      "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QAE_N_N@Z",
+      "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z",
+      "?_Locimp_Addfac@_Locimp@locale@std@@CAXPAV123@PAVfacet@23@I@Z",
+      "?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z",
+      "?_New_Locimp@_Locimp@locale@std@@CAPAV123@ABV123@@Z",
+      "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z",
+      "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEXXZ",
+      "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ",
+      "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+      "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+      "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@XZ",
+      "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ",
+      "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEHXZ",
+      "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+      "?id@?$codecvt@_WDH@std@@2V0locale@2@A",
+      "?in@?$codecvt@_WDH@std@@QBEHAAHPBD1AAPBDPA_W3AAPA_W@Z",
+      "?in@?$codecvt@_WDH@std@@QEBAHAEAHPEBD1AEAPEBDPEA_W3AEAPEA_W@Z",
+      "?out@?$codecvt@_WDH@std@@QBEHAAHPB_W1AAPB_WPAD3AAPAD@Z",
+      "?out@?$codecvt@_WDH@std@@QEBAHAEAHPEB_W1AEAPEB_WPEAD3AEAPEAD@Z",
+      "?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHH@Z",
+      "?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z",
+      "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHH@Z",
+      "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z",
+      "?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@D@Z",
+      "?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z",
+      "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHXZ",
+      "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+      "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@H@2@_JHH@Z",
+      "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@H@2@_JHH@Z",
+      "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@H@2@V32@H@Z",
+      "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@H@2@V32@H@Z",
+      "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHXZ",
+      "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+      "?sgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAE_JPAD_J@Z",
+      "?sgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEAD_J@Z",
+      "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHXZ",
+      "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ",
+      "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHD@Z",
+      "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z",
+      "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAE_JPBD_J@Z",
+      "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z",
+      "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@H@2@XZ",
+      "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@H@2@XZ",
+      "?uncaught_exception@std@@YA_NXZ",
+      "?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHXZ",
+      "?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ",
+      "?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QBEDD@Z",
+      "?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z",
+      "_FInf",
+      "_FNan",
+      "_Inf",
+      "_Nan",
+  };
+  for (const char* s : k_syms_120) {
+    char lbl[160];
+    snprintf(lbl, sizeof(lbl), "msvcp120 resolve %s", s);
+    check(resolve_fn<void*>("msvcp120.dll", s) != nullptr, lbl);
+  }
+
+  // ---- 2. PE64 behavior: IEEE constants, cout/cerr, _Yarn, _Locimp, codecvt<wchar>, streams ----
+  auto p_finf = resolve_fn<const u32*>("msvcp120.dll", "_FInf");
+  auto p_fnan = resolve_fn<const u32*>("msvcp120.dll", "_FNan");
+  auto p_inf = resolve_fn<const u64*>("msvcp120.dll", "_Inf");
+  auto p_nan = resolve_fn<const u64*>("msvcp120.dll", "_Nan");
+  check(p_finf && *p_finf == 0x7f800000u &&
+            p_fnan && *p_fnan == 0x7fc00000u &&
+            p_inf && *p_inf == 0x7ff0000000000000ULL &&
+            p_nan && *p_nan == 0x7ff8000000000000ULL,
+        "msvcp120 PE64 _FInf/_FNan/_Inf/_Nan IEEE-754 bit patterns");
+
+  auto p_cout = resolve_fn<u8*>("msvcp120.dll", "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A");
+  auto p_cerr = resolve_fn<u8*>("msvcp120.dll", "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A");
+  auto p_id = resolve_fn<u64*>("msvcp120.dll", "?id@?$codecvt@_WDH@std@@2V0locale@2@A");
+  auto p_cv_vt = resolve_fn<void**>("msvcp120.dll", "??_7?$codecvt@_WDH@std@@6B@");
+  auto p_cvb_vt = resolve_fn<void**>("msvcp120.dll", "??_7codecvt_base@std@@6B@");
+  auto os_flush120 = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "msvcp120.dll", "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ");
+  auto os_tellp120 = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*)>(
+      "msvcp120.dll", "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@H@2@XZ");
+  struct test_fpos_int { i64 off; i64 pos; i32 state; u32 pad; };
+  static_assert(sizeof(test_fpos_int) == 24, "fpos<int> must be 24 bytes");
+  static_assert(offsetof(test_fpos_int, off) == 0 &&
+                offsetof(test_fpos_int, pos) == 8 &&
+                offsetof(test_fpos_int, state) == 16,
+                "fpos<int> layout mismatch");
+
+  if (p_cout && p_cerr && os_flush120 && os_tellp120) {
+    u64 cout_sb = 0, cerr_tie = 0;
+    i32 cerr_fmt = 0;
+    memcpy(&cout_sb, p_cout + 16 + 72, 8);
+    memcpy(&cerr_tie, p_cerr + 16 + 80, 8);
+    memcpy(&cerr_fmt, p_cerr + 16 + 24, 4);
+    test_fpos_int fp{};
+    fp.state = 99;
+    os_tellp120(p_cout, &fp);
+    check(cout_sb != 0 && cerr_tie == reinterpret_cast<uintptr_t>(p_cout) &&
+              (cerr_fmt & 0x0002) != 0 && os_flush120(p_cout) == p_cout &&
+              fp.off == -1 && fp.pos == 0 && fp.state == 0 &&
+              p_id != nullptr && p_cv_vt != nullptr && p_cvb_vt != nullptr,
+          "msvcp120 PE64 cout/cerr initialized, tied, flushable, tellp returns invalid fpos<int>");
+  } else {
+    check(false, "msvcp120 PE64 cout/cerr DATA exports resolve");
+  }
+
+  auto uncaught = resolve_fn<u8(TRT_GUEST_ABI*)()>("msvcp120.dll", "?uncaught_exception@std@@YA_NXZ");
+  check(uncaught && uncaught() == 0, "msvcp120 PE64 uncaught_exception returns 0");
+
+  // _Yarn<char>::operator=
+  auto yarn_assign = resolve_fn<void*(TRT_GUEST_ABI*)(void*, const char*)>(
+      "msvcp120.dll", "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z");
+  struct test_yarn64 { char* str; char null_ch; char pad[7]; } y64{};
+  check(yarn_assign && yarn_assign(&y64, "en_US.UTF-8") == &y64 &&
+            y64.str != nullptr && strcmp(y64.str, "en_US.UTF-8") == 0,
+        "msvcp120 PE64 _Yarn::operator= duplicates string");
+  if (yarn_assign) {
+    check(yarn_assign(&y64, "C") == &y64 && y64.str != nullptr && strcmp(y64.str, "C") == 0,
+          "msvcp120 PE64 _Yarn::operator= replaces existing string");
+    check(yarn_assign(&y64, nullptr) == &y64 && y64.str == nullptr,
+          "msvcp120 PE64 _Yarn::operator=(nullptr) clears pointer");
+  }
+
+  // _Locimp + codecvt<wchar_t, char, int> on PE64
+  auto new_locimp = resolve_fn<u8*(TRT_GUEST_ABI*)(const void*)>(
+      "msvcp120.dll", "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z");
+  auto addfac = resolve_fn<void(TRT_GUEST_ABI*)(void*, void*, u64)>(
+      "msvcp120.dll", "?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z");
+  auto cv_getcat = resolve_fn<u64(TRT_GUEST_ABI*)(void**, const void*)>(
+      "msvcp120.dll", "?_Getcat@?$codecvt@_WDH@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+  auto cv_in120 = resolve_fn<i32(TRT_GUEST_ABI*)(const void*, void*, const char*, const char*, const char**, u16*, u16*, u16**)>(
+      "msvcp120.dll", "?in@?$codecvt@_WDH@std@@QEBAHAEAHPEBD1AEAPEBDPEA_W3AEAPEA_W@Z");
+  auto cv_out120 = resolve_fn<i32(TRT_GUEST_ABI*)(const void*, void*, const u16*, const u16*, const u16**, char*, char*, char**)>(
+      "msvcp120.dll", "?out@?$codecvt@_WDH@std@@QEBAHAEAHPEB_W1AEAPEB_WPEAD3AEAPEAD@Z");
+  auto cv_ctor120 = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u64)>(
+      "msvcp120.dll", "??0?$codecvt@_WDH@std@@QEAA@_K@Z");
+
+  u8* locimp64 = new_locimp ? new_locimp(nullptr) : nullptr;
+  check(locimp64 != nullptr, "msvcp120 PE64 _New_Locimp allocates _Locimp");
+  if (locimp64 && yarn_assign && cv_getcat && addfac && cv_in120 && cv_out120) {
+    yarn_assign(locimp64 + 40, "en_US.UTF-8");
+    struct test_locale120_64 { void* ptr; } loc64{locimp64};
+    void* pfacet = nullptr;
+    check(cv_getcat(&pfacet, &loc64) == 2 && pfacet != nullptr,
+          "msvcp120 PE64 codecvt::_Getcat constructs UTF-8 codecvt facet from 120 locale");
+    if (pfacet) {
+      addfac(locimp64, pfacet, 2);
+      i32 refs = 0;
+      memcpy(&refs, static_cast<u8*>(pfacet) + 8, 4);
+      check(refs == 1, "msvcp120 PE64 _Locimp_Addfac installs facet and increments refcount");
+      const char utf8_in[] = "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80";
+      u16 wbuf[16]{};
+      const char* fn = nullptr;
+      u16* wn = nullptr;
+      i32 st_in = 0, st_out = 0;
+      i32 r_in = cv_in120(pfacet, &st_in, utf8_in, utf8_in + sizeof(utf8_in) - 1, &fn,
+                          wbuf, wbuf + 16, &wn);
+      check(r_in == 0 && fn == utf8_in + sizeof(utf8_in) - 1 && wn == wbuf + 5 &&
+                wbuf[0] == 0x0041u && wbuf[1] == 0x00E9u && wbuf[2] == 0x20ACu &&
+                wbuf[3] == 0xD83Du && wbuf[4] == 0xDE00u,
+            "msvcp120 PE64 codecvt<wchar>::in decodes UTF-8 + surrogate pair to UTF-16");
+      char back[32]{};
+      const u16* wfn = nullptr;
+      char* bn = nullptr;
+      i32 r_out = cv_out120(pfacet, &st_out, wbuf, wn, &wfn, back, back + sizeof(back), &bn);
+      check(r_out == 0 && wfn == wn && bn == back + sizeof(utf8_in) - 1 &&
+                memcmp(back, utf8_in, sizeof(utf8_in) - 1) == 0,
+            "msvcp120 PE64 codecvt<wchar>::out round-trips UTF-16 + surrogate pair to UTF-8");
+    }
+    // Clone _Locimp then release both via facet::_Decref in vtable[2]
+    u8* locimp_copy = new_locimp(locimp64);
+    check(locimp_copy != nullptr && locimp_copy != locimp64,
+          "msvcp120 PE64 _New_Locimp clones existing _Locimp");
+    if (locimp_copy && pfacet) {
+      i32 refs = 0;
+      memcpy(&refs, static_cast<u8*>(pfacet) + 8, 4);
+      check(refs == 2, "msvcp120 PE64 _New_Locimp clone increments facet refcount to 2");
+      void** lvt = *reinterpret_cast<void***>(locimp_copy);
+      auto decref = reinterpret_cast<void*(TRT_GUEST_ABI*)(void*)>(lvt[2]);
+      auto vdtor = reinterpret_cast<void*(TRT_GUEST_ABI*)(void*, u32)>(lvt[0]);
+      if (decref(locimp_copy) == locimp_copy) vdtor(locimp_copy, 1);
+      memcpy(&refs, static_cast<u8*>(pfacet) + 8, 4);
+      check(refs == 1, "msvcp120 PE64 _Locimp dtor decrefs cloned facet back to 1");
+    }
+    void** lvt = *reinterpret_cast<void***>(locimp64);
+    auto decref = reinterpret_cast<void*(TRT_GUEST_ABI*)(void*)>(lvt[2]);
+    auto vdtor = reinterpret_cast<void*(TRT_GUEST_ABI*)(void*, u32)>(lvt[0]);
+    if (decref(locimp64) == locimp64) vdtor(locimp64, 1);
+  }
+  alignas(8) u8 cv_direct[64]{};
+  if (cv_ctor120) {
+    check(cv_ctor120(cv_direct, 1) == cv_direct, "msvcp120 PE64 codecvt<wchar> direct ctor");
+    i32 cv_page = -1;
+    memcpy(&cv_page, cv_direct + 16, 4);
+    check(cv_page == 0, "msvcp120 PE64 codecvt<wchar> C-locale defaults page=0");
+  }
+
+  // ---- 3. PE32 trap-lane dispatch + ABI checks on a real guest context ----
+  check(trt_abi_arg_count("msvcp120.dll", "?_New_Locimp@_Locimp@locale@std@@CAPAV123@ABV123@@Z") == 1 &&
+            x86_is_cdecl("msvcp120.dll", "?_New_Locimp@_Locimp@locale@std@@CAPAV123@ABV123@@Z") == 1,
+        "msvcp120 _New_Locimp cdecl ABI");
+  check(trt_abi_arg_count("msvcp120.dll", "?_Locimp_Addfac@_Locimp@locale@std@@CAXPAV123@PAVfacet@23@I@Z") == 3 &&
+            x86_is_cdecl("msvcp120.dll", "?_Locimp_Addfac@_Locimp@locale@std@@CAXPAV123@PAVfacet@23@I@Z") == 1,
+        "msvcp120 _Locimp_Addfac cdecl ABI");
+  check(trt_abi_arg_count("msvcp120.dll", "?in@?$codecvt@_WDH@std@@QBEHAAHPBD1AAPBDPA_W3AAPA_W@Z") == 7 &&
+            x86_is_cdecl("msvcp120.dll", "?in@?$codecvt@_WDH@std@@QBEHAAHPBD1AAPBDPA_W3AAPA_W@Z") == 0,
+        "msvcp120 codecvt<wchar>::in thiscall ABI");
+  check(trt_abi_arg_count("msvcp120.dll", "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@H@2@XZ") == 1 &&
+            x86_is_cdecl("msvcp120.dll", "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@H@2@XZ") == 0,
+        "msvcp120 basic_ostream::tellp sret thiscall ABI");
+  check(trt_abi_arg_count("msvcp120.dll", "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@H@2@_JHH@Z") == 5 &&
+            trt_abi_arg_count("msvcp120.dll", "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@H@2@V32@H@Z") == 8,
+        "msvcp120 fpos<int> seekoff/seekpos ABIs");
+
+  x86_guest_heap_reset();
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  check(x86_mem_commit(&ctx, 0x00010000u, 0x90000u) == 0, "msvcp120 PE32 commit guest");
+  ctx.seh_sentinel = 0x00010FF0u;
+  x86_mem_write8(&ctx, ctx.seh_sentinel, 0xF4u);
+  ctx.regs.esp = 0x0003F000u;
+  ctx.regs.eip = 0xF0000030u;
+  ctx.regs.fs_base = 0x00030000u;
+  x86_mem_write32(&ctx, ctx.regs.fs_base, 0xFFFFFFFFu);
+  ctx.running = 1;
+
+  auto call120 = [&](const char* sym, uint32_t self_va, const uint32_t* a, int n) -> uint32_t {
+    int on = 0, oc = 0;
+    ctx.regs.ecx = self_va;
+    ctx.regs.esp = 0x0003F000u;
+    x86_mem_write32(&ctx, ctx.regs.esp, 0x00010500u);
+    for (int i = 0; i < n; ++i)
+      x86_mem_write32(&ctx, ctx.regs.esp + 4u + static_cast<uint32_t>(i * 4), a[i]);
+    return x86_dispatch_import(&ctx, -1, "msvcp120.dll", sym, &on, &oc);
+  };
+
+  check(call120("?uncaught_exception@std@@YA_NXZ", 0u, nullptr, 0) == 0u,
+        "msvcp120 PE32 uncaught_exception returns 0");
+
+  // streambuf ctor + sputc/sputn/sgetc/sbumpc/snextc/sgetn + seekoff/seekpos
+  const uint32_t g_sb = 0x00020000u;
+  const uint32_t g_wbuf = 0x00020200u;
+  const uint32_t g_rbuf = 0x00020300u;
+  const uint32_t g_out = 0x00020400u;
+  const uint32_t g_fpos = 0x00020480u;
+  check(call120("??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAE@XZ", g_sb, nullptr, 0) == g_sb,
+        "msvcp120 PE32 streambuf ctor");
+  {
+    uint32_t pa[3] = {g_wbuf, g_wbuf, g_wbuf + 64u};
+    call120("?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD00@Z", g_sb, pa, 3);
+    uint32_t ch = 'H';
+    check(call120("?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHD@Z", g_sb, &ch, 1) == 'H',
+          "msvcp120 PE32 sputc");
+    memcpy(ctx.mem.base + g_wbuf + 32u, "ello", 4);
+    uint32_t sa[3] = {g_wbuf + 32u, 4u, 0u};
+    uint32_t lo = call120("?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAE_JPBD_J@Z", g_sb, sa, 3);
+    check(lo == 4u && ctx.regs.edx == 0u && memcmp(ctx.mem.base + g_wbuf, "Hello", 5) == 0,
+          "msvcp120 PE32 sputn writes guest buffer");
+  }
+  {
+    memcpy(ctx.mem.base + g_rbuf, "abcdef", 6);
+    uint32_t ga[3] = {g_rbuf, g_rbuf, g_rbuf + 6u};
+    call120("?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD00@Z", g_sb, ga, 3);
+    check(call120("?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHXZ", g_sb, nullptr, 0) == 'a' &&
+              call120("?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHXZ", g_sb, nullptr, 0) == 'a' &&
+              call120("?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAEHXZ", g_sb, nullptr, 0) == 'c',
+          "msvcp120 PE32 streambuf sgetc/sbumpc/snextc");
+    uint32_t sga[3] = {g_out, 4u, 0u};
+    uint32_t got_n = call120("?sgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QAE_JPAD_J@Z", g_sb, sga, 3);
+    check(got_n == 4u && ctx.regs.edx == 0u && memcmp(ctx.mem.base + g_out, "cdef", 4) == 0,
+          "msvcp120 PE32 streambuf sgetn");
+    // seekoff/seekpos return INVALID fpos<int> by design (non-seekable base streambuf)
+    x86_mem_write32(&ctx, g_fpos + 16u, 77u);
+    uint32_t sk[5] = {g_fpos, 2u, 0u, 0u, 1u};
+    check(call120("?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@H@2@_JHH@Z",
+                  g_sb, sk, 5) == g_fpos,
+          "msvcp120 PE32 streambuf seekoff returns sret");
+    test_fpos_int fp32{};
+    memcpy(&fp32, ctx.mem.base + g_fpos, sizeof(fp32));
+    check(fp32.off == -1 && fp32.pos == 0 && fp32.state == 0,
+          "msvcp120 PE32 seekoff returns invalid fpos<int> with zeroed state");
+    uint32_t sp[8] = {g_fpos, 5u, 0u, 0u, 0u, 0u, 0u, 1u};
+    call120("?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAE?AV?$fpos@H@2@V32@H@Z",
+            g_sb, sp, 8);
+    memcpy(&fp32, ctx.mem.base + g_fpos, sizeof(fp32));
+    check(fp32.off == -1 && fp32.pos == 0 && fp32.state == 0,
+          "msvcp120 PE32 seekpos returns invalid fpos<int>");
+  }
+
+  // basic_ios + basic_istream ctor, _Ipfx, get, operator>>(float/double), vbase_dtor
+  const uint32_t g_ios = 0x00020500u;
+  const uint32_t g_is = 0x00020600u;
+  const uint32_t g_os = 0x00020700u;
+  check(call120("??0?$basic_ios@DU?$char_traits@D@std@@@std@@IAE@XZ", g_ios, nullptr, 0) == g_ios,
+        "msvcp120 PE32 basic_ios ctor");
+  {
+    uint32_t wa = 'Z';
+    check(call120("?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QBEDD@Z", g_ios, &wa, 1) == 'Z',
+          "msvcp120 PE32 basic_ios::widen");
+  }
+  {
+    const char in_txt[] = " \tA 3.5 -2.25";
+    memcpy(ctx.mem.base + g_rbuf, in_txt, sizeof(in_txt));
+    uint32_t ga[3] = {g_rbuf, g_rbuf, g_rbuf + static_cast<uint32_t>(sizeof(in_txt) - 1)};
+    call120("?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD00@Z", g_sb, ga, 3);
+    uint32_t ia[3] = {g_sb, 0u, 1u};
+    check(call120("??0?$basic_istream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+                  g_is, ia, 3) == g_is,
+          "msvcp120 PE32 basic_istream ctor");
+    uint32_t noskip = 0u;
+    check(call120("?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QAE_N_N@Z", g_is, &noskip, 1) == 1u,
+          "msvcp120 PE32 basic_istream::_Ipfx skips whitespace");
+    check(call120("?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QAEHXZ", g_is, nullptr, 0) == 'A' &&
+              x86_mem_read32(&ctx, g_is + 8u) == 1u,
+          "msvcp120 PE32 basic_istream::get reads 'A' and sets gcount=1");
+    const uint32_t g_flt = 0x00020800u, g_dbl = 0x00020810u;
+    check(call120("??5?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV01@AAM@Z", g_is, &g_flt, 1) == g_is &&
+              call120("??5?$basic_istream@DU?$char_traits@D@std@@@std@@QAEAAV01@AAN@Z", g_is, &g_dbl, 1) == g_is,
+          "msvcp120 PE32 basic_istream::operator>>(float&/double&) returns *this");
+    float fv = 0.0f;
+    double dv = 0.0;
+    memcpy(&fv, ctx.mem.base + g_flt, 4);
+    memcpy(&dv, ctx.mem.base + g_dbl, 8);
+    check(std::fabs(fv - 3.5f) < 1e-6f && std::fabs(dv - (-2.25)) < 1e-9,
+          "msvcp120 PE32 istream operator>> parses C-locale float 3.5 and double -2.25");
+    call120("??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QAEXXZ", g_is, nullptr, 0);
+    check(x86_mem_read32(&ctx, g_is + 24u + 48u) == 0u,
+          "msvcp120 PE32 basic_istream vbase dtor clears basic_ios locale ptr");
+  }
+
+  // basic_ostream ctor + put + operator<<(ushort/uint/bool/func) + tellp
+  {
+    uint32_t pa[3] = {g_wbuf, g_wbuf, g_wbuf + 64u};
+    call120("?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IAEXPAD00@Z", g_sb, pa, 3);
+    memset(ctx.mem.base + g_wbuf, 0, 64);
+    uint32_t oa[3] = {g_sb, 0u, 1u};
+    check(call120("??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE@PAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+                  g_os, oa, 3) == g_os,
+          "msvcp120 PE32 basic_ostream ctor");
+    uint32_t putc_a = '>';
+    call120("?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@D@Z", g_os, &putc_a, 1);
+    uint32_t us_a = 42u;
+    call120("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@G@Z", g_os, &us_a, 1);
+    uint32_t comma_a = ',';
+    call120("?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@D@Z", g_os, &comma_a, 1);
+    uint32_t ui_a = 1234u;
+    call120("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@I@Z", g_os, &ui_a, 1);
+    call120("?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@D@Z", g_os, &comma_a, 1);
+    uint32_t b_a = 1u;
+    call120("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@_N@Z", g_os, &b_a, 1);
+    check(strcmp(reinterpret_cast<const char*>(ctx.mem.base + g_wbuf), ">42,1234,1") == 0,
+          "msvcp120 PE32 basic_ostream put + operator<<(ushort/uint/bool)");
+
+    // Guest manipulator: mov eax, [esp+4]; ret
+    const uint32_t g_manip = 0x00012200u;
+    const uint8_t manip_code[5] = {0x8B, 0x44, 0x24, 0x04, 0xC3};
+    memcpy(ctx.mem.base + g_manip, manip_code, sizeof(manip_code));
+    check(call120("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV01@P6AAAV01@AAV01@@Z@Z",
+                  g_os, &g_manip, 1) == g_os,
+          "msvcp120 PE32 basic_ostream operator<<(ostream&(*)(ostream&)) invokes guest callback");
+
+    x86_mem_write32(&ctx, g_fpos + 16u, 55u);
+    check(call120("?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@H@2@XZ",
+                  g_os, &g_fpos, 1) == g_fpos,
+          "msvcp120 PE32 basic_ostream::tellp returns sret");
+    test_fpos_int fp32{};
+    memcpy(&fp32, ctx.mem.base + g_fpos, sizeof(fp32));
+    check(fp32.off == -1 && fp32.pos == 0 && fp32.state == 0,
+          "msvcp120 PE32 basic_ostream::tellp returns invalid 24-byte fpos<int> with state=0");
+  }
+
+  // _Yarn op= + _Locimp create & addfac + codecvt<wchar> in/out round-trip on PE32
+  {
+    const uint32_t g_yarn = 0x00020840u;
+    const uint32_t g_str = 0x00020860u;
+    memcpy(ctx.mem.base + g_str, "en_US.UTF-8", 12);
+    x86_mem_write32(&ctx, g_yarn, 0u);
+    x86_mem_write32(&ctx, g_yarn + 4u, 0u);
+    check(call120("??4?$_Yarn@D@std@@QAEAAV01@PBD@Z", g_yarn, &g_str, 1) == g_yarn,
+          "msvcp120 PE32 _Yarn::operator=");
+    const uint32_t dup_va = x86_mem_read32(&ctx, g_yarn);
+    check(dup_va != 0u && dup_va != g_str &&
+              strcmp(reinterpret_cast<const char*>(ctx.mem.base + dup_va), "en_US.UTF-8") == 0,
+          "msvcp120 PE32 _Yarn::operator= allocates guest copy");
+
+    const uint32_t zero = 0u;
+    const uint32_t g_locimp = call120("?_New_Locimp@_Locimp@locale@std@@CAPAV123@ABV123@@Z", 0u, &zero, 1);
+    check(g_locimp != 0u && x86_mem_read32(&ctx, g_locimp + 4u) == 1u,
+          "msvcp120 PE32 _New_Locimp creates guest _Locimp");
+    if (g_locimp) {
+      call120("??4?$_Yarn@D@std@@QAEAAV01@PBD@Z", g_locimp + 24u, &g_str, 1);
+      const uint32_t g_loc = 0x00020880u;
+      const uint32_t g_pfacet = 0x00020884u;
+      x86_mem_write32(&ctx, g_loc, g_locimp);
+      x86_mem_write32(&ctx, g_pfacet, 0u);
+      uint32_t gca[2] = {g_pfacet, g_loc};
+      const uint32_t cat = call120("?_Getcat@?$codecvt@_WDH@std@@SAIPAPBVfacet@locale@2@PBV42@@Z", 0u, gca, 2);
+      const uint32_t g_cvt = x86_mem_read32(&ctx, g_pfacet);
+      check(cat == 2u && g_cvt != 0u, "msvcp120 PE32 codecvt::_Getcat builds guest facet");
+      if (g_cvt) {
+        uint32_t afa[3] = {g_locimp, g_cvt, 2u};
+        call120("?_Locimp_Addfac@_Locimp@locale@std@@CAXPAV123@PAVfacet@23@I@Z", 0u, afa, 3);
+        check(x86_mem_read32(&ctx, g_cvt + 4u) == 1u,
+              "msvcp120 PE32 _Locimp_Addfac stores facet and increments refcount");
+
+        const char u8src[] = "Z\xC3\xA9\xF0\x9F\x98\x80";
+        const uint32_t g_u8 = 0x00020900u, g_u16 = 0x00020940u, g_u8b = 0x00020980u;
+        const uint32_t g_st = 0x000209C0u, g_fn = 0x000209C4u, g_tn = 0x000209C8u;
+        memcpy(ctx.mem.base + g_u8, u8src, sizeof(u8src) - 1);
+        x86_mem_write32(&ctx, g_st, 0u);
+        uint32_t ina[7] = {g_st, g_u8, g_u8 + static_cast<uint32_t>(sizeof(u8src) - 1),
+                           g_fn, g_u16, g_u16 + 32u, g_tn};
+        const uint32_t r_in = call120("?in@?$codecvt@_WDH@std@@QBEHAAHPBD1AAPBDPA_W3AAPA_W@Z", g_cvt, ina, 7);
+        const uint32_t u16_end = x86_mem_read32(&ctx, g_tn);
+        check(r_in == 0u && x86_mem_read32(&ctx, g_fn) == g_u8 + sizeof(u8src) - 1 &&
+                  u16_end == g_u16 + 8u &&
+                  x86_mem_read16(&ctx, g_u16) == 0x005Au &&
+                  x86_mem_read16(&ctx, g_u16 + 2u) == 0x00E9u &&
+                  x86_mem_read16(&ctx, g_u16 + 4u) == 0xD83Du &&
+                  x86_mem_read16(&ctx, g_u16 + 6u) == 0xDE00u,
+              "msvcp120 PE32 codecvt<wchar>::in UTF-8 -> UTF-16 with surrogate pair");
+
+        uint32_t outa[7] = {g_st, g_u16, u16_end, g_fn, g_u8b, g_u8b + 32u, g_tn};
+        const uint32_t r_out = call120("?out@?$codecvt@_WDH@std@@QBEHAAHPB_W1AAPB_WPAD3AAPAD@Z", g_cvt, outa, 7);
+        check(r_out == 0u && x86_mem_read32(&ctx, g_fn) == u16_end &&
+                  x86_mem_read32(&ctx, g_tn) == g_u8b + sizeof(u8src) - 1 &&
+                  memcmp(ctx.mem.base + g_u8b, u8src, sizeof(u8src) - 1) == 0,
+              "msvcp120 PE32 codecvt<wchar>::out UTF-16 -> UTF-8 round-trip");
+      }
+      uint32_t fl_del = 1u;
+      call120("??_E_Locimp@locale@std@@MAEPAXI@Z", g_locimp, &fl_del, 1);
+    }
+    const uint32_t null_va = 0u;
+    call120("??4?$_Yarn@D@std@@QAEAAV01@PBD@Z", g_yarn, &null_va, 1);
+    check(x86_mem_read32(&ctx, g_yarn) == 0u, "msvcp120 PE32 _Yarn::operator=(nullptr) clears");
+  }
+
+  // PE32 cout/cerr + _FInf/_FNan/_Inf/_Nan DATA exports + x86_patch_pe32_data_imports
+  {
+    const uint32_t img_va = 0x00080000u;
+    const uint32_t img_sz = 0x2000u;
+    std::vector<u8> pe32;
+    init_minimal_pe32(pe32, img_sz);
+    auto* nt32 = reinterpret_cast<trt_nt_headers32*>(pe32.data() + 0x80);
+    // 3 descriptors: MSVCP120.dll (mixed case), msvcp120.dll (already-real-VA guard), terminator
+    const u32 desc_rva = 0x1000u;
+    nt32->optional_header.directories[TRT_PE_DIR_IMPORT] = {
+        desc_rva, u32(3 * sizeof(trt_import_descriptor))};
+    auto* descs = reinterpret_cast<trt_import_descriptor*>(pe32.data() + desc_rva);
+
+    const char* const data_syms[9] = {
+        "??_7?$codecvt@_WDH@std@@6B@",
+        "??_7codecvt_base@std@@6B@",
+        "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+        "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+        "?id@?$codecvt@_WDH@std@@2V0locale@2@A",
+        "_FInf",
+        "_FNan",
+        "_Inf",
+        "_Nan",
+    };
+    const char* const fn_sym = "?uncaught_exception@std@@YA_NXZ";
+
+    u32 str_cur = 0x1300u;
+    auto put_str = [&](const char* s) -> u32 {
+      const u32 r = str_cur;
+      const size_t n = strlen(s) + 1;
+      memcpy(pe32.data() + r, s, n);
+      str_cur += u32((n + 3u) & ~size_t(3u));
+      return r;
+    };
+    auto put_ibn = [&](const char* s) -> u32 {
+      const u32 r = str_cur;
+      memset(pe32.data() + r, 0, 2);
+      const size_t n = strlen(s) + 1;
+      memcpy(pe32.data() + r + 2u, s, n);
+      str_cur += u32((2u + n + 3u) & ~size_t(3u));
+      return r;
+    };
+    auto wr32 = [&](u32 rva, u32 v) { memcpy(pe32.data() + rva, &v, 4); };
+
+    const u32 ilt1_rva = 0x1100u, iat1_rva = 0x1180u;
+    const u32 ilt2_rva = 0x1200u, iat2_rva = 0x1220u;
+    descs[0].original_first_thunk = ilt1_rva;
+    descs[0].name = put_str("MSVCP120.dll");
+    descs[0].first_thunk = iat1_rva;
+    descs[1].original_first_thunk = ilt2_rva;
+    descs[1].name = put_str("msvcp120.dll");
+    descs[1].first_thunk = iat2_rva;
+
+    u32 trap_fn_slot = trt_pe32_bind_dynamic("msvcp120.dll", fn_sym, 0, nullptr);
+    for (u32 i = 0; i < 9; ++i) {
+      wr32(ilt1_rva + i * 4u, put_ibn(data_syms[i]));
+      wr32(iat1_rva + i * 4u, trt_pe32_bind_dynamic("msvcp120.dll", data_syms[i], 0, nullptr));
+    }
+    wr32(ilt1_rva + 9u * 4u, put_ibn(fn_sym));
+    wr32(iat1_rva + 9u * 4u, trap_fn_slot);
+    wr32(ilt1_rva + 10u * 4u, 0x80000005u);  // ordinal import (skipped)
+    wr32(iat1_rva + 10u * 4u, trt_pe32_bind_dynamic("msvcp120.dll", "#5", 5, nullptr));
+
+    // Second descriptor has a pre-bound non-trap VA (must never be clobbered)
+    const u32 real_va_sentinel = 0x12345678u;
+    wr32(ilt2_rva, put_ibn("_Nan"));
+    wr32(iat2_rva, real_va_sentinel);
+
+    memcpy(ctx.mem.base + img_va, pe32.data(), pe32.size());
+    x86_patch_pe32_data_imports(&ctx, img_va, img_sz);
+
+    u32 patched[9]{};
+    for (u32 i = 0; i < 9; ++i) {
+      patched[i] = x86_mem_read32(&ctx, img_va + iat1_rva + i * 4u);
+      check(patched[i] != 0u && !trt_pe32_is_trap(patched[i]),
+            "msvcp120 PE32 IAT data slot patched from trap to real guest VA");
+    }
+    check(x86_mem_read32(&ctx, img_va + iat1_rva + 9u * 4u) == trap_fn_slot,
+          "msvcp120 PE32 IAT function trap left untouched");
+    check(x86_mem_read32(&ctx, img_va + iat2_rva) == real_va_sentinel,
+          "msvcp120 PE32 non-trap IAT slot never clobbered");
+
+    // Idempotent re-run
+    x86_patch_pe32_data_imports(&ctx, img_va, img_sz);
+    bool same = true;
+    for (u32 i = 0; i < 9; ++i) {
+      if (x86_mem_read32(&ctx, img_va + iat1_rva + i * 4u) != patched[i]) same = false;
+    }
+    check(same, "x86_patch_pe32_data_imports is idempotent");
+
+    // Malformed / unmapped guards
+    x86_patch_pe32_data_imports(&ctx, 0x000F0000u, img_sz);
+    x86_patch_pe32_data_imports(&ctx, img_va, 16u);
+    check(ctx.execution == X86_EXEC_OK, "x86_patch_pe32_data_imports handles bad inputs silently");
+
+    // Verify patched DATA objects' contents and usability
+    check(trt_pe32_is_trap(x86_mem_read32(&ctx, patched[0])) &&
+              trt_pe32_is_trap(x86_mem_read32(&ctx, patched[1])),
+          "msvcp120 PE32 patched codecvt vtables contain valid slot traps");
+    const uint32_t cout_va = patched[2], cerr_va = patched[3], id_va = patched[4];
+    check(x86_mem_read32(&ctx, id_va) == 0u, "msvcp120 PE32 codecvt::id guest cell readable");
+    check(x86_mem_read32(&ctx, cout_va + 8u + 56u) != 0u &&
+              x86_mem_read32(&ctx, cerr_va + 8u + 60u) == cout_va &&
+              (x86_mem_read32(&ctx, cerr_va + 8u + 20u) & 0x0002u) != 0u &&
+              call120("?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@XZ",
+                      cout_va, nullptr, 0) == cout_va,
+          "msvcp120 PE32 cout/cerr DATA objects initialized, tied, unitbuf, and usable");
+    call120("?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@H@2@XZ",
+            cout_va, &g_fpos, 1);
+    test_fpos_int fp_cout{};
+    memcpy(&fp_cout, ctx.mem.base + g_fpos, sizeof(fp_cout));
+    check(fp_cout.off == -1 && fp_cout.pos == 0 && fp_cout.state == 0,
+          "msvcp120 PE32 cout::tellp returns invalid fpos<int>");
+
+    const uint32_t finf_bits = x86_mem_read32(&ctx, patched[5]);
+    const uint32_t fnan_bits = x86_mem_read32(&ctx, patched[6]);
+    uint64_t inf_bits = 0, nan_bits = 0;
+    memcpy(&inf_bits, ctx.mem.base + patched[7], 8);
+    memcpy(&nan_bits, ctx.mem.base + patched[8], 8);
+    check(finf_bits == 0x7f800000u && fnan_bits == 0x7fc00000u &&
+              inf_bits == 0x7ff0000000000000ULL && nan_bits == 0x7ff8000000000000ULL,
+          "msvcp120 PE32 _FInf/_FNan/_Inf/_Nan guest bit patterns");
+  }
+
+  x86_guest_heap_reset();
+  x86_mem_free(&ctx);
+}
+
 static u64 rd64_raw(const u8* p) {
   u64 v = 0;
   memcpy(&v, p, sizeof(v));
@@ -3053,6 +3648,7 @@ int main(int argc, char** argv) {
   test_geometry_dash_crt();
   test_wineport_crt();
   test_wineport_msvcp140();
+  test_wineport_msvcp120();
   test_d3dx10_matrix_math();
   test_delay_import_handle_binding(&be);
   test_forwarded_ordinal_export(&be);

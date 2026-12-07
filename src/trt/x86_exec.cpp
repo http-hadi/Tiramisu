@@ -3780,6 +3780,7 @@ int x86_mem_commit(x86_context* ctx, uint32_t base, size_t size) {
 }
 
 void x86_mem_free(x86_context* ctx) {
+    x86_crt_reset(ctx);
     if (ctx->mem.base) {
         xg_release4g(ctx->mem.base, (size_t)X86_PAGE_COUNT * X86_PAGE_SIZE);
         ctx->mem.base = nullptr;
@@ -3797,6 +3798,7 @@ int x86_mem_map_host(x86_context* ctx, uint32_t guest_addr, void* host_ptr, size
 
 // ---- CPU lifecycle ----
 void x86_cpu_init(x86_context* ctx) {
+    x86_crt_reset(ctx);
     void* old_base = ctx->mem.base; // preserve an existing reservation to free
     // A re-init must not silence the caller's log: x86_run_pe32() calls this
     // itself when the context has no reservation yet, and a host that set the
@@ -3979,6 +3981,15 @@ int x86_run_pe32(x86_context* ctx, void* image_base, size_t image_size,
     ctx->image_size = (uint32_t)image_size;
     ctx->image_va = guest_base;  // what GetModuleHandle(NULL) must answer
     x86_mem_write32(ctx, 0x7FFDF000 + 0x08, guest_base); // PEB->ImageBaseAddress
+    // Replace IAT trap sentinels targeting C++/CRT DATA exports (cout, cerr,
+    // _Inf/_Nan, codecvt vtables/ids) with real guest VAs before TLS runs.
+    x86_patch_pe32_data_imports(ctx, guest_base, (uint32_t)image_size);
+    for (int i = 0, n = trt_images_count(); i < n; ++i) {
+        const trt_image* dll = trt_images_nth(i);
+        if (dll && dll != image && dll->is_pe32 && dll->guest_base && dll->size_of_image) {
+            x86_patch_pe32_data_imports(ctx, dll->guest_base, (uint32_t)dll->size_of_image);
+        }
+    }
     // A PE32 guest uses the 24-byte i386 CRITICAL_SECTION layout: bridges that
     // initialize one must not write the Win64 40-byte struct over it.
     // Set up stack

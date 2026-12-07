@@ -3983,6 +3983,21 @@ struct x86_crt_state {
     uint32_t msvcp_sb_traps[15] = {0};
     uint32_t msvcp_setprec_trap = 0;
 
+    // Wine-port module 3 (msvcp120 PE32 synthesized vtables & DATA exports)
+    uint32_t msvcp120_vtable_locimp = 0;
+    uint32_t msvcp120_vtable_codecvt_base = 0;
+    uint32_t msvcp120_vtable_codecvt_wchar = 0;
+    uint32_t msvcp120_vtable_cout_sb = 0;
+    uint32_t msvcp120_vtable_cerr_sb = 0;
+    uint32_t msvcp120_cout_sb_va = 0;
+    uint32_t msvcp120_cerr_sb_va = 0;
+    uint32_t msvcp120_cout_va = 0;
+    uint32_t msvcp120_cerr_va = 0;
+    uint32_t msvcp120_codecvt_wchar_id_va = 0;
+    uint32_t msvcp120_finf_va = 0;
+    uint32_t msvcp120_fnan_va = 0;
+    uint32_t msvcp120_inf_va = 0;
+    uint32_t msvcp120_nan_va = 0;
 
     std::vector<uint32_t> atexit_fns;
 };
@@ -3998,6 +4013,12 @@ static x86_crt_state& x86_crt_for(x86_context* ctx) {
         ptr->mem_tag = ctx->mem.base;
     }
     return *ptr;
+}
+
+void x86_crt_reset(x86_context* ctx) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lk(g_x86_crt_states_mtx);
+    g_x86_crt_states.erase(ctx);
 }
 
 static void x86_crt_ensure_argv(x86_context* ctx, x86_crt_state& st) {
@@ -5171,6 +5192,112 @@ static int x86_special_shlwapi_and_cef(x86_context* ctx, const char* module,
 // Per-thread state the guest expects to be local, not host-global.
 #include "x86_crt_fileio.inc"
 #include "x86_msvcp140.inc"
+
+// Patch PE32 IAT trap sentinels targeting msvcp120 DATA exports (cout, cerr,
+// _Inf/_Nan/_FInf/_FNan, codecvt vtables/id) with their real guest VAs.
+// Guarded with image-bounds + x86_span_mapped; idempotent and never clobbers
+// a non-trap slot.
+void x86_patch_pe32_data_imports(x86_context* ctx, uint32_t img_guest_va, uint32_t img_size) {
+    if (!ctx || !ctx->mem.base || !img_guest_va || img_size < sizeof(trt_dos_header)) return;
+    if (uint64_t(img_guest_va) + img_size > 0x100000000ull) return;
+
+    auto span_ok = [&](uint32_t rva, uint32_t bytes) -> bool {
+        if (bytes == 0 || rva > img_size || bytes > img_size - rva) return false;
+        return x86_span_mapped(ctx, img_guest_va + rva, bytes) != 0;
+    };
+    auto read_guest_cstr = [&](uint32_t rva, char* out, size_t cap) -> bool {
+        if (!out || cap == 0) return false;
+        for (size_t i = 0; i + 1 < cap; ++i) {
+            if (i > img_size || rva > img_size - static_cast<uint32_t>(i)) return false;
+            const uint32_t cur_rva = rva + static_cast<uint32_t>(i);
+            if (!span_ok(cur_rva, 1u)) return false;
+            const char ch = static_cast<char>(x86_mem_read8(ctx, img_guest_va + cur_rva));
+            out[i] = ch;
+            if (ch == '\0') return true;
+        }
+        out[cap - 1] = '\0';
+        return false;
+    };
+
+    if (!span_ok(0u, sizeof(trt_dos_header))) return;
+    trt_dos_header dos{};
+    memcpy(&dos, ctx->mem.base + img_guest_va, sizeof(dos));
+    if (dos.e_magic != 0x5A4Du) return;
+
+    const uint32_t nt_rva = dos.e_lfanew;
+    if (!span_ok(nt_rva, 4u + sizeof(trt_file_header))) return;
+    uint32_t pe_sig = 0;
+    memcpy(&pe_sig, ctx->mem.base + img_guest_va + nt_rva, 4);
+    if (pe_sig != 0x00004550u) return;
+
+    trt_file_header fh{};
+    memcpy(&fh, ctx->mem.base + img_guest_va + nt_rva + 4u, sizeof(fh));
+    if (fh.machine != TRT_PE_MACHINE_I386) return;
+
+    const uint32_t min_opt = TRT_PE32_OPT_DIRS_OFF +
+                             (TRT_PE_DIR_IMPORT + 1u) * static_cast<uint32_t>(sizeof(trt_data_directory));
+    if (fh.size_of_optional_header < min_opt) return;
+    const uint32_t opt_rva = nt_rva + 24u;
+    if (!span_ok(opt_rva, fh.size_of_optional_header)) return;
+
+    uint16_t opt_magic = 0;
+    memcpy(&opt_magic, ctx->mem.base + img_guest_va + opt_rva, sizeof(opt_magic));
+    if (opt_magic != TRT_PE_OPT32_MAGIC) return;
+
+    uint32_t num_dirs = 0;
+    memcpy(&num_dirs, ctx->mem.base + img_guest_va + opt_rva + 92u, sizeof(num_dirs));
+    if (num_dirs <= TRT_PE_DIR_IMPORT) return;
+
+    const trt_data_directory* dirs = trt_pe_directories(ctx->mem.base + img_guest_va + opt_rva, opt_magic);
+    const uint32_t imp_rva = dirs[TRT_PE_DIR_IMPORT].virtual_address;
+    const uint32_t imp_sz = dirs[TRT_PE_DIR_IMPORT].size;
+    if (!imp_rva || imp_sz < sizeof(trt_import_descriptor)) return;
+
+    for (uint32_t d = 0; d <= imp_sz - sizeof(trt_import_descriptor);
+         d += static_cast<uint32_t>(sizeof(trt_import_descriptor))) {
+        if (!span_ok(imp_rva + d, sizeof(trt_import_descriptor))) break;
+        trt_import_descriptor desc{};
+        memcpy(&desc, ctx->mem.base + img_guest_va + imp_rva + d, sizeof(desc));
+        if (!desc.first_thunk && !desc.name) break;
+        if (!desc.first_thunk || !desc.name) continue;
+
+        char mod_name[256];
+        if (!read_guest_cstr(desc.name, mod_name, sizeof(mod_name))) continue;
+        if (strcasecmp(mod_name, "msvcp120.dll") != 0 && strcasecmp(mod_name, "msvcp120") != 0)
+            continue;
+
+        for (uint32_t off = 0;; off += 4u) {
+            if (off > img_size) break;
+            if (!span_ok(desc.first_thunk + off, 4u)) break;
+            const uint32_t iat = x86_mem_read32(ctx, img_guest_va + desc.first_thunk + off);
+
+            char sym_name[512];
+            if (desc.original_first_thunk) {
+                if (!span_ok(desc.original_first_thunk + off, 4u)) break;
+                const uint32_t ilt = x86_mem_read32(ctx, img_guest_va + desc.original_first_thunk + off);
+                if (ilt == 0) break;
+                if (ilt & 0x80000000u) continue;
+                if (!trt_pe32_is_trap(iat)) continue;
+                const uint32_t ibn_rva = ilt & 0x7fffffffu;
+                if (!span_ok(ibn_rva, 2u)) continue;
+                if (!read_guest_cstr(ibn_rva + 2u, sym_name, sizeof(sym_name))) continue;
+            } else {
+                if (iat == 0) break;
+                if (!trt_pe32_is_trap(iat)) continue;
+                u16 ord = 0;
+                const int trap_idx = static_cast<int>((iat - TRT_PE32_TRAP_BASE) >> 2);
+                if (trt_pe32_trap_info(trap_idx, nullptr, 0, sym_name, sizeof(sym_name), &ord, nullptr) != 0)
+                    continue;
+                if (ord != 0 || sym_name[0] == '\0') continue;
+            }
+
+            const uint32_t data_va = x86_resolve_msvcp_data_export(ctx, mod_name, sym_name);
+            if (data_va != 0) {
+                x86_mem_write32(ctx, img_guest_va + desc.first_thunk + off, data_va);
+            }
+        }
+    }
+}
 
 static int special_import(x86_context* ctx, const char* module, const char* symbol,
                           const uint32_t* args, uint32_t* out) {
