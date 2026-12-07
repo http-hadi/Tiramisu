@@ -353,13 +353,26 @@ bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content*
   bool has_64 = false;
   for (const auto& node : depots->kids) {
     const auto depot = public_depot(node);
-    if (depot.id < 10 || depot.id == 228980 || depot.id == 228990 ||
+    // Depot ids are never a platform signal, and low ids are real shared
+    // content: Half-Life (app 70) keeps its Windows game in the GoldSrc
+    // shared depots 1 (content), 2 (binaries, incl. hl.exe) and 3
+    // (platform). The old `depot.id < 10` exclusion dropped all three, so
+    // a Half-Life download held only the platform-neutral depots 71/96 --
+    // which contain no .exe -- and the synthesizer refused it (issue #12).
+    // Only the Steamworks Common Redistributables stay id-excluded.
+    if (depot.id == 228980 || depot.id == 228990 ||
         depot.source_app == 228980 || depot.source_app == 228990 ||
         (!depot.manifest && !depot.source_app)) continue;
     const auto* config = child(&node, "config");
     const auto os = value(child(config, "oslist"));
     const auto language = value(child(config, "language"));
     if (!config_allows(os, "windows") || !config_allows(language, "english")) continue;
+    // Low-violence variants (e.g. Half-Life depot 6, "Base Goldsrc LV")
+    // are region-gated censored content, not the standard install: Steam
+    // and DepotDownloader fetch them only on an explicit low-violence
+    // opt-in. They carry config "lowviolence" "1"; skip them here.
+    const std::string low_violence = lower(value(child(config, "lowviolence")));
+    if (low_violence == "1" || low_violence == "true") continue;
     const auto arch = value(child(config, "osarch"));
     if (!arch.empty() && !depot.optional_dlc) {
       has_32 |= config_allows(arch, "32");

@@ -502,6 +502,99 @@ int main() {
           "228980 shared redist depots filtered while game depot kept");
   }
 
+  printf("steam_library: Half-Life GoldSrc shared depots (issue #12)\n");
+  {
+    // Half-Life (app 70) as reported in issue #12, Tiramisu v0.2.26.0 on a
+    // Series S: the downloader fetched ONLY depots 71 and 96, then the
+    // synthesizer refused ("no executable found"). There is no depot 70 --
+    // 70 is the AppID. The Windows game lives in the low-numbered GoldSrc
+    // shared depots 1 (content), 2 (binaries, incl. hl.exe) and 3
+    // (platform), which the old `depot.id < 10` filter dropped.
+    // Manifest IDs for 1/2/3/6/71/96 are the real public values (SteamDB;
+    // the 71/96 manifests and sizes match the issue log byte-for-byte);
+    // 8/9/72 use placeholder ids. Sizes are SteamDB's displayed sizes;
+    // depot selection never reads them.
+    const std::string hl_vdf = R"vdf(
+      "70" {
+        "config" { "launch" {
+          "0" { "executable" "hl.exe" "config" { "oslist" "windows" "osarch" "32" } }
+          "1" { "executable" "hl.sh" "config" { "oslist" "linux" } }
+        } }
+        "depots" {
+          "1" { "manifests" { "public" { "gid" "2667117727132184734" "size" "513403781" } } }
+          "2" { "config" { "oslist" "windows" "osarch" "32" }
+                "manifests" { "public" { "gid" "724247850320422500" "size" "49817846" } } }
+          "3" { "manifests" { "public" { "gid" "6081070194444336449" "size" "893962" } } }
+          "6" { "config" { "oslist" "windows" "osarch" "32" "lowviolence" "1" }
+                "manifests" { "public" { "gid" "8518478957342391261" "size" "52198113" } } }
+          "8" { "config" { "oslist" "linux" }
+                "manifests" { "public" { "gid" "801" "size" "127611699" } } }
+          "9" { "config" { "oslist" "macos" }
+                "manifests" { "public" { "gid" "901" "size" "55480156" } } }
+          "71" { "manifests" { "public" { "gid" "3982364535202188842" "size" "16428421" } } }
+          "72" { "config" { "language" "french" }
+                 "manifests" { "public" { "gid" "721" "size" "39332086" } } }
+          "96" { "manifests" { "public" { "gid" "6298465564582633871" "size" "9067684" } } }
+          "228988" { "config" { "oslist" "windows" } "depotfromapp" "228980" "sharedinstall" "1" }
+        }
+      })vdf";
+    trt_steam_app_content hl;
+    const bool hl_parsed = trt_steam_parse_app_content(hl_vdf, &hl);
+    CHECK(hl_parsed && hl.depots.size() == 5 && hl.depots[0].id == 1 &&
+              hl.depots[1].id == 3 && hl.depots[2].id == 71 &&
+              hl.depots[3].id == 96 && hl.depots[4].id == 2,
+          "Half-Life selects shared depots 1/3/71/96 plus Windows binaries depot 2");
+    CHECK(hl_parsed && hl.depots.size() == 5 &&
+              hl.depots[0].manifest == 2667117727132184734ull &&
+              hl.depots[1].manifest == 6081070194444336449ull &&
+              hl.depots[2].manifest == 3982364535202188842ull &&
+              hl.depots[3].manifest == 6298465564582633871ull &&
+              hl.depots[4].manifest == 724247850320422500ull,
+          "Half-Life depot manifests match the public manifests from the issue log");
+    CHECK(hl.executable == "hl.exe",
+          "Half-Life Windows launch entry is hl.exe, so the download has an executable");
+  }
+
+  printf("steam_library: GoldSrc sibling shares low-ID depots (issue #12)\n");
+  {
+    // Opposing Force (app 50) owns only depot 51; its Windows game also
+    // needs GoldSrc shared depots 1/2/3/96 from Half-Life (app 70) via
+    // depotfromapp. Same bug: the old `id < 10` filter dropped the shared
+    // depots, so every GoldSrc sibling (Counter-Strike, Team Fortress
+    // Classic, Day of Defeat, Blue Shift, Ricochet) lost hl.exe too.
+    // Depot 51's manifest id is synthetic; only its selection matters here.
+    const std::string opfor_vdf = R"vdf(
+      "50" {
+        "config" { "launch" {
+          "0" { "executable" "hl.exe" "config" { "oslist" "windows" "osarch" "32" } }
+        } }
+        "depots" {
+          "51" { "manifests" { "public" { "gid" "511" "size" "286261248" } } }
+          "1" { "depotfromapp" "70" }
+          "2" { "config" { "oslist" "windows" "osarch" "32" } "depotfromapp" "70" }
+          "3" { "depotfromapp" "70" }
+          "6" { "config" { "oslist" "windows" "lowviolence" "1" } "depotfromapp" "70" }
+          "8" { "config" { "oslist" "linux" } "depotfromapp" "70" }
+          "9" { "config" { "oslist" "macos" } "depotfromapp" "70" }
+          "96" { "depotfromapp" "70" }
+        }
+      })vdf";
+    trt_steam_app_content opfor;
+    const bool opfor_parsed = trt_steam_parse_app_content(opfor_vdf, &opfor);
+    CHECK(opfor_parsed && opfor.depots.size() == 5 && opfor.depots[0].id == 51 &&
+              opfor.depots[1].id == 1 && opfor.depots[2].id == 3 &&
+              opfor.depots[3].id == 96 && opfor.depots[4].id == 2,
+          "Opposing Force selects own depot 51 plus shared depots 1/3/96/2 from app 70");
+    CHECK(opfor_parsed && opfor.depots.size() == 5 &&
+              opfor.depots[1].source_app == 70 && opfor.depots[1].manifest == 0 &&
+              opfor.depots[2].source_app == 70 && opfor.depots[2].manifest == 0 &&
+              opfor.depots[3].source_app == 70 && opfor.depots[3].manifest == 0 &&
+              opfor.depots[4].source_app == 70 && opfor.depots[4].manifest == 0,
+          "shared GoldSrc depots keep source_app 70 for manifest resolution");
+    CHECK(opfor.executable == "hl.exe",
+          "Opposing Force Windows launch entry is hl.exe");
+  }
+
   printf("steam_protocol: protobuf framing, negative sessionid, service response\n");
   {
     using namespace longan;

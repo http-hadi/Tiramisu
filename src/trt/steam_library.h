@@ -72,6 +72,9 @@ struct trt_steam_app_content {
 
 // Parse the public Windows content in a Steam PICS response. Selects the
 // default launch entry, neutral and English files, and the applicable PC arch.
+// Low-numbered shared depots are real content (Half-Life's Windows game
+// lives in GoldSrc depots 1/2/3); low-violence depots (config lowviolence)
+// are skipped, matching Steam/DepotDownloader's default.
 bool trt_steam_parse_app_content(const std::string& text, trt_steam_app_content* out);
 
 // Look up one depot's public manifest in its source app, without applying
