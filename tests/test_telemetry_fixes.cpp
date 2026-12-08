@@ -18,6 +18,7 @@
 #include "../src/trt/bridge_reg.h"
 #include "../src/trt/bridge_crypt32.h"
 #include "../src/trt/bridge_d3d9.h"
+#include "../src/trt/engine_synthesizer.h"
 #include "../src/trt/images.h"
 #include "../src/trt/input.h"
 
@@ -30,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <mutex>
 #include <string>
@@ -4803,6 +4805,111 @@ static void test_system_parameters_info() {
   }
 }
 
+static void test_steamclient64_synthesis() {
+  char dir_tmpl[] = "/tmp/trt_steamclient64_XXXXXX";
+  char* tmp_dir = mkdtemp(dir_tmpl);
+  check(tmp_dir != nullptr, "steamclient64 test creates temporary game directory");
+  if (tmp_dir) {
+    const std::string game_dir = tmp_dir;
+    const std::string exe_path = game_dir + "/metro.exe";
+    {
+      std::vector<u8> buf(0x600, 0);
+      buf[0] = 'M';
+      buf[1] = 'Z';
+      const u32 e_lfanew = 0x80;
+      memcpy(&buf[0x3C], &e_lfanew, 4);
+      buf[e_lfanew] = 'P';
+      buf[e_lfanew + 1] = 'E';
+      const u16 machine = TRT_PE_MACHINE_X64;
+      const u16 nsec = 1;
+      const u16 opt_size = 240;
+      const u16 magic = TRT_PE_OPT64_MAGIC;
+      memcpy(&buf[e_lfanew + 4], &machine, 2);
+      memcpy(&buf[e_lfanew + 4 + 2], &nsec, 2);
+      memcpy(&buf[e_lfanew + 4 + 16], &opt_size, 2);
+      const size_t opt = e_lfanew + 24;
+      memcpy(&buf[opt], &magic, 2);
+      const size_t dirs = opt + 112;
+      const u32 dir_count = 16;
+      memcpy(&buf[dirs - 4], &dir_count, 4);
+      const u32 imp_rva = 0x1000, imp_size = 2 * 20;
+      memcpy(&buf[dirs + 8], &imp_rva, 4);
+      memcpy(&buf[dirs + 12], &imp_size, 4);
+      const size_t sec = opt + opt_size;
+      memcpy(&buf[sec], ".idata", 6);
+      const u32 vsize = 0x200, va = 0x1000, raw_size = 0x200, raw_ptr = 0x400;
+      memcpy(&buf[sec + 8], &vsize, 4);
+      memcpy(&buf[sec + 12], &va, 4);
+      memcpy(&buf[sec + 16], &raw_size, 4);
+      memcpy(&buf[sec + 20], &raw_ptr, 4);
+      const u32 dll_name_rva = 0x1050;
+      memcpy(&buf[0x400 + 12], &dll_name_rva, 4);
+      const char dll_name[] = "steamclient64.dll";
+      memcpy(&buf[0x450], dll_name, sizeof(dll_name));
+      FILE* f = fopen(exe_path.c_str(), "wb");
+      if (f) {
+        fwrite(buf.data(), 1, buf.size(), f);
+        fclose(f);
+      }
+    }
+    if (FILE* af = fopen((game_dir + "/steam_appid.txt").c_str(), "wb")) {
+      fputs("286690\n", af);
+      fclose(af);
+    }
+
+    trt_engine_profile prof;
+    const bool synth_ok = trt_synthesize_engine(game_dir.c_str(), "metro.exe", &prof);
+    bool has_sc64_shim = false;
+    for (const auto& s : prof.synthetic_shims) {
+      if (s == "steamclient64.dll:bridge_steam") has_sc64_shim = true;
+    }
+    check(synth_ok && prof.has_steam && prof.steam_appid == 286690 && has_sc64_shim,
+          "steamclient64-only import set yields has_steam=true, appid read, and steamclient64 shim");
+
+    std::error_code ec;
+    std::filesystem::remove_all(game_dir, ec);
+  }
+
+  using CreateIfaceFn = void*(TRT_GUEST_ABI*)(const char*);
+  using SteamClientFn = void*(TRT_GUEST_ABI*)(void);
+  auto api_client_fn = resolve_fn<SteamClientFn>("steam_api64.dll", "SteamClient");
+  auto sc_create_fn = resolve_fn<CreateIfaceFn>("steamclient64.dll", "CreateInterface");
+  auto sc_client_fn = resolve_fn<SteamClientFn>("steamclient64.dll", "SteamClient");
+  void* api_client = api_client_fn ? api_client_fn() : nullptr;
+  void* sc_iface = sc_create_fn ? sc_create_fn("SteamClient017") : nullptr;
+  void* sc_client = sc_client_fn ? sc_client_fn() : nullptr;
+  check(api_client != nullptr && sc_iface == api_client && sc_client == api_client,
+        "steamclient64.dll CreateInterface(\"SteamClient017\") and SteamClient return the real ISteamClient");
+  int cls_create = -1, cls_client = -1, cls_missing = -1;
+  check(trt_symbol_class("steamclient64.dll", "CreateInterface", &cls_create) == 1 &&
+            cls_create == TRT_IMPL_REAL &&
+            trt_symbol_class("steamclient64.dll", "SteamClient", &cls_client) == 1 &&
+            cls_client == TRT_IMPL_REAL &&
+            trt_symbol_class("steamclient64.dll", "MissingExport", &cls_missing) == 1 &&
+            cls_missing == TRT_IMPL_NAMED_SILENT,
+        "steamclient64.dll classifies CreateInterface/SteamClient REAL and unknown exports named-silent");
+
+  auto load_w = resolve_fn<void*(TRT_STDCALL*)(const u16*)>("kernel32.dll", "LoadLibraryW");
+  auto get_proc = resolve_fn<void*(TRT_STDCALL*)(void*, const char*)>("kernel32.dll", "GetProcAddress");
+  const u16 reg_path[] = {
+      'C',':','\\','P','r','o','g','r','a','m',' ','F','i','l','e','s',' ','(','x','8','6',')',
+      '\\','S','t','e','a','m','\\','s','t','e','a','m','c','l','i','e','n','t','6','4','.','d','l','l',0
+  };
+  void* sc_mod = load_w ? load_w(reg_path) : nullptr;
+  auto loaded_create = (sc_mod && get_proc)
+      ? reinterpret_cast<CreateIfaceFn>(get_proc(sc_mod, "CreateInterface"))
+      : nullptr;
+  auto loaded_client = (sc_mod && get_proc)
+      ? reinterpret_cast<SteamClientFn>(get_proc(sc_mod, "SteamClient"))
+      : nullptr;
+  void* missing_proc = (sc_mod && get_proc) ? get_proc(sc_mod, "NonExistentSteamExport") : (void*)1;
+  check(sc_mod != nullptr && trt_images_is_synthetic(sc_mod) &&
+            loaded_create != nullptr && loaded_create("SteamClient017") == api_client &&
+            loaded_client != nullptr && loaded_client() == api_client &&
+            missing_proc == nullptr,
+        "LoadLibraryW(SteamClientDll64) + GetProcAddress resolves CreateInterface/SteamClient and rejects missing exports");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -4955,6 +5062,8 @@ int main(int argc, char** argv) {
       trt_d3d9_set_hooks(&prev_hooks);
     }
   }
+
+  test_steamclient64_synthesis();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

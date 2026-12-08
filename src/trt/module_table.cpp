@@ -101,6 +101,7 @@ const dll_alias k_dll_aliases[] = {
     // steam api: named failure until M6 (no DRM bypass, ever)
     {"steam_api64.dll", nullptr},
     {"steam_api.dll", nullptr},
+    {"steamclient64.dll", nullptr},
 };
 
 const char* dll_alias_lookup(const char* name);  // defined below (case-insens)
@@ -225,7 +226,7 @@ bool is_overridable_module(const char* name) {
       "ucrtbase.dll", "vcruntime140.dll", "vcruntime140_1.dll",
       "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
       "combase.dll", "dwrite.dll", "d2d1.dll", "d3d10.dll", "d3d12.dll",
-      "dxgi.dll", "steam_api.dll", "steam_api64.dll",
+      "dxgi.dll", "steam_api.dll", "steam_api64.dll", "steamclient64.dll",
       "amd_ags_x64.dll", "amd_ags_x86.dll",
   };
   for (const char* no : kNoOverride)
@@ -645,6 +646,7 @@ const impl_override k_impl_classes[] = {
     {"mscoree.dll", "CorBindToRuntimeEx", TRT_IMPL_NAMED_SILENT},
     {"steam_api64.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     {"steam_api.dll", nullptr, TRT_IMPL_NAMED_SILENT},
+    {"steamclient64.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     // The lifecycle/callback entry points and the interface accessors that back
     // dedicated stateful vtables are REAL: SteamAPI_Init/Shutdown track the live state,
     // RunCallbacks dispatches to the registered CCallbackBase objects through
@@ -695,6 +697,8 @@ const impl_override k_impl_classes[] = {
     {"steam_api64.dll", "Steam_RegisterInterfaceFuncs", TRT_IMPL_REAL},
     {"steam_api64.dll", "Steam_RunCallbacks", TRT_IMPL_REAL},
     {"steam_api64.dll", "g_pSteamClientGameServer", TRT_IMPL_REAL},
+    {"steamclient64.dll", "CreateInterface", TRT_IMPL_REAL},
+    {"steamclient64.dll", "SteamClient", TRT_IMPL_REAL},
     // Shell icon extraction (ExtractIconExW/A, ExtractIconW/A) parses PE .rsrc
     // RT_GROUP_ICON directories into live user32 icon handles -> REAL.
     // waveOut is REAL: one output device backed by the host sink. waveIn is
@@ -1217,6 +1221,7 @@ const mod_default k_defaults[] = {
     // this STUB entry is the fallback if the bridge never registered
     {"steam_api64.dll", TRT_ROUTE_STUB},
     {"steam_api.dll", TRT_ROUTE_STUB},
+    {"steamclient64.dll", TRT_ROUTE_STUB},
     // Media Foundation + DXVA (overridden BUILTIN by bridge_mf)
     {"mfplat.dll", TRT_ROUTE_BUILTIN},
     {"mfreadwrite.dll", TRT_ROUTE_BUILTIN},

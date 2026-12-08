@@ -2407,6 +2407,8 @@ void* TRT_GUEST_ABI trt_SteamInternal_CreateInterface(const char* version) {
   return steam_get_iface(20);
 }
 
+void* TRT_GUEST_ABI trt_SteamClient(void) { return &g_steam_client_obj; }
+
 void* TRT_GUEST_ABI trt_SteamInternal_FindOrCreateUserInterface(int user,
                                                                 const char* ver) {
   (void)user;
@@ -3575,6 +3577,14 @@ int trt_bridge_register_steam(void) {
   }
   trt_module_register("steam_api64.dll", TRT_ROUTE_BUILTIN, g_all_fns, n);
   trt_module_register("steam_api.dll", TRT_ROUTE_BUILTIN, g_all_fns, n);
+  static const trt_named_fn k_steamclient_fns[] = {
+      {"CreateInterface", (void*)&trt_SteamInternal_CreateInterface},
+      {"SteamClient", (void*)&trt_SteamClient},
+  };
+  trt_module_register("steamclient64.dll", TRT_ROUTE_BUILTIN,
+                      k_steamclient_fns,
+                      (int)(sizeof(k_steamclient_fns) /
+                            sizeof(k_steamclient_fns[0])));
   return 0;
 }
 

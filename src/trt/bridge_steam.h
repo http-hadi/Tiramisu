@@ -131,6 +131,7 @@ u32 TRT_GUEST_ABI trt_SteamAPI_ISteamUtils_GetAppID(void*);
 
 // ---- SteamInternal interface factory ----
 void* TRT_GUEST_ABI trt_SteamInternal_CreateInterface(const char* version);
+void* TRT_GUEST_ABI trt_SteamClient(void);
 void* TRT_GUEST_ABI trt_SteamInternal_FindOrCreateUserInterface(int user,
                                                                 const char* ver);
 void* TRT_GUEST_ABI trt_SteamInternal_FindOrCreateGameServerInterface(

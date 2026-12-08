@@ -1368,7 +1368,9 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
 
   const bool has_steam_api = mod_is("steam_api64.dll") || mod_is("steam_api.dll") ||
                              file_suffix("steam_api64.dll") || file_suffix("steam_api.dll");
-  out_profile->has_steam = has_steam_api;
+  const bool has_steam_client = mod_is("steamclient64.dll") ||
+                                file_suffix("steamclient64.dll");
+  out_profile->has_steam = has_steam_api || has_steam_client;
   out_profile->steam_appid = mounted ? mounted->steam_appid : trt_steam_read_appid(base_dir.c_str());
   const uint32_t aid = out_profile->steam_appid;
 
@@ -1818,6 +1820,7 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
     default: add_shim("wasapi", "bridge_wasapi"); break;
   }
   if (has_steam_api) add_shim("steam_api64.dll", "bridge_steam");
+  if (has_steam_client) add_shim("steamclient64.dll", "bridge_steam");
   if (is_managed) add_shim("mscoree.dll", "mono_host");
   if (out_profile->engine_type == TRT_ENGINE_SOURCE ||
       out_profile->engine_type == TRT_ENGINE_ADOBE_AIR) {

@@ -418,6 +418,10 @@ PINNED_MOD: dict[tuple[str, str], tuple[str, int, int, str]] = {
         (m, "#103"): ("stdcall", 1, 0, "src/trt/bridge_xinput.cpp:221 (XInputPowerOffController)")
         for m in ("xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4", "xinput9_1_0", "xinputuap")
     },
+    ("steamclient64", "CreateInterface"): (
+        "cdecl", 1, 0, "src/trt/bridge_steam.h:133 (trt_SteamInternal_CreateInterface(version))"),
+    ("steamclient64", "SteamClient"): (
+        "cdecl", 0, 0, "src/trt/bridge_steam.h:134 (trt_SteamClient(void))"),
 }
 
 # A parameter of one of these types occupies two 32-bit stack slots (or, for

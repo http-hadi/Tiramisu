@@ -724,7 +724,7 @@ static bool is_forced_builtin_module(const char* name) {
   // kernel32/kernelbase/combase/ucrtbase, which apiset.cpp routes to bridges).
   if (trt_apiset_is_contract(base)) return true;
   static const char* const k_forced[] = {
-      "steam_api64", "steam_api", "amd_ags_x64", "amd_ags_x86",
+      "steam_api64", "steam_api", "steamclient64", "amd_ags_x64", "amd_ags_x86",
       "kernel32", "kernel32legacy", "kernelbase", "ntdll", "user32", "gdi32",
       "advapi32", "ole32", "oleaut32", "comctl32", "shell32",
       "shlwapi", "ws2_32", "crypt32", "bcrypt", "sechost",

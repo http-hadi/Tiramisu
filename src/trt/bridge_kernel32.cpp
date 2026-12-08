@@ -3445,6 +3445,7 @@ static void* load_library_impl(const u16* path, u32 flags) {
     const char* b = path_basename(utf8_in);
     if (eq_ci(b, "steam_api64.dll") || eq_ci(b, "steam_api64") ||
         eq_ci(b, "steam_api.dll") || eq_ci(b, "steam_api") ||
+        eq_ci(b, "steamclient64.dll") || eq_ci(b, "steamclient64") ||
         trt_apiset_is_contract(b)) {
       if (void* h = system_module_handle(b, trt_apiset_is_contract(b) != 0)) return h;
     }
