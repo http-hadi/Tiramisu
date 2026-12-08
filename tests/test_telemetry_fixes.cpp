@@ -4200,6 +4200,88 @@ static void test_wineport_crt_residuals() {
     check(std::fabs(fr - 8.0f) < 1e-6f, "__libm_sse2_powf float case");
   }
 
+  // Remaining 15 api-ms-win-crt-math-l1-1-0.dll symbols: 10 _precise + 5 _CI*
+  {
+    const char* const mod = "api-ms-win-crt-math-l1-1-0.dll";
+    static const char* const k_remaining_15[] = {
+        "_libm_sse2_acos_precise",  "_libm_sse2_asin_precise",
+        "_libm_sse2_atan_precise",  "_libm_sse2_cos_precise",
+        "_libm_sse2_exp_precise",   "_libm_sse2_log_precise",
+        "_libm_sse2_log10_precise", "_libm_sse2_sin_precise",
+        "_libm_sse2_sqrt_precise",  "_libm_sse2_tan_precise",
+        "_CItanh", "_CIsinh", "_CIcosh", "_CIatan2", "_CIfmod",
+    };
+    for (const char* sym : k_remaining_15) {
+      check(trt_abi_arg_count(mod, sym) == 0 &&
+                x86_is_cdecl(mod, sym) == 1 &&
+                trt_module_query(mod, sym) == 1,
+            sym);
+    }
+
+    check(std::fabs(call_libm1("_libm_sse2_acos_precise", 0.5) - std::acos(0.5)) < 1e-12 &&
+              std::fabs(call_libm1("_libm_sse2_acos_precise", 1.0) - 0.0) < 1e-12,
+          "_libm_sse2_acos_precise value + edge");
+    check(std::fabs(call_libm1("_libm_sse2_asin_precise", 0.5) - std::asin(0.5)) < 1e-12 &&
+              std::fabs(call_libm1("_libm_sse2_asin_precise", 0.0) - 0.0) < 1e-12,
+          "_libm_sse2_asin_precise value + edge");
+    check(std::fabs(call_libm1("_libm_sse2_atan_precise", 1.0) - std::atan(1.0)) < 1e-12 &&
+              std::fabs(call_libm1("_libm_sse2_atan_precise", 0.0) - 0.0) < 1e-12,
+          "_libm_sse2_atan_precise value + edge");
+    check(std::fabs(call_libm1("_libm_sse2_cos_precise", 1.0) - std::cos(1.0)) < 1e-12 &&
+              std::fabs(call_libm1("_libm_sse2_cos_precise", 0.0) - 1.0) < 1e-12,
+          "_libm_sse2_cos_precise value + edge");
+    check(std::fabs(call_libm1("_libm_sse2_exp_precise", 1.5) - std::exp(1.5)) < 1e-12 &&
+              std::fabs(call_libm1("_libm_sse2_exp_precise", 0.0) - 1.0) < 1e-12,
+          "_libm_sse2_exp_precise value + edge");
+    check(std::fabs(call_libm1("_libm_sse2_log_precise", 2.5) - std::log(2.5)) < 1e-12 &&
+              std::fabs(call_libm1("_libm_sse2_log_precise", 1.0) - 0.0) < 1e-12,
+          "_libm_sse2_log_precise value + edge");
+    check(std::fabs(call_libm1("_libm_sse2_log10_precise", 100.0) - 2.0) < 1e-12 &&
+              std::fabs(call_libm1("_libm_sse2_log10_precise", 1.0) - 0.0) < 1e-12,
+          "_libm_sse2_log10_precise value + edge");
+    check(std::fabs(call_libm1("_libm_sse2_sin_precise", 1.0) - std::sin(1.0)) < 1e-12 &&
+              std::fabs(call_libm1("_libm_sse2_sin_precise", 0.0) - 0.0) < 1e-12,
+          "_libm_sse2_sin_precise value + edge");
+    check(std::fabs(call_libm1("_libm_sse2_sqrt_precise", 2.0) - std::sqrt(2.0)) < 1e-12 &&
+              std::fabs(call_libm1("_libm_sse2_sqrt_precise", 0.0) - 0.0) < 1e-12,
+          "_libm_sse2_sqrt_precise value + edge");
+    check(std::fabs(call_libm1("_libm_sse2_tan_precise", 0.5) - std::tan(0.5)) < 1e-12 &&
+              std::fabs(call_libm1("_libm_sse2_tan_precise", 0.0) - 0.0) < 1e-12,
+          "_libm_sse2_tan_precise value + edge");
+
+    auto call_ci1 = [&](const char* sym, double x) -> double {
+      int on = -1, oc = -1;
+      ctx.regs.fpu_top = 6;
+      ctx.regs.fpu[6] = x;
+      ctx.regs.fpu_tags[6] = 0;
+      x86_dispatch_import(&ctx, -1, mod, sym, &on, &oc);
+      check((ctx.regs.fpu_top & 7) == 6 && ctx.running == 1 && ctx.execution == 0, sym);
+      return ctx.regs.fpu[6];
+    };
+    auto call_ci2 = [&](const char* sym, double a, double b) -> double {
+      int on = -1, oc = -1;
+      ctx.regs.fpu_top = 6;
+      ctx.regs.fpu[7] = a;
+      ctx.regs.fpu[6] = b;
+      ctx.regs.fpu_tags[6] = 0;
+      ctx.regs.fpu_tags[7] = 0;
+      x86_dispatch_import(&ctx, -1, mod, sym, &on, &oc);
+      check((ctx.regs.fpu_top & 7) == 7 && ctx.running == 1 && ctx.execution == 0, sym);
+      return ctx.regs.fpu[7];
+    };
+
+    check(std::fabs(call_ci1("_CItanh", 0.5) - std::tanh(0.5)) < 1e-12,
+          "_CItanh(0.5) value");
+    check(std::fabs(call_ci1("_CIsinh", 0.5) - std::sinh(0.5)) < 1e-12,
+          "_CIsinh(0.5) value");
+    check(std::fabs(call_ci1("_CIcosh", 0.0) - 1.0) < 1e-12,
+          "_CIcosh(0.0) value");
+    check(std::fabs(call_ci2("_CIatan2", 0.0, 1.0) - 0.0) < 1e-12,
+          "_CIatan2(0.0, 1.0) value");
+    check(std::fabs(call_ci2("_CIfmod", 5.5, 2.0) - 1.5) < 1e-12,
+          "_CIfmod(5.5, 2.0) value");
+  }
+
   // ---- Part B: opengl32!wglSwapBuffers ----
   {
     struct swap_obs { int count = 0; u64 last_hwnd = 0; } obs{};
