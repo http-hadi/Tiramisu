@@ -10,6 +10,8 @@
 #include "../src/trt/trt.h"
 #include "../src/trt/apiset.h"
 #include "../src/trt/bridge_msvcrt.h"
+#include "../src/trt/bridge_audio.h"
+#include "../src/trt/bridge_miles.h"
 #include "../src/trt/bridge_opengl32.h"
 #include "../src/trt/pe.h"
 #include "../src/trt/pe_exports.h"
@@ -5096,6 +5098,212 @@ static void test_steamclient64_synthesis() {
         "LoadLibraryW(SteamClientDll64) + GetProcAddress resolves CreateInterface/SteamClient and rejects missing exports");
 }
 
+static void test_mss64_miles_exports() {
+  static const char* const k_sekiro_ail_exports[] = {
+      "AIL_mem_alloc_lock_info",
+      "AIL_release_sample_handle",
+      "AIL_minimum_sample_buffer_size",
+      "AIL_load_sample_buffer",
+      "AIL_sample_user_data",
+      "AIL_register_EOB_callback",
+      "AIL_digital_latency",
+      "AIL_mem_free_lock",
+      "AIL_set_sample_user_data",
+      "AIL_set_sample_playback_rate",
+      "AIL_sample_buffer_available",
+      "AIL_stop_sample",
+      "AIL_init_sample",
+      "AIL_allocate_sample_handle",
+      "AIL_resume_sample",
+      "AIL_set_sample_buffer_count",
+      "AIL_set_sample_volume_pan",
+      "AIL_set_sample_channel_levels",
+      "AIL_sample_buffer_info",
+  };
+
+  for (const char* sym : k_sekiro_ail_exports) {
+    char lbl[128];
+    snprintf(lbl, sizeof(lbl), "resolve mss64.dll!%s", sym);
+    check(trt_resolve_module(nullptr, "mss64.dll", sym, 0) != nullptr, lbl);
+    int cls = -1;
+    snprintf(lbl, sizeof(lbl), "mss64.dll!%s classified REAL", sym);
+    check(trt_symbol_class("mss64.dll", sym, &cls) == 1 && cls == TRT_IMPL_REAL, lbl);
+  }
+  int startup_cls = -1;
+  check(trt_symbol_class("mss64.dll", "AIL_startup", &startup_cls) == 1 &&
+            startup_cls == TRT_IMPL_NAMED_SILENT,
+        "mss64.dll!AIL_startup stays NAMED_SILENT");
+
+  auto load_w = resolve_fn<void*(TRT_STDCALL*)(const u16*)>("kernel32.dll", "LoadLibraryW");
+  auto get_proc = resolve_fn<void*(TRT_STDCALL*)(void*, const char*)>("kernel32.dll", "GetProcAddress");
+  const u16 mss64_w[] = {'m','s','s','6','4','.','d','l','l',0};
+  void* mss_mod = load_w ? load_w(mss64_w) : nullptr;
+  check(mss_mod != nullptr && trt_images_is_synthetic(mss_mod),
+        "LoadLibraryW(\"mss64.dll\") returns synthetic handle");
+  if (!mss_mod || !get_proc) return;
+
+  bool all_gpa = true;
+  for (const char* sym : k_sekiro_ail_exports) {
+    if (!get_proc(mss_mod, sym)) all_gpa = false;
+  }
+  check(all_gpa && get_proc(mss_mod, "AIL_nonexistent_export") == nullptr,
+        "GetProcAddress resolves all 19 mss64.dll AIL_* exports and rejects missing");
+
+  using AllocHandleFn = void*(TRT_GUEST_ABI*)(void*);
+  using ReleaseHandleFn = int(TRT_GUEST_ABI*)(void*);
+  using InitSampleFn = int(TRT_GUEST_ABI*)(void*, int, unsigned);
+  using LatencyFn = int(TRT_GUEST_ABI*)(void*);
+  using MinBufSizeFn = int(TRT_GUEST_ABI*)(void*, int, int);
+  using SetBufCountFn = int(TRT_GUEST_ABI*)(void*, int);
+  using SetRateFn = int(TRT_GUEST_ABI*)(void*, int);
+  using SetVolPanFn = int(TRT_GUEST_ABI*)(void*, float, float);
+  using SetChanLvlsFn = int(TRT_GUEST_ABI*)(void*, const float*, int);
+  using SetUserDataFn = int(TRT_GUEST_ABI*)(void*, int, u64);
+  using GetUserDataFn = u64(TRT_GUEST_ABI*)(void*, int);
+  using MemAllocInfoFn = void*(TRT_GUEST_ABI*)(size_t, const char*, unsigned);
+  using MemFreeFn = void(TRT_GUEST_ABI*)(void*);
+  using BufAvailFn = int(TRT_GUEST_ABI*)(void*);
+  using LoadBufFn = int(TRT_GUEST_ABI*)(void*, unsigned, const void*, unsigned);
+  using BufInfoFn = int(TRT_GUEST_ABI*)(void*, int*, int*, int*, int*);
+  using ResumeFn = int(TRT_GUEST_ABI*)(void*);
+  using StopFn = int(TRT_GUEST_ABI*)(void*);
+  using RegEobFn = int(TRT_GUEST_ABI*)(void*, void*);
+
+  auto p_alloc = reinterpret_cast<AllocHandleFn>(get_proc(mss_mod, "AIL_allocate_sample_handle"));
+  auto p_rel = reinterpret_cast<ReleaseHandleFn>(get_proc(mss_mod, "AIL_release_sample_handle"));
+  auto p_init = reinterpret_cast<InitSampleFn>(get_proc(mss_mod, "AIL_init_sample"));
+  auto p_lat = reinterpret_cast<LatencyFn>(get_proc(mss_mod, "AIL_digital_latency"));
+  auto p_minbuf = reinterpret_cast<MinBufSizeFn>(get_proc(mss_mod, "AIL_minimum_sample_buffer_size"));
+  auto p_bufcnt = reinterpret_cast<SetBufCountFn>(get_proc(mss_mod, "AIL_set_sample_buffer_count"));
+  auto p_rate = reinterpret_cast<SetRateFn>(get_proc(mss_mod, "AIL_set_sample_playback_rate"));
+  auto p_volpan = reinterpret_cast<SetVolPanFn>(get_proc(mss_mod, "AIL_set_sample_volume_pan"));
+  auto p_chans = reinterpret_cast<SetChanLvlsFn>(get_proc(mss_mod, "AIL_set_sample_channel_levels"));
+  auto p_setud = reinterpret_cast<SetUserDataFn>(get_proc(mss_mod, "AIL_set_sample_user_data"));
+  auto p_getud = reinterpret_cast<GetUserDataFn>(get_proc(mss_mod, "AIL_sample_user_data"));
+  auto p_malloc = reinterpret_cast<MemAllocInfoFn>(get_proc(mss_mod, "AIL_mem_alloc_lock_info"));
+  auto p_mfree = reinterpret_cast<MemFreeFn>(get_proc(mss_mod, "AIL_mem_free_lock"));
+  auto p_avail = reinterpret_cast<BufAvailFn>(get_proc(mss_mod, "AIL_sample_buffer_available"));
+  auto p_load = reinterpret_cast<LoadBufFn>(get_proc(mss_mod, "AIL_load_sample_buffer"));
+  auto p_info = reinterpret_cast<BufInfoFn>(get_proc(mss_mod, "AIL_sample_buffer_info"));
+  auto p_resume = reinterpret_cast<ResumeFn>(get_proc(mss_mod, "AIL_resume_sample"));
+  auto p_stop = reinterpret_cast<StopFn>(get_proc(mss_mod, "AIL_stop_sample"));
+  auto p_eob = reinterpret_cast<RegEobFn>(get_proc(mss_mod, "AIL_register_EOB_callback"));
+
+  void* sam = p_alloc(nullptr);
+  check(sam != nullptr, "mss64 AIL_allocate_sample_handle returns non-null handle");
+  check(p_init(sam, 3 /*DIG_F_STEREO_16*/, 0u) == 1,
+        "mss64 AIL_init_sample(STEREO_16, 0) returns usable handle state");
+  check(p_lat(nullptr) == 20 && p_minbuf(nullptr, 48000, 3) == 19200,
+        "mss64 AIL_digital_latency and AIL_minimum_sample_buffer_size return real values");
+  check(p_bufcnt(sam, 2) == 1 && p_rate(sam, 44100) == 1 &&
+            p_volpan(sam, 0.8f, 0.5f) == 1,
+        "mss64 sample buffer count, rate, and volume/pan succeed");
+
+  const float levels[2] = {1.0f, 0.5f};
+  check(p_chans(sam, levels, 2) == 1, "mss64 3-arg AIL_set_sample_channel_levels succeeds");
+
+  const u64 ptr_tag = 0x0000021ac9bd1234ull;
+  check(p_setud(sam, 0, ptr_tag) == 1 && p_getud(sam, 0) == ptr_tag,
+        "mss64 AIL_set_sample_user_data / AIL_sample_user_data preserves full 64-bit pointer");
+
+  void* lock_buf = p_malloc(256, "sekiro_test.cpp", 42u);
+  check(lock_buf != nullptr, "mss64 AIL_mem_alloc_lock_info allocates lockable buffer");
+  p_mfree(lock_buf);
+
+  static int s_mss64_calls = 0;
+  static u32 s_mss64_bytes = 0;
+  static u32 s_mss64_rate = 0;
+  static float s_mss64_gain = 0.0f;
+  s_mss64_calls = 0;
+  s_mss64_bytes = 0;
+  s_mss64_rate = 0;
+  s_mss64_gain = 0.0f;
+  trt_audio_set_voice_hook(
+      [](u64, const void*, u32 bytes, u32 rate, u32, u32, u32, float gain, void*) -> int {
+        ++s_mss64_calls;
+        s_mss64_bytes = bytes;
+        s_mss64_rate = rate;
+        s_mss64_gain = gain;
+        return 0;
+      },
+      nullptr);
+
+  short pcm[128];
+  for (int i = 0; i < 128; ++i) pcm[i] = static_cast<short>(i * 64);
+  check(p_avail(sam) == 1 && p_load(sam, 0u, pcm, sizeof(pcm)) == 1,
+        "mss64 AIL_sample_buffer_available + AIL_load_sample_buffer succeeds");
+  int pos = -1, len = -1, max_len = -1, pool_len = -1;
+  check(p_info(sam, &pos, &len, &max_len, &pool_len) == 1 &&
+            pos == 0 && len == (int)sizeof(pcm) && max_len == (int)sizeof(pcm) &&
+            pool_len == 2 * (int)sizeof(pcm),
+        "mss64 5-arg AIL_sample_buffer_info reports staged buffer and pool");
+  check(p_resume(sam) == 1 && s_mss64_calls == 1 && s_mss64_bytes == sizeof(pcm) &&
+            s_mss64_rate == 44100 && s_mss64_gain > 0.749f && s_mss64_gain < 0.751f &&
+            p_avail(sam) == 1,
+        "mss64 AIL_resume_sample submits buffer to mixer and frees open buffer");
+  check(p_load(sam, 0u, pcm, sizeof(pcm)) == 1 && s_mss64_calls == 2 && p_avail(sam) == 1,
+        "mss64 streaming AIL_load_sample_buffer submits while active");
+  trt_audio_set_voice_hook(nullptr, nullptr);
+
+  check(p_eob(sam, nullptr) == 1 && p_stop(sam) == 1 && p_rel(sam) == 1,
+        "mss64 AIL_register_EOB_callback, AIL_stop_sample, AIL_release_sample_handle succeed");
+
+  // Engine synthesizer detects mss64.dll and wires the bridge_miles shim.
+  {
+    const std::string game_dir = "/tmp/trt_test_mss64_synth";
+    std::error_code ec;
+    std::filesystem::remove_all(game_dir, ec);
+    std::filesystem::create_directories(game_dir, ec);
+    const std::string exe_path = game_dir + "/sekiro_probe.exe";
+    std::vector<u8> buf(0x600, 0);
+    buf[0] = 'M'; buf[1] = 'Z';
+    const u32 pe_off = 0x80;
+    memcpy(&buf[0x3c], &pe_off, 4);
+    memcpy(&buf[pe_off], "PE\0\0", 4);
+    const u16 machine = 0x8664;
+    const u16 num_sec = 1;
+    const u16 opt_sz = 0xF0;
+    const u16 chars = 0x0022;
+    memcpy(&buf[pe_off + 4], &machine, 2);
+    memcpy(&buf[pe_off + 6], &num_sec, 2);
+    memcpy(&buf[pe_off + 20], &opt_sz, 2);
+    memcpy(&buf[pe_off + 22], &chars, 2);
+    const u16 magic = 0x020B;
+    memcpy(&buf[pe_off + 24], &magic, 2);
+    const u32 sz_img = 0x2000;
+    memcpy(&buf[pe_off + 24 + 56], &sz_img, 4);
+    const u32 num_dd = 16;
+    memcpy(&buf[pe_off + 24 + 108], &num_dd, 4);
+    const u32 imp_rva = 0x1000, imp_sz = 40;
+    memcpy(&buf[pe_off + 24 + 112 + 8], &imp_rva, 4);
+    memcpy(&buf[pe_off + 24 + 112 + 12], &imp_sz, 4);
+    const size_t sec = pe_off + 24 + opt_sz;
+    memcpy(&buf[sec], ".rdata\0\0", 8);
+    const u32 vsize = 0x1000, va = 0x1000, raw_size = 0x200, raw_ptr = 0x400;
+    memcpy(&buf[sec + 8], &vsize, 4);
+    memcpy(&buf[sec + 12], &va, 4);
+    memcpy(&buf[sec + 16], &raw_size, 4);
+    memcpy(&buf[sec + 20], &raw_ptr, 4);
+    const u32 dll_name_rva = 0x1050;
+    memcpy(&buf[0x400 + 12], &dll_name_rva, 4);
+    const char dll_name[] = "mss64.dll";
+    memcpy(&buf[0x450], dll_name, sizeof(dll_name));
+    if (FILE* f = fopen(exe_path.c_str(), "wb")) {
+      fwrite(buf.data(), 1, buf.size(), f);
+      fclose(f);
+    }
+    trt_engine_profile prof;
+    const bool synth_ok = trt_synthesize_engine(game_dir.c_str(), "sekiro_probe.exe", &prof);
+    bool has_mss64_shim = false;
+    for (const auto& s : prof.synthetic_shims) {
+      if (s == "mss64.dll:bridge_miles") has_mss64_shim = true;
+    }
+    check(synth_ok && has_mss64_shim,
+          "mss64.dll import adds mss64.dll:bridge_miles synthesizer shim");
+    std::filesystem::remove_all(game_dir, ec);
+  }
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -5252,6 +5460,7 @@ int main(int argc, char** argv) {
   }
 
   test_steamclient64_synthesis();
+  test_mss64_miles_exports();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

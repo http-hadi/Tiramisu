@@ -1821,6 +1821,7 @@ static bool synthesize_engine(const char* game_dir, const char* target_exe_hint,
   }
   if (has_steam_api) add_shim("steam_api64.dll", "bridge_steam");
   if (has_steam_client) add_shim("steamclient64.dll", "bridge_steam");
+  if (mod_is("mss64.dll") || file_suffix("mss64.dll")) add_shim("mss64.dll", "bridge_miles");
   if (is_managed) add_shim("mscoree.dll", "mono_host");
   if (out_profile->engine_type == TRT_ENGINE_SOURCE ||
       out_profile->engine_type == TRT_ENGINE_ADOBE_AIR) {
@@ -2169,8 +2170,8 @@ static int preflight_core_module(const char* m) {
       "xaudio2_9.dll", "fmod.dll",       "fmod64.dll",
       "fmodstudio.dll", "fmodstudio64.dll", "aksoundengine.dll",
       "openal32.dll",  "mfplat.dll",     "mfreadwrite.dll",
-      "bink2w64.dll",  "binkw64.dll",    "cri_ware_unity.dll",
-      "dstorage.dll",
+      "bink2w64.dll",  "binkw64.dll",    "mss64.dll",
+      "cri_ware_unity.dll", "dstorage.dll",
   };
   for (const char* c : k_core)
     if (strcmp(c, m) == 0) return 1;

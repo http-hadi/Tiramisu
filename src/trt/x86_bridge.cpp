@@ -770,6 +770,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
                    strcasecmp(module, "galaxy") == 0 || strcasecmp(module, "galaxy.dll") == 0))
         module = "galaxy";
     if (module && (strcasecmp(module, "mss32") == 0 || strcasecmp(module, "mss32.dll") == 0 ||
+                   strcasecmp(module, "mss64") == 0 || strcasecmp(module, "mss64.dll") == 0 ||
                    strcasecmp(module, "miles") == 0 || strcasecmp(module, "miles.dll") == 0))
         module = "mss32";
     if (module && (strcasecmp(module, "mfplat") == 0 || strcasecmp(module, "mfplat.dll") == 0 ||
@@ -2055,6 +2056,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"mss32","AIL_startup",0},{"mss32","AIL_shutdown",0},
         {"mss32","AIL_open_digital_driver",4},{"mss32","AIL_close_digital_driver",1},
         {"mss32","AIL_allocate_sample_handle",1},{"mss32","AIL_free_sample_handle",1},
+        {"mss32","AIL_release_sample_handle",1},
         {"mss32","AIL_load_sample_buffer",4},{"mss32","AIL_set_sample_file",3},
         {"mss32","AIL_set_sample_volume",2},{"mss32","AIL_set_sample_pan",2},
         {"mss32","AIL_set_sample_volume_pan",3},{"mss32","AIL_set_sample_loop_count",2},
@@ -2536,7 +2538,13 @@ static int lookup_arg_count(const char* module, const char* symbol) {
     const bool is_xa_mod = strncasecmp(module, "xaudio2", 7) == 0 ||
                            strncasecmp(module, "xapofx", 6) == 0;
     const bool is_winmm_mod = mod_eq(module, "winmm") || mod_eq(module, "winmmbase");
-    const bool is_mss_mod = mod_eq(module, "mss32") || mod_eq(module, "miles");
+    const bool is_mss_mod = mod_eq(module, "mss32") || mod_eq(module, "mss64") ||
+                            mod_eq(module, "miles");
+    if (mod_eq(module, "mss64")) {
+        if (sym_eq(symbol, "AIL_init_sample")) return 3;
+        if (sym_eq(symbol, "AIL_sample_buffer_info")) return 5;
+        if (sym_eq(symbol, "AIL_set_sample_channel_levels")) return 3;
+    }
     const bool is_appmod =
         strncasecmp(module, "api-ms-win-appmodel-runtime-", 28) == 0;
     const bool is_kbase = mod_eq(module, "kernelbase") ||

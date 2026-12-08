@@ -583,6 +583,7 @@ const impl_override k_impl_classes[] = {
     {"bink2w64.dll", "BinkDoFrameAsyncWait", TRT_IMPL_REAL},
     {"mss32.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     {"miles.dll", nullptr, TRT_IMPL_NAMED_SILENT},
+    {"mss64.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     // ...and the sample/stream surface inside that fallback is real: a handle
     // decodes WAV/MP3/Ogg (or raw PCM) and submits it to the mixer, keeps the
     // ring size, open buffer, user-data slots, per-channel levels and the EOB
@@ -607,6 +608,25 @@ const impl_override k_impl_classes[] = {
     {"mss32.dll", "_AIL_set_sample_user_data@12", TRT_IMPL_REAL},
     {"mss32.dll", "_AIL_set_sample_volume_pan@12", TRT_IMPL_REAL},
     {"mss32.dll", "_AIL_stop_sample@4", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_allocate_sample_handle", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_digital_latency", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_init_sample", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_load_sample_buffer", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_mem_alloc_lock_info", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_mem_free_lock", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_minimum_sample_buffer_size", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_register_EOB_callback", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_release_sample_handle", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_resume_sample", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_sample_buffer_available", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_sample_buffer_info", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_sample_user_data", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_set_sample_buffer_count", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_set_sample_channel_levels", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_set_sample_playback_rate", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_set_sample_user_data", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_set_sample_volume_pan", TRT_IMPL_REAL},
+    {"mss64.dll", "AIL_stop_sample", TRT_IMPL_REAL},
     // Media Foundation hands out metadata + a clean EOS; no frames decode.
     {"mfplat.dll", nullptr, TRT_IMPL_NAMED_SILENT},
     {"mfreadwrite.dll", nullptr, TRT_IMPL_NAMED_SILENT},
