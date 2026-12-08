@@ -202,6 +202,7 @@ without needing it again.
 | Web install fails with a signature error | Use the command-line installer (Step 4). |
 | Error `0x8007000B` | Wrong pair. `Tiramisu.msix` needs `dev.cer`; KBM needs `edge-dev.cer`. |
 | Tiramisu opens then closes instantly | Make sure "Treat UWP apps as games by default" is ON (Step 2). |
+| Install says success but the app shows 0 MB / never launches | Remove Tiramisu completely first (Device Portal → uninstall; back up saves first), then install the `.msix` again. See [troubleshooting.md](troubleshooting.md). |
 | LAN page (`:9127`) does not load | Same Wi-Fi as the Xbox, and use `http://` (not `https://`). |
 | USB drive appears but the game folder is missing | Put a complete game ZIP in `TiramisuGames` on the USB drive and look under **Transfer**. |
 | Device Portal has no `TiramisuGames` folder | Start the updated app once, then open LocalState for the edition you started. |
