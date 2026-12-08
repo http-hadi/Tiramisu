@@ -17,6 +17,7 @@ int trt_bridge_register_user32(void);
 int trt_bridge_register_audio(void);
 }
 
+
 namespace {
 
 struct extent { void* base; size_t len; };
@@ -177,6 +178,72 @@ void test_wwise_ima() {
   free(pcm.samples);
 }
 
+// ---- XAudio2 source-voice format parse (Celeste: float voices reached
+// the mixer as 16-bit because bits/sample was read from the wrong
+// WAVEFORMATEX word — the high half of avg bytes/sec — so float32 PCM
+// played as full-scale noise and the mixer read past the buffer) ----
+int g_voice_bps = -1;
+int g_voice_is_float = -1;
+u32 g_voice_rate = 0;
+u32 g_voice_channels = 0;
+
+struct voice_cap { u32 rate, channels, bps, is_float; };
+voice_cap g_voice_caps[8];
+int g_voice_cap_n = 0;
+
+int voice_capture(u64 voice_id, const void* pcm, u32 bytes, u32 rate,
+                  u32 channels, u32 bytes_per_sample, u32 is_float,
+                  float volume, void* user) {
+  (void)voice_id; (void)volume; (void)user;
+  g_voice_bps = (int)bytes_per_sample;
+  g_voice_is_float = (int)is_float;
+  g_voice_rate = rate;
+  g_voice_channels = channels;
+  if (g_voice_cap_n < 8)
+    g_voice_caps[g_voice_cap_n++] = {rate, channels, bytes_per_sample, is_float};
+  // Forward to the legacy sink too, so the existing guest-PE assertions
+  // (which read the sink) still see every submit.
+  sink_submit(pcm, bytes, rate, channels, bytes_per_sample, nullptr);
+  return 1;
+}
+
+void test_xaudio2_format_parse() {
+  // The format parse is exercised by the guest PE below: it creates a PCM,
+  // a float, an 8-bit and an extensible-float source voice through the real
+  // COM path (XAudio2Create -> CreateSourceVoice -> SubmitSourceBuffer).
+  // Here we only install the capturing voice hook and reset the capture
+  // list; the results are asserted after the guest returns.
+  g_voice_cap_n = 0;
+  g_voice_bps = -1; g_voice_is_float = -1;
+  g_voice_rate = 0; g_voice_channels = 0;
+  trt_audio_set_voice_hook(&voice_capture, nullptr);
+}
+
+bool voice_cap_seen(u32 rate, u32 channels, u32 bps, u32 is_float) {
+  for (int i = 0; i < g_voice_cap_n; ++i)
+    if (g_voice_caps[i].rate == rate && g_voice_caps[i].channels == channels &&
+        g_voice_caps[i].bps == bps && g_voice_caps[i].is_float == is_float)
+      return true;
+  return false;
+}
+
+void check_xaudio2_format_parse() {
+  // PCM stereo 48000 (the guest's main voice): 2 bytes/sample int.
+  CHECK(voice_cap_seen(48000, 2, 2, 0),
+        "PCM voice reaches the mixer as 2 bytes/sample int");
+  // (a) float stereo 44100: avg 352800, high word 5 — the old code read
+  // bits=5 -> bps=2 and played float32 PCM as int16 noise.
+  CHECK(voice_cap_seen(44100, 2, 4, 1),
+        "float voice reaches the mixer as 4 bytes/sample float (was 2)");
+  // (c) PCM mono 8-bit 22050: avg 22050, high word 0 — the old code read
+  // bits=16 (fallback) and handed the mixer bps=2 for 1-byte samples.
+  CHECK(voice_cap_seen(22050, 1, 1, 0),
+        "8-bit voice reaches the mixer as 1 byte/sample (was 2)");
+  // (d) WAVE_FORMAT_EXTENSIBLE float stereo 48000 (SubFormat GUID 3).
+  CHECK(voice_cap_seen(48000, 2, 4, 1),
+        "extensible float voice reaches the mixer as 4 bytes/sample float");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -201,6 +268,7 @@ int main(int argc, char** argv) {
   printf("tiramisu XAudio2 test\n");
   test_ms_adpcm();
   test_wwise_ima();
+  test_xaudio2_format_parse();
 
   trt_resolver rs;
   trt_resolver_default(&rs);
@@ -216,7 +284,7 @@ int main(int argc, char** argv) {
   CHECK(trt_seal_image(&be, img) == TRT_OK, "image sealed (W^X)");
 
   const u64 ret = win64_call(img->base + img->entry_rva, 0, 0, 0);
-  printf("  guest returned 0x%llx (want 0xff)\n", (unsigned long long)ret);
+  printf("  guest returned 0x%llx (want 0x3fff)\n", (unsigned long long)ret);
 
   CHECK(ret & 0x1u, "XAudio2Create returned the engine");
   CHECK(ret & 0x2u, "StartEngine accepted");
@@ -226,6 +294,12 @@ int main(int argc, char** argv) {
   CHECK(ret & 0x20u, "GetState showed the queued buffer");
   CHECK(ret & 0x40u, "FlushSourceBuffers emptied the queue");
   CHECK(ret & 0x80u, "Stop accepted");
+  CHECK(ret & 0x100u, "CreateSourceVoice (float format) returned a voice");
+  CHECK(ret & 0x200u, "SubmitSourceBuffer accepted the float buffer");
+  CHECK(ret & 0x400u, "CreateSourceVoice (8-bit format) returned a voice");
+  CHECK(ret & 0x800u, "SubmitSourceBuffer accepted the 8-bit buffer");
+  CHECK(ret & 0x1000u, "CreateSourceVoice (extensible float) returned a voice");
+  CHECK(ret & 0x2000u, "SubmitSourceBuffer accepted the extensible buffer");
 
   // the host sink actually received the guest's PCM
   CHECK(g_submit_count >= 1, "the host sink received a buffer");
@@ -233,6 +307,8 @@ int main(int argc, char** argv) {
   CHECK(g_submit_rate == 48000, "the sink got the sample rate (48000)");
   CHECK(g_submit_channels == 2, "the sink got the channel count (2)");
   CHECK(g_submit_width == 2, "the sink got 16-bit samples");
+
+  check_xaudio2_format_parse();
 
   // XAudio 2.7 COM path (CLSID_XAudio2) + X3DAudio1_7 + XAPOFX1_5
   {

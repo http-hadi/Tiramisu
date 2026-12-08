@@ -493,13 +493,19 @@ int TRT_GUEST_ABI xe_CreateSourceVoice(void* self, void** out_voice,
   v->refcount = 1;
   v->kind = VK_SOURCE;
   if (format) {
-    // WAVEFORMATEX: tag, channels, rate, avg, align, bits, cbSize
+    // WAVEFORMATEX as u16 words: w[0]=tag, w[1]=channels,
+    // w[2..3]=rate (u32), w[4..5]=avg bytes/sec (u32), w[6]=block
+    // align, w[7]=bits/sample, w[8]=cbSize. NOTE: w[5] is the HIGH
+    // half of avg bytes/sec, NOT bits/sample — reading bits from w[5]
+    // gave float voices (avg high word 5) bps=2, so the mixer read
+    // float32 PCM as int16: full-scale noise, and reads past the end
+    // of the submitted buffer (Celeste loud noise + level-open crash).
     const u16* w = (const u16*)format;
     v->format_tag = w[0];
     v->channels = w[1] ? w[1] : 2;
     v->sample_rate = *(const u32*)(const void*)(w + 2);
     if (!v->sample_rate) v->sample_rate = 48000;
-    v->bits_per_sample = w[5] ? w[5] : 16;
+    v->bits_per_sample = w[7] ? w[7] : 16;
     if (v->format_tag == 3 /*WAVE_FORMAT_IEEE_FLOAT*/) {
       v->is_float = 1;
     } else if (v->format_tag == 0xFFFEu && w[8] >= 22) {
