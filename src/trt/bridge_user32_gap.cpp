@@ -90,6 +90,114 @@ struct win_prop {
 };
 win_prop g_props[64];
 
+struct trt_logfont_w {
+  i32 lfHeight;
+  i32 lfWidth;
+  i32 lfEscapement;
+  i32 lfOrientation;
+  i32 lfWeight;
+  u8 lfItalic;
+  u8 lfUnderline;
+  u8 lfStrikeOut;
+  u8 lfCharSet;
+  u8 lfOutPrecision;
+  u8 lfClipPrecision;
+  u8 lfQuality;
+  u8 lfPitchAndFamily;
+  u16 lfFaceName[32];
+};
+struct trt_logfont_a {
+  i32 lfHeight;
+  i32 lfWidth;
+  i32 lfEscapement;
+  i32 lfOrientation;
+  i32 lfWeight;
+  u8 lfItalic;
+  u8 lfUnderline;
+  u8 lfStrikeOut;
+  u8 lfCharSet;
+  u8 lfOutPrecision;
+  u8 lfClipPrecision;
+  u8 lfQuality;
+  u8 lfPitchAndFamily;
+  char lfFaceName[32];
+};
+static_assert(sizeof(trt_logfont_w) == 92, "LOGFONTW size");
+static_assert(sizeof(trt_logfont_a) == 60, "LOGFONTA size");
+
+static void spi_fill_logfont_w(trt_logfont_w& lf) {
+  lf.lfHeight = -12;
+  lf.lfWidth = 0;
+  lf.lfEscapement = 0;
+  lf.lfOrientation = 0;
+  lf.lfWeight = 400;  // FW_NORMAL
+  lf.lfItalic = 0;
+  lf.lfUnderline = 0;
+  lf.lfStrikeOut = 0;
+  lf.lfCharSet = 1;  // DEFAULT_CHARSET
+  lf.lfOutPrecision = 0;
+  lf.lfClipPrecision = 0;
+  lf.lfQuality = 5;  // CLEARTYPE_QUALITY
+  lf.lfPitchAndFamily = 0;
+  const wchar_t* name = L"Segoe UI";
+  for (int i = 0; name[i] && i < 31; ++i) lf.lfFaceName[i] = (u16)name[i];
+}
+
+static void spi_fill_logfont_a(trt_logfont_a& lf) {
+  lf.lfHeight = -12;
+  lf.lfWidth = 0;
+  lf.lfEscapement = 0;
+  lf.lfOrientation = 0;
+  lf.lfWeight = 400;  // FW_NORMAL
+  lf.lfItalic = 0;
+  lf.lfUnderline = 0;
+  lf.lfStrikeOut = 0;
+  lf.lfCharSet = 1;  // DEFAULT_CHARSET
+  lf.lfOutPrecision = 0;
+  lf.lfClipPrecision = 0;
+  lf.lfQuality = 5;  // CLEARTYPE_QUALITY
+  lf.lfPitchAndFamily = 0;
+  const char* name = "Segoe UI";
+  for (int i = 0; name[i] && i < 31; ++i) lf.lfFaceName[i] = name[i];
+}
+
+static int spi_write_u32(void* param, u32 val) {
+  if (!param) {
+    trt_SetLastError(87);
+    return 0;
+  }
+  memcpy(param, &val, sizeof(val));
+  return 1;
+}
+
+static void spi_log_unknown_once(u32 action, u32 psize) {
+  static std::mutex mu;
+  static u32 seen[128];
+  static int seen_n = 0;
+  bool should_log = false;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    bool found = false;
+    for (int i = 0; i < seen_n; ++i) {
+      if (seen[i] == action) {
+        found = true;
+        break;
+      }
+    }
+    if (!found && seen_n < (int)(sizeof(seen) / sizeof(seen[0]))) {
+      seen[seen_n++] = action;
+      should_log = true;
+    }
+  }
+  if (should_log) {
+    char buf[128];
+    snprintf(buf, sizeof(buf),
+             "user32: SystemParametersInfo unknown action 0x%04X (uiParam=%u)",
+             action, psize);
+    LOG(buf);
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -1702,24 +1810,33 @@ int TRT_STDCALL trt_SystemParametersInfoW(u32 action, u32 psize, void* param,
                                           u32 flags) {
   (void)flags;
   switch (action) {
+    case 0x0003: {  // SPI_GETMOUSE
+      // Wine dlls/win32u/sysparams.c:5751-5753,6245-6249 @ 42c95e676ec8:
+      // {MouseThreshold1=6, MouseThreshold2=10, MouseSpeed=1}
+      // (differs from 10 for MouseSpeed in some legacy docs; follows Wine).
+      if (!param) { trt_SetLastError(87); return 0; }
+      const i32 vals[3] = {6, 10, 1};
+      memcpy(param, vals, sizeof(vals));
+      return 1;
+    }
+    case 0x0005:  // SPI_GETBORDER — Wine sysparams.c:5769,5189,6255-6258 @ 42c95e676ec8
+      return spi_write_u32(param, 1u);
+    case 0x000A:  // SPI_GETKEYBOARDSPEED — Wine sysparams.c:5733,6262-6264 @ 42c95e676ec8
+      return spi_write_u32(param, 31u);
+    case 0x000E:  // SPI_GETSCREENSAVETIMEOUT — Wine sysparams.c:5744,6282-6284 @ 42c95e676ec8 (300s; differs from 600s MSDN default)
+      return spi_write_u32(param, 300u);
+    case 0x0010:  // SPI_GETSCREENSAVEACTIVE — Wine sysparams.c:5762,6288-6290 @ 42c95e676ec8 (TRUE; differs from 0 when no saver set)
+      return spi_write_u32(param, 1u);
+    case 0x0016:  // SPI_GETKEYBOARDDELAY — Wine sysparams.c:5732,6308-6310 @ 42c95e676ec8
+      return spi_write_u32(param, 1u);
+    case 0x0019:  // SPI_GETICONTITLEWRAP — Wine sysparams.c:5766,6324-6326 @ 42c95e676ec8
+      return spi_write_u32(param, 1u);
+    case 0x001B:  // SPI_GETMENUDROPALIGNMENT — Wine sysparams.c:5749,6330-6332 @ 42c95e676ec8
+      return spi_write_u32(param, 0u);
+    case 0x0026:  // SPI_GETDRAGFULLWINDOWS — Wine sysparams.c:5756,6366-6368 @ 42c95e676ec8 (FALSE; differs from Vista+ default 1)
+      return spi_write_u32(param, 0u);
     case 0x0029: {  // SPI_GETNONCLIENTMETRICS
       if (!param) { trt_SetLastError(87); return 0; }
-      struct trt_logfont_w {
-        i32 lfHeight;
-        i32 lfWidth;
-        i32 lfEscapement;
-        i32 lfOrientation;
-        i32 lfWeight;
-        u8 lfItalic;
-        u8 lfUnderline;
-        u8 lfStrikeOut;
-        u8 lfCharSet;
-        u8 lfOutPrecision;
-        u8 lfClipPrecision;
-        u8 lfQuality;
-        u8 lfPitchAndFamily;
-        u16 lfFaceName[32];
-      };
       struct trt_nonclientmetrics_w {
         u32 cbSize;
         i32 iBorderWidth;
@@ -1738,7 +1855,6 @@ int TRT_STDCALL trt_SystemParametersInfoW(u32 action, u32 psize, void* param,
         trt_logfont_w lfMessageFont;
         i32 iPaddedBorderWidth;
       };
-      static_assert(sizeof(trt_logfont_w) == 92, "LOGFONTW size");
       static_assert(sizeof(trt_nonclientmetrics_w) == 504, "NONCLIENTMETRICSW size");
 
       u32 caller_size = *(u32*)param;
@@ -1764,28 +1880,11 @@ int TRT_STDCALL trt_SystemParametersInfoW(u32 action, u32 psize, void* param,
       ncm.iMenuHeight = 19;
       ncm.iPaddedBorderWidth = 4;
 
-      auto fill_font = [](trt_logfont_w& lf) {
-        lf.lfHeight = -12;
-        lf.lfWidth = 0;
-        lf.lfEscapement = 0;
-        lf.lfOrientation = 0;
-        lf.lfWeight = 400;  // FW_NORMAL
-        lf.lfItalic = 0;
-        lf.lfUnderline = 0;
-        lf.lfStrikeOut = 0;
-        lf.lfCharSet = 1;   // DEFAULT_CHARSET
-        lf.lfOutPrecision = 0;
-        lf.lfClipPrecision = 0;
-        lf.lfQuality = 5;   // CLEARTYPE_QUALITY
-        lf.lfPitchAndFamily = 0;
-        const wchar_t* name = L"Segoe UI";
-        for (int i = 0; name[i] && i < 31; ++i) lf.lfFaceName[i] = (u16)name[i];
-      };
-      fill_font(ncm.lfCaptionFont);
-      fill_font(ncm.lfSmCaptionFont);
-      fill_font(ncm.lfMenuFont);
-      fill_font(ncm.lfStatusFont);
-      fill_font(ncm.lfMessageFont);
+      spi_fill_logfont_w(ncm.lfCaptionFont);
+      spi_fill_logfont_w(ncm.lfSmCaptionFont);
+      spi_fill_logfont_w(ncm.lfMenuFont);
+      spi_fill_logfont_w(ncm.lfStatusFont);
+      spi_fill_logfont_w(ncm.lfMessageFont);
 
       const u32 copy_sz = (caller_size < sizeof(trt_nonclientmetrics_w))
                               ? caller_size
@@ -1793,24 +1892,30 @@ int TRT_STDCALL trt_SystemParametersInfoW(u32 action, u32 psize, void* param,
       memcpy(param, &ncm, copy_sz);
       return 1;
     }
+    case 0x002B: {  // SPI_GETMINIMIZEDMETRICS
+      // Wine dlls/win32u/sysparams.c:5735-5738,6426-6440 & winuser.h:2656 @ 42c95e676ec8:
+      // cbSize=20, iWidth=154, iHorzGap=0, iVertGap=0, iArrange=ARW_HIDE (8).
+      struct trt_minimizedmetrics {
+        u32 cbSize;
+        i32 iWidth;
+        i32 iHorzGap;
+        i32 iVertGap;
+        i32 iArrange;
+      };
+      static_assert(sizeof(trt_minimizedmetrics) == 20, "MINIMIZEDMETRICS size");
+      auto* mm = static_cast<trt_minimizedmetrics*>(param);
+      if (!mm || mm->cbSize != sizeof(*mm) || (psize && psize != sizeof(*mm))) {
+        trt_SetLastError(87);
+        return 0;
+      }
+      mm->iWidth = 154;
+      mm->iHorzGap = 0;
+      mm->iVertGap = 0;
+      mm->iArrange = 8;  // ARW_HIDE
+      return 1;
+    }
     case 0x002D: {  // SPI_GETICONMETRICS
       if (!param) { trt_SetLastError(87); return 0; }
-      struct trt_logfont_w {
-        i32 lfHeight;
-        i32 lfWidth;
-        i32 lfEscapement;
-        i32 lfOrientation;
-        i32 lfWeight;
-        u8 lfItalic;
-        u8 lfUnderline;
-        u8 lfStrikeOut;
-        u8 lfCharSet;
-        u8 lfOutPrecision;
-        u8 lfClipPrecision;
-        u8 lfQuality;
-        u8 lfPitchAndFamily;
-        u16 lfFaceName[32];
-      };
       struct trt_iconmetrics_w {
         u32 cbSize;
         i32 iHorzSpacing;
@@ -1826,12 +1931,7 @@ int TRT_STDCALL trt_SystemParametersInfoW(u32 action, u32 psize, void* param,
       im.iHorzSpacing = 75;
       im.iVertSpacing = 75;
       im.iTitleWrap = 1;
-      im.lfFont.lfHeight = -12;
-      im.lfFont.lfWeight = 400;
-      im.lfFont.lfCharSet = 1;
-      im.lfFont.lfQuality = 5;
-      const wchar_t* name = L"Segoe UI";
-      for (int i = 0; name[i] && i < 31; ++i) im.lfFont.lfFaceName[i] = (u16)name[i];
+      spi_fill_logfont_w(im.lfFont);
       const u32 copy_sz = (caller_size < sizeof(trt_iconmetrics_w))
                               ? caller_size
                               : (u32)sizeof(trt_iconmetrics_w);
@@ -1845,6 +1945,10 @@ int TRT_STDCALL trt_SystemParametersInfoW(u32 action, u32 psize, void* param,
       trt_display_size(&area->r, &area->b);
       return 1;
     }
+    case 0x0044:  // SPI_GETKEYBOARDPREF — Wine sysparams.c:5757,6665-6667 @ 42c95e676ec8 (TRUE; differs from MSDN default 0)
+      return spi_write_u32(param, 1u);
+    case 0x0046:  // SPI_GETSCREENREADER — Wine sysparams.c:5761,6671-6673 @ 42c95e676ec8
+      return spi_write_u32(param, 0u);
     case 0x0048: {  // SPI_GETANIMATION
       struct animation_info { u32 size; i32 minimize_animation; };
       auto* info = static_cast<animation_info*>(param);
@@ -1855,27 +1959,102 @@ int TRT_STDCALL trt_SystemParametersInfoW(u32 action, u32 psize, void* param,
       info->minimize_animation = 0;
       return 1;
     }
-    case 0x006E:  // SPI_GETFONTSMOOTHING
-      if (param) *(int*)param = 1;
+    case 0x004A:  // SPI_GETFONTSMOOTHING — Wine sysparams.c:5730,6694-6697 @ 42c95e676ec8
+      return spi_write_u32(param, 1u);
+    case 0x0062:  // SPI_GETMOUSEHOVERWIDTH — Wine sysparams.c:5741,6762-6764 @ 42c95e676ec8
+      return spi_write_u32(param, 4u);
+    case 0x0064:  // SPI_GETMOUSEHOVERHEIGHT — Wine sysparams.c:5739,6768-6770 @ 42c95e676ec8
+      return spi_write_u32(param, 4u);
+    case 0x0066:  // SPI_GETMOUSEHOVERTIME — Wine sysparams.c:5740,6774-6776 @ 42c95e676ec8
+      return spi_write_u32(param, 400u);
+    case 0x0068:  // SPI_GETWHEELSCROLLLINES — Wine sysparams.c:5746,6780-6782 @ 42c95e676ec8
+      return spi_write_u32(param, 3u);
+    case 0x006C:  // SPI_GETWHEELSCROLLCHARS — Wine sysparams.c:5745,6792-6794 @ 42c95e676ec8
+      return spi_write_u32(param, 3u);
+    case 0x006E:  // SPI_GETSHOWIMEUI — MSDN default TRUE (Wine sysparams.c:6799 is WINE_SPI_FIXME)
+      return spi_write_u32(param, 1u);
+    case 0x0070:  // SPI_GETMOUSESPEED — Wine sysparams.c:5742,6802-6804 @ 42c95e676ec8
+      return spi_write_u32(param, 10u);
+    case 0x0072:  // SPI_GETSCREENSAVERRUNNING — Wine sysparams.c:5763,6808-6810 @ 42c95e676ec8
+      return spi_write_u32(param, 0u);
+    case 0x0073: {  // SPI_GETDESKWALLPAPER — Wine sysparams.c:5381,5800,6811-6813 @ 42c95e676ec8
+      // uiParam is character capacity (WCHAR count) per MSDN & Wine lstrcpynW(ptr, L"", uiParam).
+      if (!param || psize == 0) { trt_SetLastError(87); return 0; }
+      *static_cast<u16*>(param) = 0;
       return 1;
-    case 0x006F:  // SPI_GETFONTSMOOTHINGTYPE
-      if (param) *(int*)param = 2;  // FE_FONTSMOOTHINGCLEARTYPE
+    }
+    case 0x100A:  // SPI_GETKEYBOARDCUES — Wine sysparams.c:5804,5818,6844-6846 @ 42c95e676ec8 (user_prefs[0]=0x10 & 0x20 == 0)
+      return spi_write_u32(param, 0u);
+    case 0x1012:  // SPI_GETMENUFADE — Wine sysparams.c:5804,5821,6862-6864 @ 42c95e676ec8 (user_prefs[1]=0x00 & 0x02 == 0)
+      return spi_write_u32(param, 0u);
+    case 0x1014:  // SPI_GETSELECTIONFADE — Wine sysparams.c:5804,5822,6868-6870 @ 42c95e676ec8 (user_prefs[1]=0x00 & 0x04 == 0)
+      return spi_write_u32(param, 0u);
+    case 0x1016:  // SPI_GETTOOLTIPANIMATION — Wine sysparams.c:5804,5823,6874-6876 @ 42c95e676ec8 (user_prefs[1]=0x00 & 0x08 == 0)
+      return spi_write_u32(param, 0u);
+    case 0x101A:  // SPI_GETCURSORSHADOW — Wine sysparams.c:5804,5825,6886-6888 @ 42c95e676ec8 (user_prefs[1]=0x00 & 0x20 == 0)
+      return spi_write_u32(param, 0u);
+    case 0x101C:  // SPI_GETMOUSESONAR — Wine sysparams.c:5804,5826,6892-6894 @ 42c95e676ec8 (user_prefs[1]=0x00 & 0x40 == 0)
+      return spi_write_u32(param, 0u);
+    case 0x101E:  // SPI_GETMOUSECLICKLOCK — Wine sysparams.c:5804,5827,6898-6900 @ 42c95e676ec8 (user_prefs[1]=0x00 & 0x80 == 0)
+      return spi_write_u32(param, 0u);
+    case 0x1020:  // SPI_GETMOUSEVANISH — Wine sysparams.c:5804,5828,6904-6906 @ 42c95e676ec8 (user_prefs[2]=0x00 & 0x01 == 0)
+      return spi_write_u32(param, 0u);
+    case 0x2006:  // SPI_GETCARETWIDTH — Wine sysparams.c:5786,6979-6981 @ 42c95e676ec8
+      return spi_write_u32(param, 1u);
+    case 0x2008:  // SPI_GETMOUSECLICKLOCKTIME — Wine sysparams.c:5796,6985-6987 @ 42c95e676ec8
+      return spi_write_u32(param, 1200u);
+    case 0x200A:  // SPI_GETFONTSMOOTHINGTYPE — Wine sysparams.c:5792,6991-6993 @ 42c95e676ec8 (FE_FONTSMOOTHINGSTANDARD=1; differs from Vista+ ClearType=2)
+      return spi_write_u32(param, 1u);
+    case 0x200C:  // SPI_GETFONTSMOOTHINGCONTRAST — Wine sysparams.c:5790,6997-6999 @ 42c95e676ec8 (0; differs from MSDN ClearType contrast=1200)
+      return spi_write_u32(param, 0u);
+    case 0x2012:  // SPI_GETFONTSMOOTHINGORIENTATION — Wine sysparams.c:5791,7015-7017 @ 42c95e676ec8 (FE_FONTSMOOTHINGORIENTATIONRGB=1)
+      return spi_write_u32(param, 1u);
+
+    // SET counterparts: accepted with no persistent effect (no system settings
+    // to mutate inside the UWP sandbox, and no fake mutable state stored).
+    case 0x0004:  // SPI_SETMOUSE
+    case 0x0006:  // SPI_SETBORDER
+    case 0x000B:  // SPI_SETKEYBOARDSPEED
+    case 0x000F:  // SPI_SETSCREENSAVETIMEOUT
+    case 0x0011:  // SPI_SETSCREENSAVEACTIVE
+    case 0x0014:  // SPI_SETDESKWALLPAPER
+    case 0x0017:  // SPI_SETKEYBOARDDELAY
+    case 0x001A:  // SPI_SETICONTITLEWRAP
+    case 0x001C:  // SPI_SETMENUDROPALIGNMENT
+    case 0x0025:  // SPI_SETDRAGFULLWINDOWS
+    case 0x002A:  // SPI_SETNONCLIENTMETRICS
+    case 0x002C:  // SPI_SETMINIMIZEDMETRICS
+    case 0x002E:  // SPI_SETICONMETRICS
+    case 0x002F:  // SPI_SETWORKAREA
+    case 0x0045:  // SPI_SETKEYBOARDPREF
+    case 0x0047:  // SPI_SETSCREENREADER
+    case 0x0049:  // SPI_SETANIMATION
+    case 0x004B:  // SPI_SETFONTSMOOTHING
+    case 0x0061:  // SPI_SETSCREENSAVERRUNNING
+    case 0x0063:  // SPI_SETMOUSEHOVERWIDTH
+    case 0x0065:  // SPI_SETMOUSEHOVERHEIGHT
+    case 0x0067:  // SPI_SETMOUSEHOVERTIME
+    case 0x0069:  // SPI_SETWHEELSCROLLLINES
+    case 0x006D:  // SPI_SETWHEELSCROLLCHARS
+    case 0x006F:  // SPI_SETSHOWIMEUI
+    case 0x0071:  // SPI_SETMOUSESPEED
+    case 0x100B:  // SPI_SETKEYBOARDCUES
+    case 0x1013:  // SPI_SETMENUFADE
+    case 0x1015:  // SPI_SETSELECTIONFADE
+    case 0x1017:  // SPI_SETTOOLTIPANIMATION
+    case 0x101B:  // SPI_SETCURSORSHADOW
+    case 0x101D:  // SPI_SETMOUSESONAR
+    case 0x101F:  // SPI_SETMOUSECLICKLOCK
+    case 0x1021:  // SPI_SETMOUSEVANISH
+    case 0x2007:  // SPI_SETCARETWIDTH
+    case 0x2009:  // SPI_SETMOUSECLICKLOCKTIME
+    case 0x200B:  // SPI_SETFONTSMOOTHINGTYPE
+    case 0x200D:  // SPI_SETFONTSMOOTHINGCONTRAST
+    case 0x2013:  // SPI_SETFONTSMOOTHINGORIENTATION
       return 1;
-    case 0x0070:  // SPI_GETFONTSMOOTHINGCONTRAST
-      if (param) *(int*)param = 1200;
-      return 1;
-    case 0x0071:  // SPI_GETFONTSMOOTHINGORIENTATION
-      if (param) *(int*)param = 1;  // FE_FONTSMOOTHINGORIENTATIONRGB
-      return 1;
-    case 0x1014:
-    case 0x1016:  // SPI_GETSCREENSAVEACTIVE
-      if (param) *(int*)param = 0;
-      return 1;
-    case 0x101D:
-    case 0x101E:
-      if (param) *(int*)param = 3;
-      return 1;
+
     default:
+      spi_log_unknown_once(action, psize);
       return 1;
   }
 }
@@ -1883,22 +2062,6 @@ int TRT_STDCALL trt_SystemParametersInfoA(u32 action, u32 psize, void* param,
                                           u32 flags) {
   if (action == 0x0029) {  // SPI_GETNONCLIENTMETRICS
     if (!param) { trt_SetLastError(87); return 0; }
-    struct trt_logfont_a {
-      i32 lfHeight;
-      i32 lfWidth;
-      i32 lfEscapement;
-      i32 lfOrientation;
-      i32 lfWeight;
-      u8 lfItalic;
-      u8 lfUnderline;
-      u8 lfStrikeOut;
-      u8 lfCharSet;
-      u8 lfOutPrecision;
-      u8 lfClipPrecision;
-      u8 lfQuality;
-      u8 lfPitchAndFamily;
-      char lfFaceName[32];
-    };
     struct trt_nonclientmetrics_a {
       u32 cbSize;
       i32 iBorderWidth;
@@ -1917,7 +2080,6 @@ int TRT_STDCALL trt_SystemParametersInfoA(u32 action, u32 psize, void* param,
       trt_logfont_a lfMessageFont;
       i32 iPaddedBorderWidth;
     };
-    static_assert(sizeof(trt_logfont_a) == 60, "LOGFONTA size");
     static_assert(sizeof(trt_nonclientmetrics_a) == 344, "NONCLIENTMETRICSA size");
 
     u32 caller_size = *(u32*)param;
@@ -1943,33 +2105,47 @@ int TRT_STDCALL trt_SystemParametersInfoA(u32 action, u32 psize, void* param,
     ncm.iMenuHeight = 19;
     ncm.iPaddedBorderWidth = 4;
 
-    auto fill_font = [](trt_logfont_a& lf) {
-      lf.lfHeight = -12;
-      lf.lfWidth = 0;
-      lf.lfEscapement = 0;
-      lf.lfOrientation = 0;
-      lf.lfWeight = 400;  // FW_NORMAL
-      lf.lfItalic = 0;
-      lf.lfUnderline = 0;
-      lf.lfStrikeOut = 0;
-      lf.lfCharSet = 1;   // DEFAULT_CHARSET
-      lf.lfOutPrecision = 0;
-      lf.lfClipPrecision = 0;
-      lf.lfQuality = 5;   // CLEARTYPE_QUALITY
-      lf.lfPitchAndFamily = 0;
-      const char* name = "Segoe UI";
-      for (int i = 0; name[i] && i < 31; ++i) lf.lfFaceName[i] = name[i];
-    };
-    fill_font(ncm.lfCaptionFont);
-    fill_font(ncm.lfSmCaptionFont);
-    fill_font(ncm.lfMenuFont);
-    fill_font(ncm.lfStatusFont);
-    fill_font(ncm.lfMessageFont);
+    spi_fill_logfont_a(ncm.lfCaptionFont);
+    spi_fill_logfont_a(ncm.lfSmCaptionFont);
+    spi_fill_logfont_a(ncm.lfMenuFont);
+    spi_fill_logfont_a(ncm.lfStatusFont);
+    spi_fill_logfont_a(ncm.lfMessageFont);
 
     const u32 copy_sz = (caller_size < sizeof(trt_nonclientmetrics_a))
                             ? caller_size
                             : (u32)sizeof(trt_nonclientmetrics_a);
     memcpy(param, &ncm, copy_sz);
+    return 1;
+  }
+  if (action == 0x002D) {  // SPI_GETICONMETRICS
+    if (!param) { trt_SetLastError(87); return 0; }
+    struct trt_iconmetrics_a {
+      u32 cbSize;
+      i32 iHorzSpacing;
+      i32 iVertSpacing;
+      i32 iTitleWrap;
+      trt_logfont_a lfFont;
+    };
+    static_assert(sizeof(trt_iconmetrics_a) == 76, "ICONMETRICSA size");
+    u32 caller_size = *(u32*)param;
+    if (caller_size == 0) caller_size = sizeof(trt_iconmetrics_a);
+    trt_iconmetrics_a im = {};
+    im.cbSize = caller_size;
+    im.iHorzSpacing = 75;
+    im.iVertSpacing = 75;
+    im.iTitleWrap = 1;
+    spi_fill_logfont_a(im.lfFont);
+    const u32 copy_sz = (caller_size < sizeof(trt_iconmetrics_a))
+                            ? caller_size
+                            : (u32)sizeof(trt_iconmetrics_a);
+    memcpy(param, &im, copy_sz);
+    return 1;
+  }
+  if (action == 0x0073) {  // SPI_GETDESKWALLPAPER — ANSI char buffer
+    // Wine user32/sysparams.c:380-386 & win32u/sysparams.c:5800 @ 42c95e676ec8:
+    // default wallpaper is empty; uiParam is buffer size in chars. Never write past uiParam bytes.
+    if (!param || psize == 0) { trt_SetLastError(87); return 0; }
+    *static_cast<char*>(param) = '\0';
     return 1;
   }
   return trt_SystemParametersInfoW(action, psize, param, flags);
@@ -3035,6 +3211,14 @@ static const trt_named_fn k_u32_gap_fns[] = {
   {"SystemParametersInfoW", (void*)&trt_SystemParametersInfoW},
   {"SystemParametersInfoA", (void*)&trt_SystemParametersInfoA},
   {"SystemParametersInfoForDpi", (void*)&trt_SystemParametersInfoForDpi},
+  // Decorated PE32 stdcall + unsuffixed aliases (Cuphead UnityPlayer/Mono);
+  // chosen over generic resolver @N stripping because standalone module_table
+  // links lack x86 arity verification and blind stripping would misbind @4..@188 probes.
+  {"SystemParametersInfo", (void*)&trt_SystemParametersInfoA},
+  {"_SystemParametersInfoW@16", (void*)&trt_SystemParametersInfoW},
+  {"_SystemParametersInfoA@16", (void*)&trt_SystemParametersInfoA},
+  {"_SystemParametersInfo@16", (void*)&trt_SystemParametersInfoA},
+  {"_SystemParametersInfoForDpi@20", (void*)&trt_SystemParametersInfoForDpi},
   {"GetSysColor", (void*)&trt_GetSysColor},
   {"GetSysColorBrush", (void*)&trt_GetSysColorBrush},
   {"MessageBoxW", (void*)&trt_MessageBoxW},

@@ -18,6 +18,7 @@
 #include "../src/trt/bridge_reg.h"
 #include "../src/trt/bridge_crypt32.h"
 #include "../src/trt/images.h"
+#include "../src/trt/input.h"
 
 #include <atomic>
 #include <cerrno>
@@ -4375,6 +4376,427 @@ static void test_wineport_crt_residuals() {
   }
 }
 
+static void test_system_parameters_info() {
+  // (a) RESOLVE: all 8 Step-0 names resolve + answer exact x86 arg counts.
+  const struct {
+    const char* name;
+    int expected_args;
+  } k_step0[] = {
+      {"SystemParametersInfo", 4},
+      {"SystemParametersInfoW", 4},
+      {"SystemParametersInfoA", 4},
+      {"SystemParametersInfoForDpi", 5},
+      {"_SystemParametersInfoW@16", 4},
+      {"_SystemParametersInfoA@16", 4},
+      {"_SystemParametersInfo@16", 4},
+      {"_SystemParametersInfoForDpi@20", 5},
+  };
+  for (const auto& entry : k_step0) {
+    void* fn = trt_resolve_module(nullptr, "user32.dll", entry.name, 0);
+    const int argc = trt_abi_arg_count("user32.dll", entry.name);
+    const int cdecl_flag = x86_is_cdecl("user32.dll", entry.name);
+    check(fn != nullptr && argc == entry.expected_args && cdecl_flag == 0,
+          entry.name);
+  }
+  // Ensure brute-force wrong-arity probes (@4..@12) do NOT resolve.
+  check(trt_resolve_module(nullptr, "user32.dll", "_SystemParametersInfo@4", 0) == nullptr &&
+            trt_resolve_module(nullptr, "user32.dll", "_SystemParametersInfo@8", 0) == nullptr &&
+            trt_resolve_module(nullptr, "user32.dll", "_SystemParametersInfoW@12", 0) == nullptr,
+        "SPI rejects wrong-arity stdcall probes");
+
+  using spi_fn = int(TRT_GUEST_ABI*)(u32, u32, void*, u32);
+  using spi_dpi_fn = int(TRT_GUEST_ABI*)(u32, u32, void*, u32, u32);
+  auto spiw = resolve_fn<spi_fn>("user32.dll", "SystemParametersInfoW");
+  auto spia = resolve_fn<spi_fn>("user32.dll", "SystemParametersInfoA");
+  auto spidpi = resolve_fn<spi_dpi_fn>("user32.dll", "SystemParametersInfoForDpi");
+  auto spiw_dec = resolve_fn<spi_fn>("user32.dll", "_SystemParametersInfoW@16");
+  auto spia_dec = resolve_fn<spi_fn>("user32.dll", "_SystemParametersInfoA@16");
+  auto spi_plain = resolve_fn<spi_fn>("user32.dll", "SystemParametersInfo");
+  auto spi_dec = resolve_fn<spi_fn>("user32.dll", "_SystemParametersInfo@16");
+  auto spidpi_dec = resolve_fn<spi_dpi_fn>("user32.dll", "_SystemParametersInfoForDpi@20");
+  check(spiw && spia && spidpi && spiw_dec == spiw && spia_dec == spia &&
+            spi_plain == spia && spi_dec == spia && spidpi_dec == spidpi,
+        "SPI decorated and plain exports map to expected handlers");
+  if (!spiw || !spia || !spidpi) return;
+
+  // (b) Every GET action writes its verified default across W and A forms.
+  struct scalar_case {
+    u32 get_action;
+    u32 set_action;
+    u32 expected;
+    const char* label;
+  };
+  static const scalar_case k_scalars[] = {
+      {0x0005, 0x0006, 1u, "SPI_GETBORDER"},
+      {0x000A, 0x000B, 31u, "SPI_GETKEYBOARDSPEED"},
+      {0x000E, 0x000F, 300u, "SPI_GETSCREENSAVETIMEOUT"},
+      {0x0010, 0x0011, 1u, "SPI_GETSCREENSAVEACTIVE"},
+      {0x0016, 0x0017, 1u, "SPI_GETKEYBOARDDELAY"},
+      {0x0019, 0x001A, 1u, "SPI_GETICONTITLEWRAP"},
+      {0x001B, 0x001C, 0u, "SPI_GETMENUDROPALIGNMENT"},
+      {0x0026, 0x0025, 0u, "SPI_GETDRAGFULLWINDOWS"},
+      {0x0044, 0x0045, 1u, "SPI_GETKEYBOARDPREF"},
+      {0x0046, 0x0047, 0u, "SPI_GETSCREENREADER"},
+      {0x004A, 0x004B, 1u, "SPI_GETFONTSMOOTHING"},
+      {0x0062, 0x0063, 4u, "SPI_GETMOUSEHOVERWIDTH"},
+      {0x0064, 0x0065, 4u, "SPI_GETMOUSEHOVERHEIGHT"},
+      {0x0066, 0x0067, 400u, "SPI_GETMOUSEHOVERTIME"},
+      {0x0068, 0x0069, 3u, "SPI_GETWHEELSCROLLLINES"},
+      {0x006C, 0x006D, 3u, "SPI_GETWHEELSCROLLCHARS"},
+      {0x006E, 0x006F, 1u, "SPI_GETSHOWIMEUI"},
+      {0x0070, 0x0071, 10u, "SPI_GETMOUSESPEED"},
+      {0x0072, 0x0061, 0u, "SPI_GETSCREENSAVERRUNNING"},
+      {0x100A, 0x100B, 0u, "SPI_GETKEYBOARDCUES"},
+      {0x1012, 0x1013, 0u, "SPI_GETMENUFADE"},
+      {0x1014, 0x1015, 0u, "SPI_GETSELECTIONFADE"},
+      {0x1016, 0x1017, 0u, "SPI_GETTOOLTIPANIMATION"},
+      {0x101A, 0x101B, 0u, "SPI_GETCURSORSHADOW"},
+      {0x101C, 0x101D, 0u, "SPI_GETMOUSESONAR"},
+      {0x101E, 0x101F, 0u, "SPI_GETMOUSECLICKLOCK"},
+      {0x1020, 0x1021, 0u, "SPI_GETMOUSEVANISH"},
+      {0x2006, 0x2007, 1u, "SPI_GETCARETWIDTH"},
+      {0x2008, 0x2009, 1200u, "SPI_GETMOUSECLICKLOCKTIME"},
+      {0x200A, 0x200B, 1u, "SPI_GETFONTSMOOTHINGTYPE"},
+      {0x200C, 0x200D, 0u, "SPI_GETFONTSMOOTHINGCONTRAST"},
+      {0x2012, 0x2013, 1u, "SPI_GETFONTSMOOTHINGORIENTATION"},
+  };
+  for (const auto& sc : k_scalars) {
+    u32 vw = 0xCAFEBABEu, va = 0xCAFEBABEu;
+    check(spiw(sc.get_action, 0, &vw, 0) == 1 && vw == sc.expected, sc.label);
+    check(spia(sc.get_action, 0, &va, 0) == 1 && va == sc.expected, sc.label);
+    // (d) SET accepts with no persistent effect; subsequent GET is unchanged.
+    u32 mutated = sc.expected ^ 0x5Au;
+    check(spiw(sc.set_action, mutated, &mutated, 0) == 1, sc.label);
+    u32 vw_after = 0xCAFEBABEu;
+    check(spiw(sc.get_action, 0, &vw_after, 0) == 1 && vw_after == sc.expected,
+          sc.label);
+    // (e) NULL pvParam on writing GET fails safely with SetLastError(87).
+    trt_SetLastError(0);
+    check(spiw(sc.get_action, 0, nullptr, 0) == 0 && trt_GetLastError() == 87,
+          sc.label);
+  }
+
+  // SPI_GETMOUSE (3) + SPI_SETMOUSE (4)
+  {
+    i32 mouse[3] = {-1, -1, -1};
+    check(spiw(0x0003, 0, mouse, 0) == 1 &&
+              mouse[0] == 6 && mouse[1] == 10 && mouse[2] == 1,
+          "SPI_GETMOUSE W returns {6, 10, 1}");
+    i32 mouse_a[3] = {-1, -1, -1};
+    check(spia(0x0003, 0, mouse_a, 0) == 1 &&
+              mouse_a[0] == 6 && mouse_a[1] == 10 && mouse_a[2] == 1,
+          "SPI_GETMOUSE A returns {6, 10, 1}");
+    i32 custom[3] = {2, 4, 0};
+    check(spiw(0x0004, 0, custom, 0) == 1, "SPI_SETMOUSE returns 1");
+    i32 mouse_after[3] = {-1, -1, -1};
+    check(spiw(0x0003, 0, mouse_after, 0) == 1 &&
+              mouse_after[0] == 6 && mouse_after[1] == 10 && mouse_after[2] == 1,
+          "SPI_GETMOUSE unchanged after SPI_SETMOUSE");
+    trt_SetLastError(0);
+    check(spiw(0x0003, 0, nullptr, 0) == 0 && trt_GetLastError() == 87,
+          "SPI_GETMOUSE rejects NULL pvParam");
+  }
+
+  // SPI_GETMINIMIZEDMETRICS (43) + SPI_SETMINIMIZEDMETRICS (44)
+  {
+    struct min_metrics { u32 cbSize; i32 iWidth, iHorzGap, iVertGap, iArrange; };
+    min_metrics mm{};
+    mm.cbSize = sizeof(mm);
+    check(spiw(0x002B, sizeof(mm), &mm, 0) == 1 &&
+              mm.cbSize == 20 && mm.iWidth == 154 &&
+              mm.iHorzGap == 0 && mm.iVertGap == 0 && mm.iArrange == 8,
+          "SPI_GETMINIMIZEDMETRICS W writes documented defaults");
+    min_metrics mm_a{};
+    mm_a.cbSize = sizeof(mm_a);
+    check(spia(0x002B, sizeof(mm_a), &mm_a, 0) == 1 &&
+              mm_a.iWidth == 154 && mm_a.iArrange == 8,
+          "SPI_GETMINIMIZEDMETRICS A writes documented defaults");
+    min_metrics bad_mm{};
+    bad_mm.cbSize = 12;
+    trt_SetLastError(0);
+    check(spiw(0x002B, 12, &bad_mm, 0) == 0 && trt_GetLastError() == 87,
+          "SPI_GETMINIMIZEDMETRICS rejects wrong cbSize");
+    min_metrics custom_mm{sizeof(min_metrics), 200, 5, 5, 1};
+    check(spiw(0x002C, sizeof(custom_mm), &custom_mm, 0) == 1,
+          "SPI_SETMINIMIZEDMETRICS returns 1");
+    min_metrics mm_after{sizeof(min_metrics), 0, 99, 99, 99};
+    check(spiw(0x002B, 0, &mm_after, 0) == 1 &&
+              mm_after.iWidth == 154 && mm_after.iHorzGap == 0 &&
+              mm_after.iVertGap == 0 && mm_after.iArrange == 8,
+          "SPI_GETMINIMIZEDMETRICS unchanged after SET");
+    trt_SetLastError(0);
+    check(spiw(0x002B, 20, nullptr, 0) == 0 && trt_GetLastError() == 87,
+          "SPI_GETMINIMIZEDMETRICS rejects NULL");
+  }
+
+  // SPI_GETNONCLIENTMETRICS (41): W (504 & 500) and A (344 & 340)
+  {
+    u8 ncm_w_full[508];
+    memset(ncm_w_full, 0xAA, sizeof(ncm_w_full));
+    *reinterpret_cast<u32*>(ncm_w_full) = 504;
+    check(spiw(0x0029, 504, ncm_w_full, 0) == 1 &&
+              *reinterpret_cast<u32*>(ncm_w_full) == 504 &&
+              *reinterpret_cast<i32*>(ncm_w_full + 4) == 1 &&
+              *reinterpret_cast<i32*>(ncm_w_full + 8) == 17 &&
+              *reinterpret_cast<i32*>(ncm_w_full + 16) == 19 &&
+              *reinterpret_cast<i32*>(ncm_w_full + 500) == 4 &&
+              ncm_w_full[504] == 0xAA,
+          "SPI_GETNONCLIENTMETRICS W (504 bytes)");
+
+    u8 ncm_w_pre[504];
+    memset(ncm_w_pre, 0xAA, sizeof(ncm_w_pre));
+    *reinterpret_cast<u32*>(ncm_w_pre) = 500;
+    check(spiw(0x0029, 500, ncm_w_pre, 0) == 1 &&
+              *reinterpret_cast<u32*>(ncm_w_pre) == 500 &&
+              *reinterpret_cast<i32*>(ncm_w_pre + 4) == 1 &&
+              ncm_w_pre[500] == 0xAA && ncm_w_pre[503] == 0xAA,
+          "SPI_GETNONCLIENTMETRICS W (500 bytes pre-Vista)");
+
+    u8 ncm_a_full[348];
+    memset(ncm_a_full, 0xAA, sizeof(ncm_a_full));
+    *reinterpret_cast<u32*>(ncm_a_full) = 344;
+    check(spia(0x0029, 344, ncm_a_full, 0) == 1 &&
+              *reinterpret_cast<u32*>(ncm_a_full) == 344 &&
+              *reinterpret_cast<i32*>(ncm_a_full + 4) == 1 &&
+              *reinterpret_cast<i32*>(ncm_a_full + 340) == 4 &&
+              strcmp(reinterpret_cast<const char*>(ncm_a_full + 308), "Segoe UI") == 0 &&
+              ncm_a_full[344] == 0xAA,
+          "SPI_GETNONCLIENTMETRICS A (344 bytes)");
+
+    u8 ncm_a_pre[344];
+    memset(ncm_a_pre, 0xAA, sizeof(ncm_a_pre));
+    *reinterpret_cast<u32*>(ncm_a_pre) = 340;
+    check(spia(0x0029, 340, ncm_a_pre, 0) == 1 &&
+              *reinterpret_cast<u32*>(ncm_a_pre) == 340 &&
+              *reinterpret_cast<i32*>(ncm_a_pre + 4) == 1 &&
+              ncm_a_pre[340] == 0xAA && ncm_a_pre[343] == 0xAA,
+          "SPI_GETNONCLIENTMETRICS A (340 bytes pre-Vista)");
+    trt_SetLastError(0);
+    check(spiw(0x0029, 504, nullptr, 0) == 0 && trt_GetLastError() == 87 &&
+              spia(0x0029, 344, nullptr, 0) == 0 && trt_GetLastError() == 87,
+          "SPI_GETNONCLIENTMETRICS rejects NULL");
+  }
+
+  // SPI_GETICONMETRICS (45): W (108 bytes) and A (76 bytes)
+  {
+    u8 im_w[112];
+    memset(im_w, 0xAA, sizeof(im_w));
+    *reinterpret_cast<u32*>(im_w) = 108;
+    const u16 segoe[] = {'S','e','g','o','e',' ','U','I',0};
+    check(spiw(0x002D, 108, im_w, 0) == 1 &&
+              *reinterpret_cast<u32*>(im_w) == 108 &&
+              *reinterpret_cast<i32*>(im_w + 4) == 75 &&
+              *reinterpret_cast<i32*>(im_w + 8) == 75 &&
+              *reinterpret_cast<i32*>(im_w + 12) == 1 &&
+              *reinterpret_cast<i32*>(im_w + 16) == -12 &&
+              memcmp(im_w + 16 + 28, segoe, sizeof(segoe)) == 0 &&
+              im_w[108] == 0xAA,
+          "SPI_GETICONMETRICS W (108 bytes)");
+
+    u8 im_a[80];
+    memset(im_a, 0xAA, sizeof(im_a));
+    *reinterpret_cast<u32*>(im_a) = 76;
+    check(spia(0x002D, 76, im_a, 0) == 1 &&
+              *reinterpret_cast<u32*>(im_a) == 76 &&
+              *reinterpret_cast<i32*>(im_a + 4) == 75 &&
+              *reinterpret_cast<i32*>(im_a + 8) == 75 &&
+              *reinterpret_cast<i32*>(im_a + 12) == 1 &&
+              *reinterpret_cast<i32*>(im_a + 16) == -12 &&
+              strcmp(reinterpret_cast<const char*>(im_a + 16 + 28), "Segoe UI") == 0 &&
+              im_a[76] == 0xAA,
+          "SPI_GETICONMETRICS A (76 bytes)");
+    trt_SetLastError(0);
+    check(spiw(0x002D, 108, nullptr, 0) == 0 &&
+              spia(0x002D, 76, nullptr, 0) == 0,
+          "SPI_GETICONMETRICS rejects NULL");
+  }
+
+  // SPI_GETANIMATION (72) + SPI_SETANIMATION (73)
+  {
+    struct anim { u32 cbSize; i32 iMinAnimate; } a{8, 99};
+    check(spiw(0x0048, 8, &a, 0) == 1 && a.cbSize == 8 && a.iMinAnimate == 0,
+          "SPI_GETANIMATION W");
+    a.iMinAnimate = 99;
+    check(spia(0x0048, 8, &a, 0) == 1 && a.iMinAnimate == 0,
+          "SPI_GETANIMATION A");
+    check(spiw(0x0049, 8, &a, 0) == 1, "SPI_SETANIMATION returns 1");
+    check(spiw(0x0048, 8, nullptr, 0) == 0, "SPI_GETANIMATION rejects NULL");
+  }
+
+  // SPI_GETDESKWALLPAPER (115): bounded empty string for W & A, rejects 0-len/NULL
+  {
+    u16 wbuf[4] = {0x1234, 0x5678, 0x9ABC, 0xDEF0};
+    check(spiw(0x0073, 4, wbuf, 0) == 1 && wbuf[0] == 0 &&
+              wbuf[1] == 0x5678 && wbuf[2] == 0x9ABC,
+          "SPI_GETDESKWALLPAPER W writes empty NUL without overrun");
+    char abuf[4] = {'X', 'Y', 'Z', 'W'};
+    check(spia(0x0073, 4, abuf, 0) == 1 && abuf[0] == '\0' &&
+              abuf[1] == 'Y' && abuf[2] == 'Z',
+          "SPI_GETDESKWALLPAPER A writes empty NUL without overrun");
+    u16 wsmall = 0xBEEF;
+    char asmall = 'Q';
+    trt_SetLastError(0);
+    check(spiw(0x0073, 0, &wsmall, 0) == 0 && wsmall == 0xBEEF &&
+              spia(0x0073, 0, &asmall, 0) == 0 && asmall == 'Q' &&
+              spiw(0x0073, 4, nullptr, 0) == 0 && spia(0x0073, 4, nullptr, 0) == 0,
+          "SPI_GETDESKWALLPAPER rejects 0-length or NULL buffers");
+  }
+
+  // (c) WORKAREA matches trt_display_size, SET has no persistent effect.
+  {
+    int prev_w = 0, prev_h = 0;
+    trt_display_size(&prev_w, &prev_h);
+    trt_input_display_size(1280, 720);
+    int dw = 0, dh = 0;
+    trt_display_size(&dw, &dh);
+    i32 rc_w[4] = {-1, -1, -1, -1}, rc_a[4] = {-1, -1, -1, -1};
+    check(spiw(0x0030, 0, rc_w, 0) == 1 && rc_w[0] == 0 && rc_w[1] == 0 &&
+              rc_w[2] == dw && rc_w[3] == dh && dw == 1280 && dh == 720,
+          "SPI_GETWORKAREA W matches trt_display_size");
+    check(spia(0x0030, 0, rc_a, 0) == 1 && rc_a[0] == 0 && rc_a[1] == 0 &&
+              rc_a[2] == dw && rc_a[3] == dh,
+          "SPI_GETWORKAREA A matches trt_display_size");
+    i32 fake_rc[4] = {10, 20, 300, 400};
+    check(spiw(0x002F, 0, fake_rc, 0) == 1, "SPI_SETWORKAREA returns 1");
+    i32 rc_after[4] = {-1, -1, -1, -1};
+    check(spiw(0x0030, 0, rc_after, 0) == 1 && rc_after[0] == 0 &&
+              rc_after[1] == 0 && rc_after[2] == dw && rc_after[3] == dh,
+          "SPI_GETWORKAREA unchanged after SPI_SETWORKAREA");
+    check(spiw(0x0030, 0, nullptr, 0) == 0, "SPI_GETWORKAREA rejects NULL");
+    trt_input_display_size(prev_w, prev_h);
+  }
+
+  // (f) Unknown action returns 1 (preserved) and logs once per distinct action.
+  {
+    std::vector<std::string> logs;
+    g_capture_logs = &logs;
+    const int r1 = spiw(0x9999u, 0, nullptr, 0);
+    const int r2 = spiw(0x9999u, 0, nullptr, 0);
+    g_capture_logs = nullptr;
+    int hits = 0;
+    for (const auto& s : logs) {
+      if (s.find("0x9999") != std::string::npos) ++hits;
+    }
+    check(r1 == 1 && r2 == 1 && hits == 1,
+          "unknown SPI action returns 1 and logs once");
+  }
+
+  // (g) ForDpi (5 args) matches W form across scalar and struct actions.
+  {
+    int dw = 0, dh = 0;
+    trt_display_size(&dw, &dh);
+    i32 rc_dpi[4] = {-1, -1, -1, -1};
+    check(spidpi(0x0030, 0, rc_dpi, 0, 144) == 1 && rc_dpi[0] == 0 &&
+              rc_dpi[1] == 0 && rc_dpi[2] == dw && rc_dpi[3] == dh,
+          "SystemParametersInfoForDpi WORKAREA matches W");
+    u32 smooth = 0, speed = 0, lock_ms = 0;
+    check(spidpi(0x004A, 0, &smooth, 0, 144) == 1 && smooth == 1 &&
+              spidpi(0x0070, 0, &speed, 0, 144) == 1 && speed == 10 &&
+              spidpi(0x2008, 0, &lock_ms, 0, 144) == 1 && lock_ms == 1200,
+          "SystemParametersInfoForDpi scalar GETs match W");
+    u8 ncm_dpi[504]{};
+    *reinterpret_cast<u32*>(ncm_dpi) = 504;
+    check(spidpi(0x0029, 504, ncm_dpi, 0, 144) == 1 &&
+              *reinterpret_cast<i32*>(ncm_dpi + 4) == 1 &&
+              *reinterpret_cast<i32*>(ncm_dpi + 500) == 4,
+          "SystemParametersInfoForDpi NONCLIENTMETRICSW matches W");
+    check(spidpi(0x004A, 0, nullptr, 0, 144) == 0,
+          "SystemParametersInfoForDpi rejects NULL pvParam");
+  }
+
+  // (h) x86 trap-lane call path: pvParam (arg 2) translates from guest VA to
+  // host pointer while integer args (0/1/3/4) stay untouched even when >= 0x10000.
+  {
+    x86_context ctx{};
+    x86_cpu_init(&ctx);
+    check(x86_mem_commit(&ctx, 0x00010000u, 0x40000u) == 0,
+          "SPI x86 commit guest memory");
+    ctx.regs.esp = 0x0003F000u;
+    ctx.running = 1;
+    ctx.execution = X86_EXEC_OK;
+
+    const u32 out_va = 0x00024000u;
+    const u32 ncm_va = 0x00025000u;
+    const u32 wp_va = 0x00026000u;
+    int nargs = -1, is_cdecl = -1;
+    auto x86_call_spi = [&](int trap_idx, const char* sym,
+                            std::initializer_list<u32> args) -> u32 {
+      ctx.running = 1;
+      ctx.execution = X86_EXEC_OK;
+      u32 sp = ctx.regs.esp;
+      x86_mem_write32(&ctx, sp, 0x00010500u);
+      for (u32 v : args) {
+        sp += 4;
+        x86_mem_write32(&ctx, sp, v);
+      }
+      return x86_dispatch_import(&ctx, trap_idx, "user32.dll", sym, &nargs, &is_cdecl);
+    };
+
+    const u32 trap_w = trt_pe32_bind_dynamic(
+        "user32.dll", "_SystemParametersInfoW@16", 0, (void*)spiw);
+    const u32 trap_a = trt_pe32_bind_dynamic(
+        "user32.dll", "_SystemParametersInfoA@16", 0, (void*)spia);
+    const u32 trap_plain = trt_pe32_bind_dynamic(
+        "user32.dll", "_SystemParametersInfo@16", 0, (void*)spi_plain);
+    const u32 trap_dpi = trt_pe32_bind_dynamic(
+        "user32.dll", "_SystemParametersInfoForDpi@20", 0, (void*)spidpi);
+    check(trap_w && trap_a && trap_plain && trap_dpi,
+          "SPI x86 dynamic traps bind");
+
+    auto trap_idx = [](u32 tva) -> int {
+      return tva >= 0xF0000000u ? (int)((tva - 0xF0000000u) / 4u) : -1;
+    };
+
+    // Pass 0x00023000u (a valid guest VA) in uiParam/fWinIni to prove arg 2
+    // alone is pointer-translated, and write onto fresh zero-filled guest pages.
+    x86_mem_write32(&ctx, out_va, 0xAAAAAAAAu);
+    check(x86_call_spi(trap_idx(trap_w), "_SystemParametersInfoW@16",
+                       {0x004Au, 0x00023000u, out_va, 0x00023000u}) == 1 &&
+              nargs == 4 && is_cdecl == 0 &&
+              x86_mem_read32(&ctx, out_va) == 1u,
+          "x86 _SystemParametersInfoW@16 translates pvParam to guest memory");
+
+    x86_mem_write32(&ctx, out_va, 0xAAAAAAAAu);
+    check(x86_call_spi(trap_idx(trap_plain), "_SystemParametersInfo@16",
+                       {0x2008u, 0u, out_va, 0u}) == 1 &&
+              nargs == 4 && is_cdecl == 0 &&
+              x86_mem_read32(&ctx, out_va) == 1200u,
+          "x86 _SystemParametersInfo@16 writes SPI_GETMOUSECLICKLOCKTIME");
+
+    x86_mem_write32(&ctx, ncm_va, 344u);
+    check(x86_call_spi(trap_idx(trap_a), "_SystemParametersInfoA@16",
+                       {0x0029u, 344u, ncm_va, 0u}) == 1 &&
+              nargs == 4 && is_cdecl == 0 &&
+              x86_mem_read32(&ctx, ncm_va + 4u) == 1u &&
+              strcmp(reinterpret_cast<const char*>(ctx.mem.base + ncm_va + 308u),
+                     "Segoe UI") == 0,
+          "x86 _SystemParametersInfoA@16 writes NONCLIENTMETRICSA");
+
+    x86_mem_write32(&ctx, wp_va, 0x12345678u);
+    check(x86_call_spi(-1, "SystemParametersInfoW",
+                       {0x0073u, 4u, wp_va, 0u}) == 1 &&
+              nargs == 4 && is_cdecl == 0 &&
+              x86_mem_read16(&ctx, wp_va) == 0u &&
+              x86_mem_read16(&ctx, wp_va + 2u) == 0x1234u,
+          "x86 SystemParametersInfoW writes empty DESKWALLPAPER safely");
+
+    x86_mem_write32(&ctx, out_va, 0xAAAAAAAAu);
+    check(x86_call_spi(trap_idx(trap_dpi), "_SystemParametersInfoForDpi@20",
+                       {0x000Au, 0u, out_va, 0u, 144u}) == 1 &&
+              nargs == 5 && is_cdecl == 0 &&
+              x86_mem_read32(&ctx, out_va) == 31u,
+          "x86 _SystemParametersInfoForDpi@20 pops 5 args and writes result");
+
+    // NULL pvParam via x86 trap returns 0 without crashing.
+    check(x86_call_spi(trap_idx(trap_w), "_SystemParametersInfoW@16",
+                       {0x004Au, 0u, 0u, 0u}) == 0 &&
+              ctx.running == 1 && ctx.execution == X86_EXEC_OK,
+          "x86 SystemParametersInfo NULL pvParam returns 0 cleanly");
+
+    x86_mem_free(&ctx);
+  }
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -4429,6 +4851,7 @@ int main(int argc, char** argv) {
   test_delay_import_handle_binding(&be);
   test_forwarded_ordinal_export(&be);
   test_unknown_handle_proc_and_ldr_logs(&be);
+  test_system_parameters_info();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

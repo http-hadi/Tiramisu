@@ -922,6 +922,10 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"user32","FindWindowW",2},{"user32","AdjustWindowRect",3},
         {"user32","AdjustWindowRectEx",4},{"user32","wsprintfA",0},
         {"user32","wsprintfW",0},{"user32","GetDesktopWindow",0},
+        {"user32","SystemParametersInfo",4},
+        {"user32","SystemParametersInfoW",4},
+        {"user32","SystemParametersInfoA",4},
+        {"user32","SystemParametersInfoForDpi",5},
         // gdi32
         {"gdi32","CreateCompatibleDC",1},{"gdi32","DeleteDC",1},
         {"gdi32","SelectObject",2},{"gdi32","DeleteObject",1},
@@ -2689,6 +2693,12 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (sym_eq(symbol, "DispatchMessageA") || sym_eq(symbol, "DispatchMessageW")) P(0x1);
         if (sym_eq(symbol, "InvalidateRect")) P(0x2);
         if (sym_eq(symbol, "CreateWindowExA") || sym_eq(symbol, "CreateWindowExW")) P(0x7006);
+        if (sym_eq(symbol, "SystemParametersInfoW") || sym_eq(symbol, "SystemParametersInfoA") ||
+            sym_eq(symbol, "SystemParametersInfo") || sym_eq(symbol, "SystemParametersInfoForDpi") ||
+            sym_eq(symbol, "_SystemParametersInfoW@16") ||
+            sym_eq(symbol, "_SystemParametersInfoA@16") ||
+            sym_eq(symbol, "_SystemParametersInfo@16") ||
+            sym_eq(symbol, "_SystemParametersInfoForDpi@20")) P(0x4);
     }
     if (mod_eq(module, "gdi32")) {
         if (sym_eq(symbol, "TextOutA") || sym_eq(symbol, "TextOutW")) P(0x8);
