@@ -123,6 +123,9 @@ struct gl_obs {
   u32 last_buf_bytes = 0;
   int tex_syncs = 0;
   u32 last_tex_w = 0, last_tex_h = 0;
+  int bgra_syncs = 0;
+  u8 bgra_px[4] = {};
+  u32 last_tex_fmt = 0;
   int fbo_syncs = 0;
   int draws = 0;
   u32 last_prim = 0;
@@ -154,9 +157,21 @@ u32 ob_sync_buf(u32, u32, const void*, u32 bytes, u32, void*) {
   g_obs.last_buf_bytes = bytes;
   return 1;
 }
-u32 ob_sync_tex(u32, const trt_gl_tex_desc* d, const void*, u32, u32, u32, u32, void*) {
+u32 ob_sync_tex(u32, const trt_gl_tex_desc* d, const void* data, u32 bytes,
+                u32, u32, u32, void*) {
   g_obs.tex_syncs++;
-  if (d) { g_obs.last_tex_w = d->w; g_obs.last_tex_h = d->h; }
+  if (d) {
+    g_obs.last_tex_w = d->w;
+    g_obs.last_tex_h = d->h;
+    g_obs.last_tex_fmt = d->fmt;
+    // Sonic 3D Blast: record the BGRA texture's uploaded bytes — the
+    // old code swizzled them to RGBA before uploading into a BGRA
+    // texture, turning blue into red.
+    if (d->fmt == TRT_GL_TEX_BGRA8 && data && bytes >= 4) {
+      memcpy(g_obs.bgra_px, data, 4);
+      g_obs.bgra_syncs++;
+    }
+  }
   return 1;
 }
 u32 ob_sync_fbo(u32, const u32*, const u32*, const u32*, u32, u32, u32, void*) {
@@ -642,6 +657,11 @@ int main(int argc, char** argv) {
     CHECK(g_obs.clears == 1 && g_obs.last_clear_mask == 3u, "PE64 guest clear COLOR|DEPTH");
     CHECK(g_obs.tex_syncs >= 1 && g_obs.last_tex_w == 2 && g_obs.last_tex_h == 2,
           "PE64 guest 2x2 RGBA texture uploaded");
+    CHECK(g_obs.bgra_syncs >= 1,
+          "PE64 guest GL_BGRA texture uploaded");
+    CHECK(g_obs.bgra_px[0] == 0xFF && g_obs.bgra_px[1] == 0x00 &&
+              g_obs.bgra_px[2] == 0x00 && g_obs.bgra_px[3] == 0xFF,
+          "GL_BGRA upload keeps blue as blue (was red: 00 00 FF FF)");
     CHECK(g_obs.compiles >= 2, "PE64 guest compiled FF + GLSL 330 core shaders");
     CHECK(g_obs.draws == 2, "PE64 guest emitted FF GL_QUADS + GLSL 330 core VBO draw");
     CHECK(g_obs.swaps == 1, "PE64 guest SwapBuffers presented");

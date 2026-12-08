@@ -76,6 +76,15 @@ u32 GSTD guest_opengl_main(u64 a, u64 b, u64 c) {
   u32 px[4] = {0xFFFFFFFFu, 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u};
   glTexImage2D(0x0DE1u, 0, 0x8058u, 2, 2, 0, 0x1908u, 0x1401u, px);
 
+  // A GL_BGRA texture with pure-blue bytes (Sonic 3D Blast): the upload
+  // must keep blue as blue, not swap it to red. Same u32 bytes as the
+  // RGBA texture's red pixel above — only the format differs.
+  u32 tex2 = 0;
+  glGenTextures(1, &tex2);
+  glBindTexture(0x0DE1u, tex2);
+  u32 px_bgra[4] = {0xFF0000FFu, 0xFF0000FFu, 0xFF0000FFu, 0xFF0000FFu};
+  glTexImage2D(0x0DE1u, 0, 0x8058u, 2, 2, 0, 0x80E1u, 0x1401u, px_bgra);
+
   glBegin(0x0007u); // GL_QUADS
   glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
   glTexCoord2f(0.0f, 0.0f); glVertex2f(10.0f, 10.0f);

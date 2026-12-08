@@ -800,9 +800,14 @@ static void sync_buf_to_host(u32 bid, gl_buf_obj& b) {
   }
 }
 
-static void convert_pixels_to_rgba8(const u8* src, int w, int h, u32 fmt, u32 type,
-                                    int row_len, int skip_rows, int skip_px,
-                                    int align, std::vector<u8>& dst) {
+// Normalize guest pixels to 4-byte-per-pixel texture bytes. The output
+// byte order follows the TEXTURE format, not the input format: RGBA8
+// textures get [R,G,B,A], BGRA8 textures get [B,G,R,A]. (Sonic 3D Blast:
+// BGRA input was unconditionally swizzled to RGBA and uploaded into a
+// B8G8R8A8 texture, swapping red and blue.)
+static void convert_pixels_to_tex8(const u8* src, int w, int h, u32 fmt, u32 type,
+                                   int row_len, int skip_rows, int skip_px,
+                                   int align, bool bgra_out, std::vector<u8>& dst) {
   dst.assign((size_t)w * (size_t)h * 4u, 255u);
   if (!src) {
     memset(dst.data(), 0, dst.size());
@@ -900,10 +905,17 @@ static void convert_pixels_to_rgba8(const u8* src, int w, int h, u32 fmt, u32 ty
           r = p[0]; g = p[1]; b = p[2]; al = p[3];
         }
       }
-      out[x * 4 + 0] = r;
-      out[x * 4 + 1] = g;
-      out[x * 4 + 2] = b;
-      out[x * 4 + 3] = al;
+      if (bgra_out) {
+        out[x * 4 + 0] = b;
+        out[x * 4 + 1] = g;
+        out[x * 4 + 2] = r;
+        out[x * 4 + 3] = al;
+      } else {
+        out[x * 4 + 0] = r;
+        out[x * 4 + 1] = g;
+        out[x * 4 + 2] = b;
+        out[x * 4 + 3] = al;
+      }
     }
   }
 }
@@ -2874,9 +2886,10 @@ static void upload_tex_sub(wgl_ctx* c, u32 tid, u32 target, int level, int layer
       upload_bytes = (u32)w * (u32)h * 4u;
       upload_ptr = raw_ptr;
     } else {
-      convert_pixels_to_rgba8(raw_ptr, w, h, fmt, type, c->unpack_row_len,
-                              c->unpack_skip_rows, c->unpack_skip_pixels,
-                              c->unpack_align, c->scratch_tex);
+      convert_pixels_to_tex8(raw_ptr, w, h, fmt, type, c->unpack_row_len,
+                             c->unpack_skip_rows, c->unpack_skip_pixels,
+                             c->unpack_align, tx.fmt == TRT_GL_TEX_BGRA8,
+                             c->scratch_tex);
       if (is_sub && level == 0 && !tx.level0_rgba.empty() && tx.w > 0 && tx.h > 0) {
         for (int yy = 0; yy < h; ++yy) {
           int dy = yoff + yy;
