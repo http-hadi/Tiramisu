@@ -4649,6 +4649,28 @@ static void TRT_GUEST_ABI msvcp__Xbad_function_call(void) {
   crt_abort();
 }
 
+// ---- Nebula (run 18): MSVCP140 chrono clock --------------------------------
+// std::chrono::steady_clock::now() is implemented inline in the guest and
+// calls these two MSVCP140 exports. On 0.2.45.0 both were NAMED GAPs, so the
+// dynamic synthesizer answered 0 for _Query_perf_frequency; the guest then
+// divided by that frequency and faulted 0xc0000094 (divide by zero) at
+// NebulaD11.exe+0x1aac, 0 presents, last_api QueryPerformanceCounter, with
+// _Query_perf_frequency/_Query_perf_counter as the final two API events.
+// The frequency MUST be nonzero and MUST match the kernel32 QPC source
+// (1e9 ns ticks, CLOCK_MONOTONIC) so deltas agree with QueryPerformanceCounter.
+static i64 TRT_GUEST_ABI msvcp_query_perf_counter(void) {
+  struct timespec ts;
+#if defined(CLOCK_MONOTONIC)
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+  timespec_get(&ts, TIME_UTC);
+#endif
+  return (i64)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+static i64 TRT_GUEST_ABI msvcp_query_perf_frequency(void) {
+  return 1000000000ll;  // nanosecond ticks, matches trt_QueryPerformanceFrequency
+}
+
 extern "C" int trt_bridge_register_msvcp140_fallback(void) {
   static const trt_named_fn k_msvcp140_fns[] = {
       // Upgraded iostream + _Cnd_* entries (_Fiopen, _Xbad_function_call kept)
@@ -4698,6 +4720,10 @@ extern "C" int trt_bridge_register_msvcp140_fallback(void) {
       {"?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", (void*)&msvcp_sb_xsgetn},
       {"?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z", (void*)&msvcp_sb_xsputn},
       {"_Cnd_broadcast", (void*)&msvcp_cnd_broadcast},
+      // Nebula (run 18): chrono clock; the frequency must never be 0, the
+      // guest divides by it (0xc0000094 at NebulaD11.exe+0x1aac on 0.2.45.0).
+      {"_Query_perf_counter", (void*)&msvcp_query_perf_counter},
+      {"_Query_perf_frequency", (void*)&msvcp_query_perf_frequency},
       {"_Cnd_signal", (void*)&msvcp_cnd_signal},
       {"_Cnd_wait", (void*)&msvcp_cnd_wait},
       {"_Cnd_init_in_situ", (void*)&msvcp_cnd_init_in_situ},

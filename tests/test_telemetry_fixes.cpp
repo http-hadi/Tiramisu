@@ -2697,6 +2697,27 @@ static void test_wineport_msvcp140() {
   x86_mem_free(&ctx);
 }
 
+// Nebula (run 18): MSVCP140 _Query_perf_counter/_Query_perf_frequency.
+// NebulaD11.exe faulted 0xc0000094 at +0x1aac on 0.2.45.0 with the two
+// _Query_perf_* calls as the final API events; the synthesizer answered 0
+// for the missing frequency and the guest divided by it.
+static void test_nebula_query_perf() {
+  auto freq = resolve_fn<i64(TRT_GUEST_ABI*)()>("msvcp140.dll", "_Query_perf_frequency");
+  auto counter = resolve_fn<i64(TRT_GUEST_ABI*)()>("msvcp140.dll", "_Query_perf_counter");
+  check(freq != nullptr, "msvcp140 _Query_perf_frequency resolves");
+  check(counter != nullptr, "msvcp140 _Query_perf_counter resolves");
+  if (!freq || !counter) return;
+  const i64 f = freq();
+  check(f == 1000000000ll, "msvcp140 _Query_perf_frequency is 1e9 ns ticks");
+  check(f != 0, "msvcp140 _Query_perf_frequency is nonzero (chrono divides by it)");
+  const i64 c1 = counter();
+  const i64 c2 = counter();
+  check(c1 > 0, "msvcp140 _Query_perf_counter is positive");
+  check(c2 >= c1, "msvcp140 _Query_perf_counter is monotonic");
+  // The STL divide the guest performs: ticks-per-second / frequency must not fault.
+  check(f != 0 && (1000000000ll / f) == 1, "msvcp140 chrono frequency divides cleanly");
+}
+
 static void init_minimal_pe32(std::vector<u8>& buf, u32 size_of_image);
 
 // Wine-port module 3 regression: msvcp120 iostream/locale/codecvt<wchar>/DATA
@@ -5568,6 +5589,7 @@ int main(int argc, char** argv) {
   test_geometry_dash_crt();
   test_wineport_crt();
   test_wineport_msvcp140();
+  test_nebula_query_perf();
   test_wineport_msvcp120();
   test_wineport_crt_residuals();
   test_wineport_msvcp_cnd();
