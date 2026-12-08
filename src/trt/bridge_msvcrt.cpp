@@ -1074,6 +1074,24 @@ i32 TRT_GUEST_ABI crt_abs(i32 x) { return trt_crt_abs(x); }
 i32 TRT_GUEST_ABI crt_labs(i32 x) { return trt_crt_labs(x); }
 i32 TRT_GUEST_ABI crt__ftol(double x) { return trt_crt_ftol_val(x); }
 
+// x87 compiler helpers (_CI*): Wine dlls/msvcrt/math.c. Real
+// implementations (host libm, Win64 ABI: double in XMM0, out XMM0; two
+// args in XMM0/XMM1). The PE32 trap answers these first at call time
+// (x86_handle_ci_math in x86_bridge.cpp); these exist so the static
+// import scan resolves them instead of binding NAMED GAPs (Undertale,
+// GameMaker PE32, telemetry 2026-12-08).
+double TRT_GUEST_ABI crt__CIexp(double x) { return exp(x); }
+double TRT_GUEST_ABI crt__CIlog(double x) { return log(x); }
+double TRT_GUEST_ABI crt__CIatan(double x) { return atan(x); }
+double TRT_GUEST_ABI crt__CIcos(double x) { return cos(x); }
+double TRT_GUEST_ABI crt__CIasin(double x) { return asin(x); }
+double TRT_GUEST_ABI crt__CIsin(double x) { return sin(x); }
+double TRT_GUEST_ABI crt__CIacos(double x) { return acos(x); }
+double TRT_GUEST_ABI crt__CIsqrt(double x) { return sqrt(x); }
+double TRT_GUEST_ABI crt__CIpow(double x, double y) { return pow(x, y); }
+double TRT_GUEST_ABI crt__CIatan2(double y, double x) { return atan2(y, x); }
+double TRT_GUEST_ABI crt__CIfmod(double x, double y) { return fmod(x, y); }
+
 u64 TRT_GUEST_ABI crt_strftime(char* buf, u64 maxsz, const char* fmt,
                                const win_tm* wt) {
   if (!buf || !maxsz || !fmt || !wt) return 0;
@@ -2836,6 +2854,25 @@ const trt_named_fn k_msvcrt_fns[] = {
     {"signal",             (void*)&crt_signal},
     {"_setjmp",            (void*)&crt__setjmp},
     {"longjmp",            (void*)&crt_longjmp},
+    // x87 compiler helpers + operator new/delete (Undertale, GameMaker
+    // PE32, telemetry 2026-12-08): the PE32 trap already handles these
+    // at call time, but the static import scan only consults this table,
+    // so they bound as NAMED GAPs. _setjmp3 aliases the Win64 _setjmp
+    // (same 2-arg shape); operator new/delete alias the CRT heap.
+    {"_CIexp",             (void*)&crt__CIexp},
+    {"_CIlog",             (void*)&crt__CIlog},
+    {"_CIatan",            (void*)&crt__CIatan},
+    {"_CIcos",             (void*)&crt__CIcos},
+    {"_CIasin",            (void*)&crt__CIasin},
+    {"_CIsin",             (void*)&crt__CIsin},
+    {"_CIatan2",           (void*)&crt__CIatan2},
+    {"_CIacos",            (void*)&crt__CIacos},
+    {"_CIfmod",            (void*)&crt__CIfmod},
+    {"_CIsqrt",            (void*)&crt__CIsqrt},
+    {"_CIpow",             (void*)&crt__CIpow},
+    {"_setjmp3",           (void*)&crt__setjmp},
+    {"??2@YAPAXI@Z",      (void*)&crt_malloc},
+    {"??3@YAXPAX@Z",      (void*)&crt_free},
     // Heap
     {"malloc",             (void*)&crt_malloc},
     {"calloc",             (void*)&crt_calloc},

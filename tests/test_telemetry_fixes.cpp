@@ -4384,6 +4384,79 @@ static void test_wineport_crt_residuals() {
   }
 }
 
+static void test_undertale_msvcrt_ci() {
+  // Undertale (GameMaker PE32, telemetry 2026-12-08): 14 msvcrt imports
+  // bound as NAMED GAPs on 0.2.45.0 because the static import scan only
+  // looks at the module table, while the PE32 trap already handles them
+  // at call time (x86_handle_ci_math / _setjmp3 / operator new/delete).
+  // (a) RESOLVE: all 14 resolve through the same path the loader uses.
+  static const char* k_names[] = {
+      "_CIexp", "_setjmp3", "_CIlog", "_CIatan", "_CIcos", "_CIasin",
+      "_CIsin", "_CIatan2", "_CIacos", "_CIfmod", "_CIsqrt", "_CIpow",
+      "??2@YAPAXI@Z", "??3@YAXPAX@Z",
+  };
+  for (const char* name : k_names)
+    check(trt_resolve_module(nullptr, "msvcrt.dll", name, 0) != nullptr,
+          name);
+  // (b) VALUES: the registered _CI* functions compute the right answers
+  // (Win64 XMM0 ABI: double in, double out).
+  using ci1_fn = double (TRT_GUEST_ABI*)(double);
+  using ci2_fn = double (TRT_GUEST_ABI*)(double, double);
+  auto ci_exp = resolve_fn<ci1_fn>("msvcrt.dll", "_CIexp");
+  auto ci_sin = resolve_fn<ci1_fn>("msvcrt.dll", "_CIsin");
+  auto ci_log = resolve_fn<ci1_fn>("msvcrt.dll", "_CIlog");
+  auto ci_sqrt = resolve_fn<ci1_fn>("msvcrt.dll", "_CIsqrt");
+  auto ci_atan = resolve_fn<ci1_fn>("msvcrt.dll", "_CIatan");
+  auto ci_cos = resolve_fn<ci1_fn>("msvcrt.dll", "_CIcos");
+  auto ci_asin = resolve_fn<ci1_fn>("msvcrt.dll", "_CIasin");
+  auto ci_acos = resolve_fn<ci1_fn>("msvcrt.dll", "_CIacos");
+  auto ci_pow = resolve_fn<ci2_fn>("msvcrt.dll", "_CIpow");
+  auto ci_atan2 = resolve_fn<ci2_fn>("msvcrt.dll", "_CIatan2");
+  auto ci_fmod = resolve_fn<ci2_fn>("msvcrt.dll", "_CIfmod");
+  check(ci_exp && ci_sin && ci_log && ci_sqrt && ci_atan && ci_cos &&
+            ci_asin && ci_acos && ci_pow && ci_atan2 && ci_fmod,
+        "undertale _CI* handlers resolve as callable functions");
+  if (ci_exp && ci_sin && ci_log && ci_sqrt && ci_atan && ci_cos &&
+      ci_asin && ci_acos && ci_pow && ci_atan2 && ci_fmod) {
+    check(std::fabs(ci_exp(1.0) - 2.718281828459045) < 1e-12,
+          "_CIexp(1) == e");
+    check(ci_sin(0.0) == 0.0, "_CIsin(0) == 0");
+    check(ci_log(1.0) == 0.0, "_CIlog(1) == 0");
+    check(ci_sqrt(16.0) == 4.0, "_CIsqrt(16) == 4");
+    check(ci_pow(2.0, 10.0) == 1024.0, "_CIpow(2,10) == 1024");
+    check(std::fabs(ci_atan(1.0) - 0.7853981633974483) < 1e-12,
+          "_CIatan(1) == pi/4");
+    check(ci_cos(0.0) == 1.0, "_CIcos(0) == 1");
+    check(ci_asin(0.0) == 0.0, "_CIasin(0) == 0");
+    check(ci_acos(1.0) == 0.0, "_CIacos(1) == 0");
+    check(ci_atan2(0.0, 1.0) == 0.0, "_CIatan2(0,1) == 0");
+    check(ci_fmod(5.5, 2.0) == 1.5, "_CIfmod(5.5,2) == 1.5");
+  }
+  // (c) operator new/delete: real heap memory, writable, freed.
+  using new_fn = void*(TRT_GUEST_ABI*)(u64);
+  using del_fn = void(TRT_GUEST_ABI*)(void*);
+  auto op_new = resolve_fn<new_fn>("msvcrt.dll", "??2@YAPAXI@Z");
+  auto op_del = resolve_fn<del_fn>("msvcrt.dll", "??3@YAXPAX@Z");
+  check(op_new && op_del, "undertale operator new/delete resolve");
+  if (op_new && op_del) {
+    void* p = op_new(64);
+    check(p != nullptr, "operator new returns memory");
+    if (p) {
+      memset(p, 0xAB, 64);
+      check(static_cast<unsigned char*>(p)[0] == 0xAB &&
+                static_cast<unsigned char*>(p)[63] == 0xAB,
+            "operator new memory is writable");
+      op_del(p);
+    }
+  }
+  // (d) _setjmp3 resolves with the 2-arg arity the trap table expects.
+  // (Not called here: saving a host jump buffer in a test proves nothing
+  // about the guest trap, which has its own handler.)
+  check(trt_resolve_module(nullptr, "msvcrt.dll", "_setjmp3", 0) != nullptr &&
+            trt_abi_arg_count("msvcrt.dll", "_setjmp3") == 2,
+        "_setjmp3 resolves with 2 args");
+}
+
 static void test_system_parameters_info() {
   // (a) RESOLVE: all 8 Step-0 names resolve + answer exact x86 arg counts.
   const struct {
@@ -5078,6 +5151,7 @@ int main(int argc, char** argv) {
   test_delay_import_handle_binding(&be);
   test_forwarded_ordinal_export(&be);
   test_unknown_handle_proc_and_ldr_logs(&be);
+  test_undertale_msvcrt_ci();
   test_system_parameters_info();
   test_create_event_guest_name_translation();
 
