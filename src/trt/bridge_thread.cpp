@@ -4380,9 +4380,17 @@ static bool reopen_named_sync_object_locked(const std::string& name, obj_kind ki
   return true;
 }
 
+static bool valid_opt_name_ptr(const void* name) {
+  return !name || reinterpret_cast<uintptr_t>(name) >= 0x10000u;
+}
+
 u64 TRT_STDCALL trt_CreateEventW(void* attrs, bool manual, bool initial,
                                  const u16* name) {
   (void)attrs;
+  if (!valid_opt_name_ptr(name)) {
+    trt_SetLastError(87);  // ERROR_INVALID_PARAMETER
+    return 0;
+  }
   const std::string key = utf16_to_utf8(name);
   std::lock_guard<std::mutex> lk(g_obj_mu);
   u64 existing = 0;
@@ -4420,12 +4428,20 @@ u64 TRT_STDCALL trt_CreateEventW(void* attrs, bool manual, bool initial,
 u64 TRT_STDCALL trt_CreateEventA(void* attrs, bool manual, bool initial,
                                  const char* name) {
   if (!name) return trt_CreateEventW(attrs, manual, initial, nullptr);
+  if (!valid_opt_name_ptr(name)) {
+    trt_SetLastError(87);
+    return 0;
+  }
   const auto w = ansi_to_utf16(name);
   return trt_CreateEventW(attrs, manual, initial, w.data());
 }
 
 u64 TRT_STDCALL trt_OpenEventW(u32 access, int inherit, const u16* name) {
   (void)access; (void)inherit;
+  if (!valid_opt_name_ptr(name)) {
+    trt_SetLastError(87);
+    return 0;
+  }
   const std::string key = utf16_to_utf8(name);
   if (key.empty()) {
     trt_SetLastError(87);
@@ -4447,7 +4463,7 @@ u64 TRT_STDCALL trt_OpenEventW(u32 access, int inherit, const u16* name) {
 }
 
 u64 TRT_STDCALL trt_OpenEventA(u32 access, int inherit, const char* name) {
-  if (!name) { trt_SetLastError(87); return 0; }
+  if (!valid_opt_name_ptr(name) || !name) { trt_SetLastError(87); return 0; }
   const auto w = ansi_to_utf16(name);
   return trt_OpenEventW(access, inherit, w.data());
 }
@@ -4552,6 +4568,10 @@ int TRT_STDCALL trt_PulseEvent(u64 handle) {
 u64 TRT_STDCALL trt_CreateMutexW(void* attrs, bool initial_owner,
                                  const u16* name) {
   (void)attrs;
+  if (!valid_opt_name_ptr(name)) {
+    trt_SetLastError(87);
+    return 0;
+  }
   const std::string key = utf16_to_utf8(name);
   const u32 my_tid = current_tid();
   std::lock_guard<std::mutex> lk(g_obj_mu);
@@ -4591,12 +4611,17 @@ u64 TRT_STDCALL trt_CreateMutexW(void* attrs, bool initial_owner,
 u64 TRT_STDCALL trt_CreateMutexA(void* attrs, bool initial_owner,
                                  const char* name) {
   if (!name) return trt_CreateMutexW(attrs, initial_owner, nullptr);
+  if (!valid_opt_name_ptr(name)) {
+    trt_SetLastError(87);
+    return 0;
+  }
   const auto w = ansi_to_utf16(name);
   return trt_CreateMutexW(attrs, initial_owner, w.data());
 }
 
 u64 TRT_STDCALL trt_OpenMutexW(u32 access, int inherit, const u16* name) {
   (void)access; (void)inherit;
+  if (!valid_opt_name_ptr(name)) { trt_SetLastError(87); return 0; }
   const std::string key = utf16_to_utf8(name);
   if (key.empty()) { trt_SetLastError(87); return 0; }
   std::lock_guard<std::mutex> lk(g_obj_mu);
@@ -4615,7 +4640,7 @@ u64 TRT_STDCALL trt_OpenMutexW(u32 access, int inherit, const u16* name) {
 }
 
 u64 TRT_STDCALL trt_OpenMutexA(u32 access, int inherit, const char* name) {
-  if (!name) { trt_SetLastError(87); return 0; }
+  if (!valid_opt_name_ptr(name) || !name) { trt_SetLastError(87); return 0; }
   const auto w = ansi_to_utf16(name);
   return trt_OpenMutexW(access, inherit, w.data());
 }
@@ -4705,6 +4730,10 @@ extern "C" void trt_sync_census_log(void) {
 u64 TRT_STDCALL trt_CreateSemaphoreW(void* attrs, u32 initial, u32 maximum,
                                      const u16* name) {
   (void)attrs;
+  if (!valid_opt_name_ptr(name)) {
+    trt_SetLastError(87);
+    return 0;
+  }
   const std::string key = utf16_to_utf8(name);
   std::lock_guard<std::mutex> lk(g_obj_mu);
   u64 existing = 0;
@@ -4761,12 +4790,17 @@ u64 TRT_STDCALL trt_CreateSemaphoreW(void* attrs, u32 initial, u32 maximum,
 u64 TRT_STDCALL trt_CreateSemaphoreA(void* attrs, u32 initial, u32 maximum,
                                      const char* name) {
   if (!name) return trt_CreateSemaphoreW(attrs, initial, maximum, nullptr);
+  if (!valid_opt_name_ptr(name)) {
+    trt_SetLastError(87);
+    return 0;
+  }
   const auto w = ansi_to_utf16(name);
   return trt_CreateSemaphoreW(attrs, initial, maximum, w.data());
 }
 
 u64 TRT_STDCALL trt_OpenSemaphoreW(u32 access, int inherit, const u16* name) {
   (void)access; (void)inherit;
+  if (!valid_opt_name_ptr(name)) { trt_SetLastError(87); return 0; }
   const std::string key = utf16_to_utf8(name);
   if (key.empty()) { trt_SetLastError(87); return 0; }
   std::lock_guard<std::mutex> lk(g_obj_mu);
@@ -4785,7 +4819,7 @@ u64 TRT_STDCALL trt_OpenSemaphoreW(u32 access, int inherit, const u16* name) {
 }
 
 u64 TRT_STDCALL trt_OpenSemaphoreA(u32 access, int inherit, const char* name) {
-  if (!name) { trt_SetLastError(87); return 0; }
+  if (!valid_opt_name_ptr(name) || !name) { trt_SetLastError(87); return 0; }
   const auto w = ansi_to_utf16(name);
   return trt_OpenSemaphoreW(access, inherit, w.data());
 }

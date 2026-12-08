@@ -4805,6 +4805,119 @@ static void test_system_parameters_info() {
   }
 }
 
+static void test_create_event_guest_name_translation() {
+  using CreateEventA_t = void*(TRT_STDCALL*)(void*, int, int, const char*);
+  using CreateEventW_t = void*(TRT_STDCALL*)(void*, int, int, const u16*);
+  using OpenEventA_t = void*(TRT_STDCALL*)(u32, int, const char*);
+  using CloseHandle_t = int(TRT_STDCALL*)(void*);
+  auto create_a = resolve_fn<CreateEventA_t>("kernel32.dll", "CreateEventA");
+  auto create_w = resolve_fn<CreateEventW_t>("kernel32.dll", "CreateEventW");
+  auto open_a = resolve_fn<OpenEventA_t>("kernel32.dll", "OpenEventA");
+  auto close_h = resolve_fn<CloseHandle_t>("kernel32.dll", "CloseHandle");
+  check(create_a && create_w && open_a && close_h,
+        "CreateEventA/W and OpenEventA resolve");
+  if (!create_a || !create_w || !open_a || !close_h) return;
+
+  void* anon_direct = create_a(nullptr, 0, 0, nullptr);
+  check(anon_direct != nullptr && close_h(anon_direct) != 0,
+        "direct CreateEventA with null name creates anonymous event");
+  check(create_a(nullptr, 0, 0, reinterpret_cast<const char*>(uintptr_t(0x1234))) == nullptr &&
+            trt_GetLastError() == 87u,
+        "direct CreateEventA rejects near-null bogus name pointer");
+  check(create_w(nullptr, 0, 0, reinterpret_cast<const u16*>(uintptr_t(0x1234))) == nullptr &&
+            trt_GetLastError() == 87u,
+        "direct CreateEventW rejects near-null bogus name pointer");
+  check(open_a(0x1F0003u, 0, nullptr) == nullptr && trt_GetLastError() == 87u &&
+            open_a(0x1F0003u, 0, reinterpret_cast<const char*>(uintptr_t(0x1234))) == nullptr &&
+            trt_GetLastError() == 87u,
+        "direct OpenEventA rejects null and near-null name pointers");
+
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  if (!ctx.mem.base || x86_mem_commit(&ctx, 0x20000u, 0x2000u) != 0) {
+    check(false, "reserve/commit CreateEvent PE32 fixture memory");
+    x86_mem_free(&ctx);
+    return;
+  }
+  ctx.regs.esp = 0x21800u;
+  int nargs = -1, cdecl_call = -1;
+  auto call_x86 = [&](const char* mod, const char* sym,
+                      std::initializer_list<u32> args) -> u32 {
+    ctx.running = 1;
+    ctx.execution = X86_EXEC_OK;
+    ctx.last_error = 0;
+    u32 sp = ctx.regs.esp;
+    x86_mem_write32(&ctx, sp, 0x00020500u);
+    for (u32 v : args) {
+      sp += 4u;
+      x86_mem_write32(&ctx, sp, v);
+    }
+    return x86_dispatch_import(&ctx, -1, mod, sym, &nargs, &cdecl_call);
+  };
+
+  const u32 h_anon = call_x86("kernel32.dll", "CreateEventA", {0u, 0u, 0u, 0u});
+  check(h_anon != 0u && nargs == 4 && cdecl_call == 0 && ctx.running == 1,
+        "PE32 CreateEventA with null name creates anonymous event");
+  if (h_anon) close_h(reinterpret_cast<void*>(uintptr_t(h_anon)));
+
+  constexpr char kEventName[] = "gta-samp-worker-event";
+  constexpr u32 name_a_va = 0x21000u;
+  constexpr u32 name_w_va = 0x21100u;
+  memcpy(ctx.mem.base + name_a_va, kEventName, sizeof(kEventName));
+  for (size_t i = 0; i < sizeof(kEventName); ++i)
+    x86_mem_write16(&ctx, name_w_va + (u32)(i * 2u), (u8)kEventName[i]);
+
+  // Passing manual=1, initial=1 also verifies bit 2 (bInitialState) is not
+  // mistakenly treated as a guest pointer while bit 3 (lpName) IS translated.
+  const u32 h1 = call_x86("kernel32.dll", "CreateEventA", {0u, 1u, 1u, name_a_va});
+  const u32 h2 = call_x86("kernel32.dll", "CreateEventW", {0u, 0u, 0u, name_w_va});
+  const u32 h3 = call_x86("kernel32.dll", "OpenEventA", {0x1F0003u, 0u, name_a_va});
+  check(h1 != 0u && h2 == h1 && h3 == h1 && nargs == 3 && cdecl_call == 0,
+        "PE32 CreateEventA/W translate lpName and share namespace with OpenEventA");
+  if (h3) close_h(reinterpret_cast<void*>(uintptr_t(h3)));
+  if (h2) close_h(reinterpret_cast<void*>(uintptr_t(h2)));
+  if (h1) close_h(reinterpret_cast<void*>(uintptr_t(h1)));
+
+  // The 4 GB guest arena is committed up front (xg_ensure_reserved), so an
+  // in-arena bogus pointer reads as empty memory, not as a fault: the guarantee
+  // for these calls is that they return a handle instead of host-faulting
+  // inside ansi_to_utf16/utf16_to_utf8 (the GTA SA-MP regression). Only a name
+  // running past 32K chars without NUL, or past the 4 GB edge, is rejected.
+  const u32 h_bogus = call_x86("kernel32.dll", "CreateEventA", {0u, 0u, 0u, 0xdeadbeefu});
+  check(h_bogus != 0u && ctx.running == 1,
+        "PE32 CreateEventA with bogus in-arena lpName creates an event instead of faulting");
+  const u32 h_low = call_x86("kernel32.dll", "CreateEventA", {0u, 0u, 0u, 0x00001000u});
+  check(h_low != 0u && ctx.running == 1,
+        "PE32 CreateEventA with low bogus guest lpName creates an event instead of faulting");
+  const u32 h_bogus_w = call_x86("kernel32.dll", "CreateEventW", {0u, 0u, 0u, 0xdeadbeefu});
+  check(h_bogus_w != 0u && ctx.running == 1,
+        "PE32 CreateEventW with bogus in-arena lpName creates an event instead of faulting");
+  if (h_bogus) close_h(reinterpret_cast<void*>(uintptr_t(h_bogus)));
+  if (h_low && h_low != h_bogus) close_h(reinterpret_cast<void*>(uintptr_t(h_low)));
+  if (h_bogus_w && h_bogus_w != h_bogus && h_bogus_w != h_low)
+    close_h(reinterpret_cast<void*>(uintptr_t(h_bogus_w)));
+
+  memset(ctx.mem.base + 0x21FFCu, 'A', 4);
+  const u32 h_aaaa = call_x86("kernel32.dll", "CreateEventA", {0u, 0u, 0u, 0x21FFCu});
+  const u32 h_aaaa_open = call_x86("kernel32.dll", "OpenEventA", {0x1F0003u, 0u, 0x21FFCu});
+  check(h_aaaa != 0u && h_aaaa_open == h_aaaa,
+        "PE32 CreateEventA reads the name as stored (AAAA round-trips via OpenEventA)");
+  if (h_aaaa_open) close_h(reinterpret_cast<void*>(uintptr_t(h_aaaa_open)));
+  else if (h_aaaa) close_h(reinterpret_cast<void*>(uintptr_t(h_aaaa)));
+
+  const u32 h_fwd_bogus = call_x86("api-ms-win-core-synch-l1-1-0.dll", "CreateEventA",
+                                   {0u, 0u, 0u, 0xdeadbeefu});
+  check(h_fwd_bogus != 0u && ctx.running == 1,
+        "forwarded api-ms CreateEventA with bogus guest lpName creates an event instead of faulting");
+  if (h_fwd_bogus) close_h(reinterpret_cast<void*>(uintptr_t(h_fwd_bogus)));
+  const u32 h_fwd = call_x86("api-ms-win-core-synch-l1-1-0.dll", "CreateEventA",
+                             {0u, 0u, 0u, name_a_va});
+  check(h_fwd != 0u, "forwarded api-ms CreateEventA translates mapped guest lpName");
+  if (h_fwd) close_h(reinterpret_cast<void*>(uintptr_t(h_fwd)));
+
+  x86_mem_free(&ctx);
+}
+
 static void test_steamclient64_synthesis() {
   char dir_tmpl[] = "/tmp/trt_steamclient64_XXXXXX";
   char* tmp_dir = mkdtemp(dir_tmpl);
@@ -4966,6 +5079,7 @@ int main(int argc, char** argv) {
   test_forwarded_ordinal_export(&be);
   test_unknown_handle_proc_and_ldr_logs(&be);
   test_system_parameters_info();
+  test_create_event_guest_name_translation();
 
   // LEGO Pirates regression: D3DXSaveSurfaceToFileInMemory + nvapi_QueryInterface
   {

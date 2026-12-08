@@ -64,10 +64,50 @@ static int sym_eq(const char* a, const char* b);
 static bool x86_kernel_module(const char* module);
 static bool x86_ansi_crt(const char* module);
 static bool x86_nt_span(x86_context* ctx, u32 address, u32 count);
+static bool x86_process_text(x86_context* ctx, u32 va, bool wide, bool environment);
 extern "C" int trt_toolhelp_module32_x86(u32 snapshot, void* entry, bool wide, bool first);
 static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
                                 const char* symbol, const uint32_t* args,
                                 int nargs);
+
+struct x86_sync_name_spec {
+    const char* symbol;
+    int name_arg;
+    uint32_t ptr_mask;
+    bool wide;
+};
+
+// Named-sync APIs share one table so both guest-pointer translation and
+// guest-string validation agree on which slots are pointers and which slot
+// carries the optional object name.
+static const x86_sync_name_spec* lookup_sync_name_spec(const char* module,
+                                                       const char* symbol) {
+    if (!symbol || !x86_kernel_module(module)) return nullptr;
+    static const x86_sync_name_spec k_specs[] = {
+        {"CreateEventA", 3, 0x9u, false},
+        {"CreateEventW", 3, 0x9u, true},
+        {"OpenEventA", 2, 0x4u, false},
+        {"OpenEventW", 2, 0x4u, true},
+        {"CreateMutexA", 2, 0x5u, false},
+        {"CreateMutexW", 2, 0x5u, true},
+        {"OpenMutexA", 2, 0x4u, false},
+        {"OpenMutexW", 2, 0x4u, true},
+        {"CreateSemaphoreA", 3, 0x9u, false},
+        {"CreateSemaphoreW", 3, 0x9u, true},
+        {"OpenSemaphoreA", 2, 0x4u, false},
+        {"OpenSemaphoreW", 2, 0x4u, true},
+        {"CreateEventExA", 1, 0x3u, false},
+        {"CreateEventExW", 1, 0x3u, true},
+        {"CreateSemaphoreExA", 3, 0x9u, false},
+        {"CreateSemaphoreExW", 3, 0x9u, true},
+        {"CreateWaitableTimerExA", 1, 0x3u, false},
+        {"CreateWaitableTimerExW", 1, 0x3u, true},
+    };
+    for (const auto& s : k_specs) {
+        if (sym_eq(symbol, s.symbol)) return &s;
+    }
+    return nullptr;
+}
 
 // Every bridge in the trap tables is declared TRT_STDCALL, which on clang/x64
 // is __attribute__((ms_abi)): arguments live in RCX/RDX/R8/R9 and the caller
@@ -114,6 +154,20 @@ static uint32_t x86_call_fn(x86_context* ctx, void* fn, const char* module,
                 reinterpret_cast<const float*>(ctx->mem.base + args[2]));
         }
         return 0;
+    }
+
+    // NOTE: this only rejects a name running past 32K chars without NUL (or
+    // past the 4 GB edge). It does NOT detect a bogus in-arena pointer:
+    // xg_ensure_reserved commits the whole 4 GB arena up front, so any
+    // in-arena VA reads as (empty) memory. The host-fault fix is the
+    // ptr_mask translation below, not this check.
+    if (const auto* sync = lookup_sync_name_spec(module, symbol)) {
+        if (sync->name_arg < nargs && args[sync->name_arg] &&
+            (!ctx->mem.base ||
+             !x86_process_text(ctx, args[sync->name_arg], sync->wide, false))) {
+            ctx->last_error = 87;  // ERROR_INVALID_PARAMETER
+            return 0;
+        }
     }
 
     // Widen every argument to 64 bits. On both Win64 and SysV x64 an integer
@@ -2628,6 +2682,7 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         sym_eq(symbol, "WaitForSingleObjectEx") || sym_eq(symbol, "GetExitCodeProcess")) {
         if (x86_kernel_module(module)) P(sym_eq(symbol, "GetExitCodeProcess") ? 0x2 : 0x0);
     }
+    if (const auto* sync = lookup_sync_name_spec(module, symbol)) P(sync->ptr_mask);
     if (mod_eq(module, "kernel32") || mod_eq(module, "kernelbase") ||
         mod_eq(module, "kernel32legacy")) {
         if (sym_eq(symbol, "CreateFileA") || sym_eq(symbol, "CreateFileW")) P(0x9);
@@ -2675,7 +2730,6 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (sym_eq(symbol, "RtlZeroMemory")) P(0x1);
         if (sym_eq(symbol, "RtlFillMemory")) P(0x1);
         if (sym_eq(symbol, "lstrlenA") || sym_eq(symbol, "lstrlenW")) P(0x1);
-        if (sym_eq(symbol, "CreateEventA") || sym_eq(symbol, "CreateEventW")) P(0x4);
         if (sym_eq(symbol, "WaitForMultipleObjects")) P(0x1);
     }
     if (mod_eq(module, "user32")) {
