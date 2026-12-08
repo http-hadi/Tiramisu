@@ -189,6 +189,7 @@ static const trt_named_fn k_nvapi_fns[] = {
     {"NvAPI_Initialize", (void*)&trt_NvAPI_Initialize},
     {"NvAPI_Unload", (void*)&trt_NvAPI_Unload},
     {"NvAPI_QueryInterface", (void*)&trt_NvAPI_QueryInterface},
+    {"nvapi_QueryInterface", (void*)&trt_NvAPI_QueryInterface},
 };
 
 static const trt_named_fn k_nvml_fns[] = {

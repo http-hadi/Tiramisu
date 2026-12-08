@@ -17,6 +17,7 @@
 #include "../src/trt/x86_cpu.h"
 #include "../src/trt/bridge_reg.h"
 #include "../src/trt/bridge_crypt32.h"
+#include "../src/trt/bridge_d3d9.h"
 #include "../src/trt/images.h"
 #include "../src/trt/input.h"
 
@@ -51,6 +52,7 @@ extern char trt_pe32_missing_import_marker;
 void trt_sync_reset_launch_stats(void);
 u32 TRT_STDCALL trt_GetLastError(void);
 void TRT_STDCALL trt_SetLastError(u32 error);
+int trt_bridge_register_nvapi(void);
 }
 
 static size_t g_pass = 0;
@@ -503,6 +505,8 @@ static void test_abi_and_pe32_crt() {
         "setprecision sret+_J cdecl ABI");
   check(trt_abi_arg_count("d3dx9_42.dll", "D3DXMatrixTranslation") >= 0,
         "d3dx9_42 D3DXMatrixTranslation ABI");
+  check(trt_abi_arg_count("d3dx9_41.dll", "D3DXSaveSurfaceToFileInMemory") == 5,
+        "d3dx9_41 D3DXSaveSurfaceToFileInMemory ABI");
   check(trt_abi_arg_count("mss32.dll", "_AIL_sample_buffer_info@20") == 5 &&
             x86_is_cdecl("mss32.dll", "_AIL_sample_buffer_info@20") == 0,
         "mss32 @20 stdcall ABI");
@@ -676,6 +680,8 @@ static void test_game_api_resolutions() {
       {"d3dx9_42.dll", "D3DXVec3TransformCoord"},
       {"d3dx9_42.dll", "D3DXCreateMatrixStack"},
       {"d3dx9_41.dll", "D3DXMatrixPerspectiveRH"},
+      {"d3dx9_41.dll", "D3DXSaveSurfaceToFileInMemory"},
+      {"nvapi.dll", "nvapi_QueryInterface"},
       {"gdiplus.dll", "GdipCreateBitmapFromStream"},
       {"gdiplus.dll", "GdipCreateBitmapFromFile"},
       {"gdiplus.dll", "GdipCreateBitmapFromHBITMAP"},
@@ -4817,6 +4823,7 @@ int main(int argc, char** argv) {
   trt_bridge_boot(&be);
   trt_bridge_register_kernel32();
   trt_bridge_register_user32();
+  trt_bridge_register_nvapi();
 
   test_pe32_launcher(soak_seconds);
   if (soak_seconds) {
@@ -4852,6 +4859,102 @@ int main(int argc, char** argv) {
   test_forwarded_ordinal_export(&be);
   test_unknown_handle_proc_and_ldr_logs(&be);
   test_system_parameters_info();
+
+  // LEGO Pirates regression: D3DXSaveSurfaceToFileInMemory + nvapi_QueryInterface
+  {
+    using SaveSurf_t = i32(TRT_GUEST_ABI*)(void**, u32, void*, const void*, const void*);
+    auto save_surf = resolve_fn<SaveSurf_t>("d3dx9_41.dll", "D3DXSaveSurfaceToFileInMemory");
+    auto nvapi_qi = resolve_fn<void*(TRT_GUEST_ABI*)(u32)>("nvapi.dll", "nvapi_QueryInterface");
+    check(save_surf != nullptr && nvapi_qi != nullptr && nvapi_qi(0x0150e828u) == nullptr,
+          "d3dx9_41 D3DXSaveSurfaceToFileInMemory and lowercase nvapi_QueryInterface resolve");
+    if (save_surf) {
+      void* sentinel = reinterpret_cast<void*>(uintptr_t(0x1234));
+      void* buf = sentinel;
+      check(save_surf(&buf, 0u, nullptr, nullptr, nullptr) == (i32)0x80070057u &&
+                buf == nullptr,
+            "D3DXSaveSurfaceToFileInMemory null surface -> E_INVALIDARG");
+      check(save_surf(nullptr, 0u, sentinel, nullptr, nullptr) == (i32)0x80070057u,
+            "D3DXSaveSurfaceToFileInMemory null ppDestBuf -> E_INVALIDARG");
+
+      const d3d9_hooks prev_hooks = *trt_d3d9_hooks_get();
+      d3d9_hooks tmp_hooks{};
+      tmp_hooks.present = [](void*) {};
+      trt_d3d9_set_hooks(&tmp_hooks);
+
+      auto d3d_create = resolve_fn<void*(TRT_GUEST_ABI*)(u32)>("d3d9.dll", "Direct3DCreate9");
+      void* d3d = d3d_create ? d3d_create(32u) : nullptr;
+      void* dev = nullptr;
+      u32 pp[16] = {64, 64, 21, 1};
+      if (d3d) {
+        using CreateDev_t = i32(TRT_GUEST_ABI*)(void*, u32, u32, void*, u32, void*, void**);
+        auto create_dev = reinterpret_cast<CreateDev_t>((*(void***)d3d)[16]);
+        create_dev(d3d, 0u, 1u, nullptr, 0x40u, pp, &dev);
+      }
+      void* surf = nullptr;
+      if (dev) {
+        using CreateOff_t = i32(TRT_GUEST_ABI*)(void*, u32, u32, u32, u32, void**, void*);
+        auto create_off = reinterpret_cast<CreateOff_t>((*(void***)dev)[36]);
+        create_off(dev, 2u, 2u, 21u /*D3DFMT_A8R8G8B8*/, 3u, &surf, nullptr);
+      }
+      check(surf != nullptr, "bridge OffscreenPlainSurface constructed for D3DXSaveSurfaceToFileInMemory");
+      if (surf) {
+        using LockSurf_t = i32(TRT_GUEST_ABI*)(void*, void*, const void*, u32);
+        using UnlockSurf_t = i32(TRT_GUEST_ABI*)(void*);
+        struct { i32 pitch; i32 pad; void* bits; } lr{};
+        auto lock_s = reinterpret_cast<LockSurf_t>((*(void***)surf)[13]);
+        auto unlock_s = reinterpret_cast<UnlockSurf_t>((*(void***)surf)[14]);
+        if (lock_s(surf, &lr, nullptr, 0u) == 0 && lr.bits) {
+          auto* row0 = reinterpret_cast<u32*>(lr.bits);
+          auto* row1 = reinterpret_cast<u32*>(reinterpret_cast<u8*>(lr.bits) + lr.pitch);
+          row0[0] = 0xFFFF0000u; row0[1] = 0xFF00FF00u;
+          row1[0] = 0xFF0000FFu; row1[1] = 0xFFFFFFFFu;
+          unlock_s(surf);
+        }
+
+        buf = nullptr;
+        const i32 bmp_hr = save_surf(&buf, 0u /*BMP*/, surf, nullptr, nullptr);
+        bool bmp_ok = (bmp_hr == 0 && buf != nullptr);
+        if (bmp_ok) {
+          void** bvt = *(void***)buf;
+          auto get_ptr = reinterpret_cast<void*(TRT_GUEST_ABI*)(void*)>(bvt[3]);
+          auto get_sz = reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>(bvt[4]);
+          auto rel_buf = reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>(bvt[2]);
+          const u32 sz = get_sz(buf);
+          const u8* px = reinterpret_cast<const u8*>(get_ptr(buf));
+          u32 first_bmp_px = 0;
+          if (sz >= 70u && px) memcpy(&first_bmp_px, px + 54u, 4);
+          bmp_ok = (sz == 70u && px && px[0] == 'B' && px[1] == 'M' &&
+                    first_bmp_px == 0xFF0000FFu && rel_buf(buf) == 0u);
+        }
+        check(bmp_ok, "D3DXSaveSurfaceToFileInMemory encodes 2x2 A8R8G8B8 to valid 70-byte BMP");
+
+        buf = nullptr;
+        const i32 dds_hr = save_surf(&buf, 4u /*DDS*/, surf, nullptr, nullptr);
+        bool dds_ok = (dds_hr == 0 && buf != nullptr);
+        if (dds_ok) {
+          void** bvt = *(void***)buf;
+          auto get_ptr = reinterpret_cast<void*(TRT_GUEST_ABI*)(void*)>(bvt[3]);
+          auto get_sz = reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>(bvt[4]);
+          auto rel_buf = reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>(bvt[2]);
+          const u32 sz = get_sz(buf);
+          const u8* px = reinterpret_cast<const u8*>(get_ptr(buf));
+          dds_ok = (sz == 144u && px && memcmp(px, "DDS ", 4) == 0 && rel_buf(buf) == 0u);
+        }
+        check(dds_ok, "D3DXSaveSurfaceToFileInMemory encodes 2x2 A8R8G8B8 to valid 144-byte DDS");
+
+        buf = sentinel;
+        check(save_surf(&buf, 3u /*PNG*/, surf, nullptr, nullptr) == (i32)0x80004001u &&
+                  buf == nullptr,
+              "D3DXSaveSurfaceToFileInMemory unsupported PNG format -> E_NOTIMPL");
+
+        auto rel_obj = reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>((*(void***)surf)[2]);
+        rel_obj(surf);
+      }
+      if (dev) reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>((*(void***)dev)[2])(dev);
+      if (d3d) reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>((*(void***)d3d)[2])(d3d);
+      trt_d3d9_set_hooks(&prev_hooks);
+    }
+  }
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

@@ -15,6 +15,7 @@
 #include "trt.h"
 #include "thunk.h"
 
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,126 @@
 namespace {
 
 constexpr int E_NOTIMPL_DX = (int)0x80004001;
+constexpr i32 E_INVALIDARG_DX = (i32)0x80070057u;
+constexpr i32 E_OUTOFMEMORY_DX = (i32)0x8007000Eu;
+constexpr i32 E_FAIL_DX = (i32)0x80004005u;
+
+enum d3dx_image_fileformat : u32 {
+  D3DXIFF_BMP_ = 0,
+  D3DXIFF_JPG_ = 1,
+  D3DXIFF_TGA_ = 2,
+  D3DXIFF_PNG_ = 3,
+  D3DXIFF_DDS_ = 4,
+  D3DXIFF_PPM_ = 5,
+  D3DXIFF_DIB_ = 6,
+  D3DXIFF_HDR_ = 7,
+  D3DXIFF_PFM_ = 8,
+};
+
+void write_le16(u8* p, u16 v) {
+  p[0] = (u8)(v & 0xFFu);
+  p[1] = (u8)((v >> 8) & 0xFFu);
+}
+
+void write_le32(u8* p, u32 v) {
+  p[0] = (u8)(v & 0xFFu);
+  p[1] = (u8)((v >> 8) & 0xFFu);
+  p[2] = (u8)((v >> 16) & 0xFFu);
+  p[3] = (u8)((v >> 24) & 0xFFu);
+}
+
+u32 d3dfmt_bpp(u32 fmt) {
+  switch (fmt) {
+    case 50: return 1;  // D3DFMT_L8
+    case 23:            // D3DFMT_R5G6B5
+    case 24:            // D3DFMT_X1R5G5B5
+    case 25:            // D3DFMT_A1R5G5B5
+    case 26:            // D3DFMT_A4R4G4B4
+      return 2;
+    case 20: return 3;  // D3DFMT_R8G8B8
+    case 21:            // D3DFMT_A8R8G8B8
+    case 22:            // D3DFMT_X8R8G8B8
+    case 32:            // D3DFMT_A8B8G8R8
+    case 33:            // D3DFMT_X8B8G8R8
+      return 4;
+    default: return 0;
+  }
+}
+
+void row_to_bgra(u32 fmt, const u8* src, u32 count, u8* dst) {
+  if (fmt == 21u) {  // D3DFMT_A8R8G8B8 (already B,G,R,A in memory)
+    memcpy(dst, src, (size_t)count * 4u);
+    return;
+  }
+  for (u32 x = 0; x < count; ++x) {
+    u8* d = dst + (size_t)x * 4u;
+    switch (fmt) {
+      case 22u: {  // D3DFMT_X8R8G8B8
+        const u8* s = src + (size_t)x * 4u;
+        d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 0xFFu;
+        break;
+      }
+      case 20u: {  // D3DFMT_R8G8B8
+        const u8* s = src + (size_t)x * 3u;
+        d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 0xFFu;
+        break;
+      }
+      case 32u: {  // D3DFMT_A8B8G8R8
+        const u8* s = src + (size_t)x * 4u;
+        d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = s[3];
+        break;
+      }
+      case 33u: {  // D3DFMT_X8B8G8R8
+        const u8* s = src + (size_t)x * 4u;
+        d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 0xFFu;
+        break;
+      }
+      case 23u: {  // D3DFMT_R5G6B5
+        u16 v;
+        memcpy(&v, src + (size_t)x * 2u, 2);
+        const u8 r = (u8)((v >> 11) & 0x1Fu);
+        const u8 g = (u8)((v >> 5) & 0x3Fu);
+        const u8 b = (u8)(v & 0x1Fu);
+        d[0] = (u8)((b << 3) | (b >> 2));
+        d[1] = (u8)((g << 2) | (g >> 4));
+        d[2] = (u8)((r << 3) | (r >> 2));
+        d[3] = 0xFFu;
+        break;
+      }
+      case 24u:    // D3DFMT_X1R5G5B5
+      case 25u: {  // D3DFMT_A1R5G5B5
+        u16 v;
+        memcpy(&v, src + (size_t)x * 2u, 2);
+        const u8 r = (u8)((v >> 10) & 0x1Fu);
+        const u8 g = (u8)((v >> 5) & 0x1Fu);
+        const u8 b = (u8)(v & 0x1Fu);
+        d[0] = (u8)((b << 3) | (b >> 2));
+        d[1] = (u8)((g << 3) | (g >> 2));
+        d[2] = (u8)((r << 3) | (r >> 2));
+        d[3] = (fmt == 25u && !(v & 0x8000u)) ? 0x00u : 0xFFu;
+        break;
+      }
+      case 26u: {  // D3DFMT_A4R4G4B4
+        u16 v;
+        memcpy(&v, src + (size_t)x * 2u, 2);
+        const u8 a = (u8)((v >> 12) & 0xFu);
+        const u8 r = (u8)((v >> 8) & 0xFu);
+        const u8 g = (u8)((v >> 4) & 0xFu);
+        const u8 b = (u8)(v & 0xFu);
+        d[0] = (u8)((b << 4) | b);
+        d[1] = (u8)((g << 4) | g);
+        d[2] = (u8)((r << 4) | r);
+        d[3] = (u8)((a << 4) | a);
+        break;
+      }
+      case 50u: {  // D3DFMT_L8
+        const u8 l = src[x];
+        d[0] = l; d[1] = l; d[2] = l; d[3] = 0xFFu;
+        break;
+      }
+    }
+  }
+}
 
 void log_line(const char* s) { trt_core_log(s); }
 
@@ -1144,6 +1265,206 @@ i32 TRT_GUEST_ABI dx_DisassembleShader(const void*, i32, const char*,
   return (i32)0x80004005;  // E_FAIL: no shader disassembler on the console
 }
 
+// D3DXSaveSurfaceToFileInMemory(ppDestBuf, DestFormat, pSrcSurface,
+//                               pSrcPalette, pSrcRect)
+// pSrcPalette is only meaningful for palettized formats; accepted and ignored
+// for the uncompressed pixel formats handled below.
+i32 TRT_GUEST_ABI dx_SaveSurfaceToFileInMemory(void** ppDestBuf, u32 DestFormat,
+                                               void* pSrcSurface,
+                                               const void* pSrcPalette,
+                                               const void* pSrcRect) {
+  (void)pSrcPalette;
+  if (!ppDestBuf) return E_INVALIDARG_DX;
+  *ppDestBuf = nullptr;
+  if (!pSrcSurface) return E_INVALIDARG_DX;
+
+  if (DestFormat != D3DXIFF_BMP_ && DestFormat != D3DXIFF_TGA_ &&
+      DestFormat != D3DXIFF_DDS_ && DestFormat != D3DXIFF_PPM_) {
+    static std::atomic<char> logged_fmt{0};
+    if (!logged_fmt.exchange(1)) {
+      char line[96];
+      snprintf(line, sizeof(line),
+               "d3dx9: D3DXSaveSurfaceToFileInMemory format %u -> E_NOTIMPL",
+               DestFormat);
+      log_line(line);
+    }
+    return E_NOTIMPL_DX;
+  }
+
+  // IDirect3DSurface9 vtable (bridge_d3d9.cpp): GetDesc=12, LockRect=13, UnlockRect=14
+  void** vt = *(void***)pSrcSurface;
+  if (!vt || !vt[12] || !vt[13] || !vt[14]) return E_INVALIDARG_DX;
+  auto get_desc = reinterpret_cast<i32(TRT_GUEST_ABI*)(void*, void*)>(vt[12]);
+  auto lock_rect =
+      reinterpret_cast<i32(TRT_GUEST_ABI*)(void*, void*, const void*, u32)>(
+          vt[13]);
+  auto unlock_rect = reinterpret_cast<i32(TRT_GUEST_ABI*)(void*)>(vt[14]);
+
+  u32 desc[8] = {};
+  const i32 dhr = get_desc(pSrcSurface, desc);
+  if (dhr != 0) return dhr;
+  const u32 fmt = desc[0];
+  const u32 surf_w = desc[6];
+  const u32 surf_h = desc[7];
+  if (!surf_w || !surf_h || surf_w > 32768u || surf_h > 32768u)
+    return E_INVALIDARG_DX;
+
+  const u32 bpp = d3dfmt_bpp(fmt);
+  if (!bpp) {
+    static std::atomic<char> logged_px{0};
+    if (!logged_px.exchange(1)) {
+      char line[96];
+      snprintf(line, sizeof(line),
+               "d3dx9: D3DXSaveSurfaceToFileInMemory D3DFMT %u -> E_NOTIMPL",
+               fmt);
+      log_line(line);
+    }
+    return E_NOTIMPL_DX;
+  }
+
+  i32 rx0 = 0, ry0 = 0, rx1 = (i32)surf_w, ry1 = (i32)surf_h;
+  if (pSrcRect) {
+    const i32* r = (const i32*)pSrcRect;
+    rx0 = r[0] < 0 ? 0 : r[0];
+    ry0 = r[1] < 0 ? 0 : r[1];
+    rx1 = r[2] > (i32)surf_w ? (i32)surf_w : r[2];
+    ry1 = r[3] > (i32)surf_h ? (i32)surf_h : r[3];
+    if (rx0 >= rx1 || ry0 >= ry1) return E_INVALIDARG_DX;
+  }
+  const u32 w = (u32)(rx1 - rx0);
+  const u32 h = (u32)(ry1 - ry0);
+  if (DestFormat == D3DXIFF_TGA_ && (w > 0xFFFFu || h > 0xFFFFu))
+    return E_NOTIMPL_DX;
+
+  struct d3d9_locked_rect {
+    i32 pitch;
+    i32 pad;
+    void* pBits;
+  };
+  d3d9_locked_rect lr{};
+  const i32 lhr =
+      lock_rect(pSrcSurface, &lr, nullptr, 0x10u /*D3DLOCK_READONLY*/);
+  if (lhr != 0) return lhr;
+  if (!lr.pBits || lr.pitch <= 0 || (u64)lr.pitch < (u64)rx1 * bpp) {
+    unlock_rect(pSrcSurface);
+    return E_FAIL_DX;
+  }
+
+  char ppm_hdr[48];
+  u32 hdr_len = 0;
+  u64 pixel_bytes = 0;
+  if (DestFormat == D3DXIFF_BMP_) {
+    hdr_len = 54u;
+    pixel_bytes = (u64)w * 4u * h;
+  } else if (DestFormat == D3DXIFF_DDS_) {
+    hdr_len = 128u;
+    pixel_bytes = (u64)w * 4u * h;
+  } else if (DestFormat == D3DXIFF_TGA_) {
+    hdr_len = 18u;
+    pixel_bytes = (u64)w * 4u * h;
+  } else {
+    const int n = snprintf(ppm_hdr, sizeof(ppm_hdr), "P6\n%u %u\n255\n", w, h);
+    if (n <= 0 || (size_t)n >= sizeof(ppm_hdr)) {
+      unlock_rect(pSrcSurface);
+      return E_FAIL_DX;
+    }
+    hdr_len = (u32)n;
+    pixel_bytes = (u64)w * 3u * h;
+  }
+
+  const u64 total_u64 = (u64)hdr_len + pixel_bytes;
+  if (total_u64 > 0x7FFFFFFFull) {
+    unlock_rect(pSrcSurface);
+    return E_OUTOFMEMORY_DX;
+  }
+  const u32 total = (u32)total_u64;
+
+  dxbuf* b = (dxbuf*)malloc(sizeof(dxbuf) + total);
+  if (!b) {
+    unlock_rect(pSrcSurface);
+    return E_OUTOFMEMORY_DX;
+  }
+  b->vtbl = g_dxbuf_vtbl;
+  b->ref = 1;
+  b->bytes = total;
+  u8* out = (u8*)(b + 1);
+  memset(out, 0, hdr_len);
+
+  if (DestFormat == D3DXIFF_BMP_) {
+    // BITMAPFILEHEADER (14 bytes) + BITMAPINFOHEADER (40 bytes), 32-bit BGRA
+    out[0] = 'B';
+    out[1] = 'M';
+    write_le32(out + 2, total);
+    write_le32(out + 10, 54u);
+    write_le32(out + 14, 40u);
+    write_le32(out + 18, w);
+    write_le32(out + 22, h);  // positive = bottom-up
+    write_le16(out + 26, 1u);
+    write_le16(out + 28, 32u);
+    write_le32(out + 34, (u32)pixel_bytes);
+  } else if (DestFormat == D3DXIFF_DDS_) {
+    // "DDS " + 124-byte DDS_HEADER (uncompressed A8R8G8B8)
+    memcpy(out, "DDS ", 4);
+    write_le32(out + 4, 124u);
+    write_le32(out + 8, 0x0000100Fu);  // CAPS|HEIGHT|WIDTH|PITCH|PIXELFORMAT
+    write_le32(out + 12, h);
+    write_le32(out + 16, w);
+    write_le32(out + 20, w * 4u);
+    write_le32(out + 76, 32u);          // ddspf.dwSize
+    write_le32(out + 80, 0x00000041u);  // DDPF_RGB | DDPF_ALPHAPIXELS
+    write_le32(out + 88, 32u);
+    write_le32(out + 92, 0x00FF0000u);
+    write_le32(out + 96, 0x0000FF00u);
+    write_le32(out + 100, 0x000000FFu);
+    write_le32(out + 104, 0xFF000000u);
+    write_le32(out + 108, 0x00001000u);  // DDSCAPS_TEXTURE
+  } else if (DestFormat == D3DXIFF_TGA_) {
+    out[2] = 2u;  // uncompressed true-color
+    write_le16(out + 12, (u16)w);
+    write_le16(out + 14, (u16)h);
+    out[16] = 32u;
+    out[17] = 0x28u;  // top-left origin, 8 alpha bits
+  } else {
+    memcpy(out, ppm_hdr, hdr_len);
+  }
+
+  const u8* bits = (const u8*)lr.pBits;
+  u8* px_out = out + hdr_len;
+  if (DestFormat == D3DXIFF_PPM_) {
+    u8* scratch = (u8*)malloc((size_t)w * 4u);
+    if (!scratch) {
+      free(b);
+      unlock_rect(pSrcSurface);
+      return E_OUTOFMEMORY_DX;
+    }
+    for (u32 y = 0; y < h; ++y) {
+      const u8* src_row =
+          bits + (size_t)(ry0 + (i32)y) * (size_t)lr.pitch + (size_t)rx0 * bpp;
+      row_to_bgra(fmt, src_row, w, scratch);
+      u8* dst_row = px_out + (size_t)y * w * 3u;
+      for (u32 x = 0; x < w; ++x) {
+        dst_row[x * 3u + 0u] = scratch[x * 4u + 2u];
+        dst_row[x * 3u + 1u] = scratch[x * 4u + 1u];
+        dst_row[x * 3u + 2u] = scratch[x * 4u + 0u];
+      }
+    }
+    free(scratch);
+  } else {
+    const bool bottom_up = (DestFormat == D3DXIFF_BMP_);
+    for (u32 y = 0; y < h; ++y) {
+      const i32 sy = bottom_up ? (ry1 - 1 - (i32)y) : (ry0 + (i32)y);
+      const u8* src_row =
+          bits + (size_t)sy * (size_t)lr.pitch + (size_t)rx0 * bpp;
+      u8* dst_row = px_out + (size_t)y * w * 4u;
+      row_to_bgra(fmt, src_row, w, dst_row);
+    }
+  }
+
+  unlock_rect(pSrcSurface);
+  *ppDestBuf = b;
+  return 0;
+}
+
 int trt_bridge_register_d3dx9(void) {
   static const trt_named_fn k_fns[] = {
       {"D3DXMatrixIdentity", (void*)&dx_MatrixIdentity},
@@ -1206,6 +1527,7 @@ int trt_bridge_register_d3dx9(void) {
       {"D3DXLoadSurfaceFromSurface", (void*)&dx9_stub_e_notimpl},
       {"D3DXSaveTextureToFileA", (void*)&dx9_stub_e_notimpl},
       {"D3DXSaveSurfaceToFileA", (void*)&dx9_stub_e_notimpl},
+      {"D3DXSaveSurfaceToFileInMemory", (void*)&dx_SaveSurfaceToFileInMemory},
       {"D3DXGetShaderConstantTable", (void*)&dx9_stub_e_notimpl},
       {"D3DXCreateFontW", (void*)&dx9_stub_e_notimpl},
       {"D3DXCreateFontA", (void*)&dx9_stub_e_notimpl},
