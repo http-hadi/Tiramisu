@@ -409,6 +409,19 @@ i32 TRT_GUEST_ABI crt_atexit(void* fn) {
   return 0;
 }
 
+// _onexit registers a function to run at exit and returns the function on
+// success (NULL when the table is full). The real CRT implements atexit()
+// in terms of _onexit(), so both share the one g_atexit table and run LIFO
+// from run_atexit()/crt__cexit().
+void* TRT_GUEST_ABI crt__onexit(void* fn) {
+  if (!fn) return nullptr;
+  file_lock();
+  if (g_atexit_n >= k_max_atexit) { file_unlock(); return nullptr; }
+  g_atexit[g_atexit_n++] = (pfn_initterm_cb)fn;
+  file_unlock();
+  return fn;
+}
+
 void TRT_GUEST_ABI crt__cexit(void) { run_atexit(); }
 
 void TRT_GUEST_ABI crt_exit(i32 code) {
@@ -3186,6 +3199,9 @@ static void* TRT_GUEST_ABI crt_set_unexpected_handler(void* h) {
   return prev;
 }
 
+// Forward: defined below the registration tables (after k_vc10_fns).
+static int TRT_GUEST_ABI crt__purecall(void);
+
 extern "C" int trt_bridge_register_msvcrt(void) {
   trt_set_ucrt_open_osfhandle((void*)&trt_ucrt_open_osfhandle);
   trt_module_register("msvcrt.dll", TRT_ROUTE_BUILTIN, k_msvcrt_fns,
@@ -3257,6 +3273,15 @@ extern "C" int trt_bridge_register_msvcrt(void) {
       {"_wassert", (void*)&crt__wassert},
       {"__clean_type_info_names_internal", (void*)&crt_noop_ptr},
       {"__crt_debugger_hook", (void*)&crt_debugger_hook},
+      // Slay the Spire jvm.dll imports (telemetry guest_fault jvm.dll+0x27b1da):
+      // the last 6 of its 48 MSVCR100 static imports; the other 42 were
+      // already covered by the Wine-port CRT core.
+      {"memcpy", (void*)&crt_memcpy},
+      {"memset", (void*)&crt_memset},
+      {"sprintf", (void*)&crt_sprintf},
+      {"_beginthreadex", (void*)&crt__beginthreadex},
+      {"_onexit", (void*)&crt__onexit},
+      {"_purecall", (void*)&crt__purecall},
   };
   trt_module_register("msvcr100.dll", TRT_ROUTE_BUILTIN, k_vc10_fns,
                       (int)(sizeof(k_vc10_fns) / sizeof(k_vc10_fns[0])));

@@ -5304,6 +5304,140 @@ static void test_mss64_miles_exports() {
   }
 }
 
+static std::atomic<int> g_jvm_thread_ran{0};
+static u32 TRT_GUEST_ABI jvm_thread_fn(void* arg) {
+  (void)arg;
+  g_jvm_thread_ran.store(1);
+  return 0;
+}
+static int g_jvm_onexit_ran = 0;
+static void TRT_GUEST_ABI jvm_onexit_fn() { g_jvm_onexit_ran = 1; }
+
+static void test_vc10_jvm_gap() {
+  // Slay the Spire jvm.dll statically imports these 48 MSVCR100.dll functions
+  // (telemetry guest_fault 0xc0000005 jvm.dll+0x27b1da, app 0.2.27.0). All 48
+  // must resolve; the last 6 were the remaining gap.
+  static const char* const k_jvm_msvcr100_imports[] = {
+      "_chmod",
+      "__clean_type_info_names_internal",
+      "?_type_info_dtor_internal_method@type_info@@QEAAXXZ",
+      "?terminate@@YAXXZ",
+      "__crt_debugger_hook",
+      "__CppXcptFilter",
+      "_amsg_exit",
+      "_encoded_null",
+      "_initterm_e",
+      "_timezone",
+      "_initterm",
+      "_malloc_crt",
+      "_vsnprintf",
+      "_onexit",
+      "_lock",
+      "__dllonexit",
+      "_unlock",
+      "strtoul",
+      "_wassert",
+      "frexp",
+      "fmodf",
+      "ceil",
+      "_finite",
+      "_beginthreadex",
+      "_fstat64",
+      "_get_osfhandle",
+      "_lseeki64",
+      "_fdopen",
+      "fprintf",
+      "fgetc",
+      "_fileno",
+      "_setmode",
+      "strchr",
+      "strstr",
+      "strncmp",
+      "strrchr",
+      "memcpy",
+      "sprintf",
+      "strncat",
+      "strncpy",
+      "_purecall",
+      "__C_specific_handler",
+      "_strnicmp",
+      "_environ",
+      "log10f",
+      "??3@YAXPEAX@Z",
+      "memset",
+      "isalnum",
+  };
+  const char* crt = "MSVCR100.dll";
+  for (const char* sym : k_jvm_msvcr100_imports) {
+    char lbl[128];
+    snprintf(lbl, sizeof(lbl), "resolve MSVCR100.dll!%s", sym);
+    check(trt_resolve_module(nullptr, crt, sym, 0) != nullptr, lbl);
+  }
+  static const char* const k_jvm_new6[] = {"memcpy", "memset", "sprintf",
+                                           "_beginthreadex", "_onexit", "_purecall"};
+  for (const char* sym : k_jvm_new6) {
+    int cls = -1;
+    char lbl[128];
+    snprintf(lbl, sizeof(lbl), "MSVCR100.dll!%s classified REAL", sym);
+    check(trt_symbol_class(crt, sym, &cls) == 1 && cls == TRT_IMPL_REAL, lbl);
+  }
+
+  // memcpy / memset / sprintf do real work.
+  char buf[32] = {};
+  char out[32] = {};
+  auto copy = resolve_fn<void*(TRT_GUEST_ABI*)(void*, const void*, u64)>(crt, "memcpy");
+  auto set = resolve_fn<void*(TRT_GUEST_ABI*)(void*, i32, u64)>(crt, "memset");
+  auto print = resolve_fn<i32(TRT_GUEST_ABI*)(char*, const char*, ...)>(crt, "sprintf");
+  check(copy && set && print, "VC10 memcpy/memset/sprintf resolve");
+  if (copy && set && print) {
+    check(copy(buf, "abc", 4) == buf && memcmp(buf, "abc", 4) == 0,
+          "VC10 memcpy copies bytes");
+    check(set(buf, 'x', 3) == buf && buf[0] == 'x' && buf[2] == 'x' && buf[3] == 0,
+          "VC10 memset fills bytes");
+    check(print(out, "%d-%s", 42, "jvm") == 6 && strcmp(out, "42-jvm") == 0,
+          "VC10 sprintf formats");
+  }
+
+  // _beginthreadex starts a real thread (bridge CreateThread, same shape the
+  // engine tests use) and _purecall resolves and returns.
+  using BeginThreadExFn = u64(TRT_GUEST_ABI*)(void*, u32, void*, void*, u32, u32*);
+  auto begin_ex = resolve_fn<BeginThreadExFn>(crt, "_beginthreadex");
+  check(begin_ex != nullptr, "VC10 _beginthreadex resolves");
+  if (begin_ex) {
+    g_jvm_thread_ran.store(0);
+    u32 tid = 0;
+    u64 h = begin_ex(nullptr, 0, (void*)&jvm_thread_fn, nullptr, 0, &tid);
+    check(h != 0 && tid != 0, "VC10 _beginthreadex starts a real thread");
+    bool ran = false;
+    for (int i = 0; i < 200 && !ran; ++i) {
+      if (g_jvm_thread_ran.load() == 1) ran = true;
+      else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(ran, "VC10 _beginthreadex thread runs to completion");
+    auto close_h = resolve_fn<i32(TRT_STDCALL*)(void*)>("kernel32.dll", "CloseHandle");
+    if (close_h && h) check(close_h((void*)h) != 0, "VC10 thread handle closes");
+  }
+  auto pure = resolve_fn<i32(TRT_GUEST_ABI*)()>(crt, "_purecall");
+  check(pure && pure() == 0, "VC10 _purecall resolves and returns");
+
+  // _onexit registers and the handler runs at _cexit. No other test in this
+  // binary registers atexit handlers, so firing the table here is safe.
+  using OnexitFn = void*(TRT_GUEST_ABI*)(void*);
+  auto onexit = resolve_fn<OnexitFn>(crt, "_onexit");
+  check(onexit != nullptr, "VC10 _onexit resolves");
+  if (onexit) {
+    g_jvm_onexit_ran = 0;
+    check(onexit((void*)&jvm_onexit_fn) == (void*)&jvm_onexit_fn,
+          "VC10 _onexit registers and returns the function");
+    auto cexit = resolve_fn<void(TRT_GUEST_ABI*)()>("msvcrt.dll", "_cexit");
+    check(cexit != nullptr, "msvcrt _cexit resolves");
+    if (cexit) {
+      cexit();
+      check(g_jvm_onexit_ran == 1, "VC10 _onexit handler runs at _cexit");
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -5461,6 +5595,7 @@ int main(int argc, char** argv) {
 
   test_steamclient64_synthesis();
   test_mss64_miles_exports();
+  test_vc10_jvm_gap();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
