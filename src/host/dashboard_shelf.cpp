@@ -10,7 +10,6 @@
 #include <thread>
 
 namespace longan {
-
 void dashboard_shelf::refresh_usb() {
   const uint64_t current = usb_storage::volume_revision();
   if (current == volume_revision_) return;
@@ -99,6 +98,37 @@ void dashboard_shelf::refresh_badge(const std::string& state_dir, const game_ent
   }
 }
 
+void dashboard_shelf::publish_verdict(const launch_verdict& verdict) {
+  ui_set_launch_verdict(verdict.state, host_u82ws(launch_verdict_line(verdict)));
+}
+
+// The badge is warn-only and must cost one small file read per selection, not
+// one per frame: the stored verdict in <game_dir>/.tiramisu/profile.json is
+// read only when the selected game changes. `force` republishes the cached
+// verdict after the UI rebuilt or reordered the shelf.
+void dashboard_shelf::refresh_verdict(const std::vector<game_entry>& games,
+                                      int selected, bool force,
+                                      uint64_t now_ms) {
+  const bool has_game =
+      selected >= 0 && selected < static_cast<int>(games.size());
+  const std::string dir = has_game ? games[selected].dir : std::string();
+
+  if (dir != verdict_dir_) {
+    verdict_dir_ = dir;
+    verdict_ = {};
+    if (!dir.empty()) launch_verdict_read(dir, &verdict_);
+    publish_verdict(verdict_);
+  } else if (force) {
+    publish_verdict(verdict_);
+  }
+
+  // No on-selection compute: synthesizing + provisioning on a worker thread
+  // races the launch path's own provision (no lock on the bridge tables),
+  // so a game with no stored verdict honestly stays Unknown until it is
+  // launched once. The stored verdict is the badge's whole input.
+  (void)now_ms;
+}
+
 void dashboard_shelf::update(const std::vector<game_entry>& games, uint64_t games_revision,
                              int selected, const std::string& state_dir, bool show_inspector,
                              bool badge_dirty, uint64_t now_ms) {
@@ -125,6 +155,7 @@ void dashboard_shelf::update(const std::vector<game_entry>& games, uint64_t game
     ui_set_game_selection(selected);
   }
   selected_ = selected;
+  refresh_verdict(games, selected, games_changed || selection_changed, now_ms);
 
   if (show_inspector && selected >= 0 && selected < static_cast<int>(games.size())) {
     refresh_badge(state_dir, games[selected], now_ms,

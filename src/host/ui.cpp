@@ -13,6 +13,7 @@
 #include "boot_anim.h"
 #include "cover_art.h"
 #include "launch_failure.h"
+#include "launch_verdict.h"
 #include "settings.h"
 #include "steam_client.h"
 #include "telemetry.h"
@@ -297,6 +298,12 @@ struct launch_failure_card_state {
   bool host_fault = false;
 };
 launch_failure_card_state g_launch_card;
+
+// Pre-launch verdict badge for the selected game (see launch_verdict.h). The
+// shelf presenter reads it once per selection and pushes the finished
+// line here, so no frame ever touches profile.json.
+launch_verdict_state g_verdict_state = launch_verdict_state::unknown;
+std::wstring g_verdict_line;
 
 // Crash report viewer opened by the card's View log button.
 struct crash_log_state {
@@ -1436,6 +1443,52 @@ void draw_shared_art() {
   if (bmp)
     draw_clipped_cover(bmp, r.left, r.top, r.right - r.left, r.bottom - r.top, sc(22), 1 - u * u);
 }
+// The will-it-boot badge: one glass pill in the shelf's own language (the same
+// rounded pill + hairline stroke the hero and inspector use), tinted by state.
+// Warn-only: it never blocks Play.
+float verdict_badge_width(float h) {
+  (void)h;  // Height only sets the pill's radius; width follows the words.
+  if (g_verdict_line.empty() || !g_f_small) return 0.0f;
+  const float dot = sc(9.0f);
+  const float text_w = measure_text_width(g_f_small, g_verdict_line.c_str());
+  return std::clamp(sx(16.0f) + dot + sx(9.0f) + text_w + sx(16.0f), sx(132.0f),
+                    sx(600.0f));
+}
+
+void draw_verdict_badge(float x, float y, float h) {
+  const float w = verdict_badge_width(h);
+  if (!g_ctx || w <= 0.0f || h <= 2.0f) return;
+  // `owned` is the only brush this function creates; it is released once at the
+  // end. The shelf's shared brushes are borrowed and must not be released here.
+  ID2D1SolidColorBrush* owned = nullptr;
+  ID2D1Brush* ink = g_br_sub;
+  switch (g_verdict_state) {
+    case launch_verdict_state::may_not_boot:
+      // The failure card's danger red, so both halves of a verdict read alike.
+      if (SUCCEEDED(g_ctx->CreateSolidColorBrush(
+              D2D1::ColorF(0.898f, 0.282f, 0.302f, 1.0f), &owned)) &&
+          owned)
+        ink = owned;
+      break;
+    case launch_verdict_state::should_boot:
+      if (g_br_accent) ink = g_br_accent;
+      break;
+    case launch_verdict_state::unknown:
+    default:
+      break;
+  }
+  if (!ink) return;
+  const float dot = sc(9.0f);
+  const float text_x = x + sx(16.0f) + dot + sx(9.0f);
+  fill_rrect(x, y, w, h, h * 0.5f, g_br_glass2);
+  stroke_rrect(x, y, w, h, h * 0.5f, ink, sc(1.1f));
+  fill_rrect(x + sx(16.0f), y + (h - dot) * 0.5f, dot, dot, dot * 0.5f, ink);
+  text_out_line(g_f_small, text_x, y, w - (text_x - x) - sx(14.0f), h,
+                g_verdict_line.c_str(), ink, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  if (owned) owned->Release();
+}
+
 void draw_home_screen() {
   const home_columns cols = get_home_columns();
   const float pad_x = cols.pad_x;
@@ -1567,6 +1620,8 @@ void draw_home_screen() {
             text_out_line(g_f_body, hp_x, top_y + sy(192.0f), title_max_w, sy(30.0f),
                           sub.c_str(), g_br_sub, DWRITE_TEXT_ALIGNMENT_LEADING,
                           DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+            // Will it boot? The verdict the launch preflight already stored.
+            draw_verdict_badge(hp_x, top_y + sy(232.0f), sy(30.0f));
           } else {
             text_out_line(g_f_hero, hp_x, top_y + sy(108.0f), hero_w * 0.72f, sy(74.0f),
                           L"Tiramisu", g_br_white, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2203,6 +2258,13 @@ void draw_library_screen() {
                     mod_lbl.c_str(), g_br_accent, DWRITE_TEXT_ALIGNMENT_CENTER,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
+
+    // Will it boot? Right-aligned with the action row so the badge reads as
+    // part of the inspector, not as another button.
+    const float badge_h = sy(40.0f);
+    const float badge_w = verdict_badge_width(badge_h);
+    if (badge_w > 0.0f)
+      draw_verdict_badge(right_x + right_w - sx(26.0f) - badge_w, by, badge_h);
   }
 
   // Right Bottom: 4-Column Cover Art Grid
@@ -5125,6 +5187,12 @@ void ui_set_games(std::vector<ui_game> games, int selected) {
 void ui_set_game_selection(int selected) {
   const int prev_sel = g_selected;
   g_selected = selected;
+  if (prev_sel != g_selected) {
+    // The verdict belongs to the game it was read for; the shelf presenter
+    // publishes the new one on the same frame, this only avoids a stale badge.
+    g_verdict_state = launch_verdict_state::unknown;
+    g_verdict_line.clear();
+  }
   if (!g_games.empty() && g_selected >= 0 && g_selected < (int)g_games.size()) {
     const std::string& next_key = g_games[g_selected].key_utf8;
     if (g_hero_cur_key.empty()) {
@@ -5142,6 +5210,11 @@ void ui_set_game_selection(int selected) {
 void ui_set_selected_mod_badge(std::wstring badge) {
   if (g_selected >= 0 && g_selected < (int)g_games.size())
     g_games[g_selected].mod_badge = std::move(badge);
+}
+
+void ui_set_launch_verdict(launch_verdict_state state, std::wstring line) {
+  g_verdict_state = state;
+  g_verdict_line = std::move(line);
 }
 void ui_set_setup(const std::vector<std::wstring>& steps, int done_count,
                   bool finished) {

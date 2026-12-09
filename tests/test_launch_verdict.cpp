@@ -1,0 +1,211 @@
+// tiramisu/tests/test_launch_verdict.cpp
+// Offline checks for the pre-launch badge: every blocker flag must have plain
+// words a player can read, the first blocker must be the one the badge shows,
+// and the stored verdict in <game_dir>/.tiramisu/profile.json must be read back
+// exactly as launch wrote it (including the "never checked" null case).
+#include "../src/host/launch_verdict.h"
+#include "../src/trt/engine_synthesizer.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int failures = 0;
+static int checks = 0;
+
+#define CHECK(cond, what)                                            \
+  do {                                                               \
+    ++checks;                                                        \
+    if (cond) {                                                      \
+      printf("PASS %s\n", what);                                     \
+    } else {                                                         \
+      printf("FAIL %s (%s:%d)\n", what, __FILE__, __LINE__);          \
+      ++failures;                                                    \
+    }                                                                \
+  } while (0)
+
+static bool contains(const std::string& hay, const char* needle) {
+  return hay.find(needle) != std::string::npos;
+}
+
+// Write a profile.json beside a temp game dir. Returns the dir.
+static std::string game_dir_with_profile(const char* body) {
+  char root[] = "/tmp/tslv_test_XXXXXX";
+  if (!mkdtemp(root)) return std::string();
+  const std::string dir = root;
+  mkdir((dir + "/.tiramisu").c_str(), 0755);
+  const std::string path = dir + "/.tiramisu/profile.json";
+  FILE* f = fopen(path.c_str(), "wb");
+  if (!f) return std::string();
+  fputs(body, f);
+  fclose(f);
+  return dir;
+}
+
+int main() {
+  using longan::launch_verdict;
+  using longan::launch_verdict_state;
+
+  // --- plain words, one line per flag -------------------------------------
+  struct flag_words {
+    unsigned flag;
+    const char* needle;
+  } k_expected[] = {
+      {TRT_PRE_NOT_A_PE, "Windows"},
+      {TRT_PRE_PAYLOAD_MISSING, "game files"},
+      {TRT_PRE_MANAGED_HOST, ".NET"},
+      {TRT_PRE_NO_GFX_DEVICE, "graphics"},
+      {TRT_PRE_GFX_NOT_EXECUTED, "can't draw yet"},
+      {TRT_PRE_NO_COMPOSITOR, "screen"},
+      {TRT_PRE_ANTI_CHEAT, "anti-cheat"},
+      {TRT_PRE_STUB_MODULES, "stubbed"},
+      {TRT_PRE_UNMET_NEEDS, "file that isn't here"},
+  };
+  for (const auto& e : k_expected) {
+    const char* words = longan::launch_verdict_flag_words(e.flag);
+    char label[96];
+    snprintf(label, sizeof(label), "flag 0x%x has plain words", e.flag);
+    CHECK(words != nullptr && contains(words, e.needle), label);
+  }
+  CHECK(longan::launch_verdict_flag_words(1u << 20) == nullptr,
+        "a flag this build does not know has no words");
+
+  // --- the first blocker in bit order is the one shown ---------------------
+  CHECK(longan::launch_verdict_reason(TRT_PRE_ANTI_CHEAT) ==
+            longan::launch_verdict_flag_words(TRT_PRE_ANTI_CHEAT),
+        "a single blocker is its own reason");
+  CHECK(longan::launch_verdict_reason(TRT_PRE_ANTI_CHEAT | TRT_PRE_STUB_MODULES) ==
+            longan::launch_verdict_flag_words(TRT_PRE_ANTI_CHEAT),
+        "the lowest blocker bit wins when several are set");
+  CHECK(longan::launch_verdict_reason(TRT_PRE_STUB_MODULES | TRT_PRE_UNMET_NEEDS) ==
+            longan::launch_verdict_flag_words(TRT_PRE_STUB_MODULES),
+        "bit order, not listing order, decides the reason");
+  CHECK(longan::launch_verdict_reason(0).empty(), "no blockers means no reason");
+  CHECK(!longan::launch_verdict_reason(1u << 20).empty(),
+        "an unknown blocker still says something");
+
+  // --- badge wording ------------------------------------------------------
+  launch_verdict boot;
+  boot.state = launch_verdict_state::should_boot;
+  CHECK(longan::launch_verdict_line(boot) == "Should boot",
+        "runnable says Should boot");
+
+  launch_verdict never;
+  CHECK(longan::launch_verdict_line(never) == "Unknown \xE2\x80\x94 not checked yet",
+        "no stored verdict says Unknown - not checked yet");
+
+  launch_verdict blocked;
+  blocked.state = launch_verdict_state::may_not_boot;
+  blocked.blockers = TRT_PRE_ANTI_CHEAT;
+  blocked.reason = longan::launch_verdict_flag_words(TRT_PRE_ANTI_CHEAT);
+  CHECK(longan::launch_verdict_line(blocked) ==
+            "May not boot \xE2\x80\x94 uses anti-cheat the console can't run",
+        "blocked says May not boot and the reason");
+
+  // --- the stored record --------------------------------------------------
+  launch_verdict v;
+  CHECK(!longan::launch_verdict_read("", &v),
+        "no game directory means no verdict");
+  CHECK(v.state == launch_verdict_state::unknown,
+        "a missing record leaves the badge unknown");
+
+  char empty_root[] = "/tmp/tslv_empty_XXXXXX";
+  CHECK(mkdtemp(empty_root) != nullptr, "temp game dir created");
+  CHECK(!longan::launch_verdict_read(empty_root, &v) &&
+            v.state == launch_verdict_state::unknown,
+        "a game with no profile.json is unknown");
+  CHECK(!longan::launch_verdict_read("/nonexistent/tiramisu-game", &v),
+        "an unreadable profile is unknown");
+
+  const std::string unchecked = game_dir_with_profile(
+      "{\n  \"game\": \"Celeste\",\n  \"preflight\": null\n}\n");
+  CHECK(!unchecked.empty() && !longan::launch_verdict_read(unchecked, &v) &&
+            v.state == launch_verdict_state::unknown,
+        "\"preflight\": null is unknown, not should boot");
+
+  const std::string no_member = game_dir_with_profile(
+      "{\n  \"game\": \"Celeste\"\n}\n");
+  CHECK(!no_member.empty() && !longan::launch_verdict_read(no_member, &v),
+        "a profile without a preflight member is unknown");
+
+  // The shape write_profile_json produces for a launchable title.
+  const std::string runnable = game_dir_with_profile(
+      "{\n  \"game\": \"Celeste\",\n"
+      "  \"preflight\": {\n"
+      "    \"runnable\": true,\n"
+      "    \"blockers\": 0,\n"
+      "    \"codes\": [],\n"
+      "    \"lines\": [],\n"
+      "    \"notes\": [\"no audio endpoint: the title runs silent (not fatal)\"]\n"
+      "  }\n}\n");
+  CHECK(!runnable.empty() && longan::launch_verdict_read(runnable, &v) &&
+            v.state == launch_verdict_state::should_boot && v.blockers == 0,
+        "runnable true reads as should boot");
+  CHECK(v.reason.empty(), "should boot carries no reason");
+
+  const unsigned two = TRT_PRE_ANTI_CHEAT | TRT_PRE_UNMET_NEEDS;
+  const std::string blocked_body =
+      "{\n  \"game\": \"Sekiro\",\n"
+      "  \"synthesized_modules\": [\"binkw64.dll\"],\n"
+      "  \"preflight\": {\n"
+      "    \"runnable\": false,\n"
+      "    \"blockers\": " + std::to_string(two) + ",\n"
+      "    \"codes\": [\"anti_cheat\", \"unmet_needs\"],\n"
+      "    \"lines\": [\"anti_cheat: anti-cheat imported (easyanticheat.dll): a note with a } brace\",\n"
+      "               \"unmet_needs: game-needs database: no provider candidates\"],\n"
+      "    \"notes\": []\n"
+      "  }\n}\n";
+  const std::string blocked_dir = game_dir_with_profile(blocked_body.c_str());
+  CHECK(!blocked_dir.empty() && longan::launch_verdict_read(blocked_dir, &v),
+        "a stored blocker verdict reads back");
+  CHECK(v.state == launch_verdict_state::may_not_boot,
+        "blockers read as may not boot");
+  CHECK(v.blockers == two, "the blockers bitmask survives the round trip");
+  CHECK(v.reason == longan::launch_verdict_flag_words(TRT_PRE_ANTI_CHEAT),
+        "the badge shows the first blocker's plain words");
+  CHECK(contains(longan::launch_verdict_line(v), "anti-cheat"),
+        "the badge line names the reason");
+  CHECK(!contains(longan::launch_verdict_line(v), "{"),
+        "no raw JSON leaks into the badge line");
+
+  // A blocker bit from a newer build: the badge still says something.
+  const std::string future_body =
+      "{\n  \"preflight\": {\n"
+      "    \"runnable\": false,\n"
+      "    \"blockers\": " + std::to_string(1u << 20) + ",\n"
+      "    \"codes\": [],\n"
+      "    \"lines\": [],\n"
+      "    \"notes\": []\n"
+      "  }\n}\n";
+  const std::string future_dir = game_dir_with_profile(future_body.c_str());
+  CHECK(!future_dir.empty() && longan::launch_verdict_read(future_dir, &v) &&
+            v.state == launch_verdict_state::may_not_boot && !v.reason.empty(),
+        "an unknown blocker bit still reads as may not boot with words");
+
+  // Verdict with no numeric blockers: the codes array names the reason.
+  const std::string codes_body =
+      "{\n  \"preflight\": {\n"
+      "    \"runnable\": false,\n"
+      "    \"blockers\": 0,\n"
+      "    \"codes\": [\"gfx_not_executed\"],\n"
+      "    \"lines\": [],\n"
+      "    \"notes\": []\n"
+      "  }\n}\n";
+  const std::string codes_dir = game_dir_with_profile(codes_body.c_str());
+  CHECK(!codes_dir.empty() && longan::launch_verdict_read(codes_dir, &v) &&
+            v.state == launch_verdict_state::may_not_boot &&
+            contains(v.reason, "can't draw yet"),
+        "codes name the reason when the bitmask is empty");
+
+  // A verdict with neither member is not a verdict.
+  const std::string hollow = game_dir_with_profile(
+      "{\n  \"preflight\": {\n    \"notes\": []\n  }\n}\n");
+  CHECK(!hollow.empty() && !longan::launch_verdict_read(hollow, &v) &&
+            v.state == launch_verdict_state::unknown,
+        "an empty preflight object is unknown");
+
+  printf("\n%d checks, %d failure(s)\n", checks, failures);
+  return failures == 0 ? 0 : 1;
+}

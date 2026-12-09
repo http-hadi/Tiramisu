@@ -1130,6 +1130,14 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_launch_failure"
 "$out/test_launch_failure"
 
+# --- 49aa. Pre-launch verdict badge: every blocker flag in plain words, the
+#           first blocker shown, and the "preflight" verdict read back out of
+#           <game_dir>/.tiramisu/profile.json exactly as launch writes it ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_launch_verdict.cpp src/host/launch_verdict.cpp \
+  -o "$out/test_launch_verdict"
+"$out/test_launch_verdict"
+
 # --- 49b. Anonymous telemetry: queue, JSON shape, caps, opt-out purge ---
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_telemetry.cpp src/host/telemetry.cpp src/host/crash_report.cpp \
