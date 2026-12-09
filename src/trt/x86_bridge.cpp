@@ -975,8 +975,10 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"user32","SetForegroundWindow",1},{"user32","IsWindow",1},
         {"user32","IsWindowVisible",1},{"user32","WINNLSEnableIME",2},{"user32","FindWindowA",2},
         {"user32","FindWindowW",2},{"user32","AdjustWindowRect",3},
-        {"user32","AdjustWindowRectEx",4},{"user32","wsprintfA",0},
-        {"user32","wsprintfW",0},{"user32","GetDesktopWindow",0},
+        {"user32","AdjustWindowRectEx",4},{"user32","wsprintfA",2},
+        {"user32","wsprintfW",2},
+        {"user32","wvsprintfA",3},
+        {"user32","wvsprintfW",3},{"user32","GetDesktopWindow",0},
         {"user32","SystemParametersInfo",4},
         {"user32","SystemParametersInfoW",4},
         {"user32","SystemParametersInfoA",4},
@@ -1134,7 +1136,7 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"kernel32","FindActCtxSectionStringA",5},{"kernel32","FindActCtxSectionStringW",5},
         {"kernel32","FindActCtxSectionGuid",5},
         // msvcrt / ucrtbase
-        {"msvcrt","printf",0},{"msvcrt","sprintf",0},{"msvcrt","snprintf",0},
+        {"msvcrt","printf",1},{"msvcrt","sprintf",2},{"msvcrt","snprintf",3},
         {"msvcrt","malloc",1},{"msvcrt","calloc",2},{"msvcrt","realloc",2},
         {"msvcrt","free",1},{"msvcrt","memcpy",3},{"msvcrt","memset",3},
         {"msvcrt","memmove",3},{"msvcrt","memcmp",3},{"msvcrt","strlen",1},
@@ -2753,6 +2755,8 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (sym_eq(symbol, "LoadIconA") || sym_eq(symbol, "LoadIconW") ||
             sym_eq(symbol, "LoadCursorA") || sym_eq(symbol, "LoadCursorW")) P(0x2);
         if (sym_eq(symbol, "DispatchMessageA") || sym_eq(symbol, "DispatchMessageW")) P(0x1);
+        if (sym_eq(symbol, "wsprintfA") || sym_eq(symbol, "wsprintfW")) P(0x3);
+        if (sym_eq(symbol, "wvsprintfA") || sym_eq(symbol, "wvsprintfW")) P(0x7);
         if (sym_eq(symbol, "InvalidateRect")) P(0x2);
         if (sym_eq(symbol, "CreateWindowExA") || sym_eq(symbol, "CreateWindowExW")) P(0x7006);
         if (sym_eq(symbol, "SystemParametersInfoW") || sym_eq(symbol, "SystemParametersInfoA") ||
@@ -2774,8 +2778,11 @@ static uint32_t lookup_ptr_mask(x86_context* ctx, const char* module,
         if (sym_eq(symbol, "RegCreateKeyExA") || sym_eq(symbol, "RegCreateKeyExW")) P(0x2);
     }
     if (mod_eq(module, "msvcrt") || mod_eq(module, "ucrtbase")) {
-        if (sym_eq(symbol, "printf") || sym_eq(symbol, "sprintf") ||
-            sym_eq(symbol, "wsprintf")) P(0x1);
+        if (sym_eq(symbol, "printf")) P(0x1);
+        if (sym_eq(symbol, "sprintf")) P(0x3);
+        if (sym_eq(symbol, "snprintf")) P(0x5);
+        if (sym_eq(symbol, "vsprintf")) P(0x7);
+        if (sym_eq(symbol, "wsprintf")) P(0x1);
         if (sym_eq(symbol, "strlen") || sym_eq(symbol, "strcmp") ||
             sym_eq(symbol, "strcpy") || sym_eq(symbol, "memcpy") ||
             sym_eq(symbol, "memset")) P(0x3);

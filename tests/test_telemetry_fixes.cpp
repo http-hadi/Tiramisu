@@ -6790,6 +6790,75 @@ static void test_vcruntime_destruct_exception_object() {
         "__DestructExceptionObject ignores a non-C++ record code");
 }
 
+
+// CSGO 1.6 (run 35): host fault in CRT strcpy at tiramisu.exe+0x943292.
+// Root cause: the x86 arg-count table declared the variadic wsprintf/printf
+// family arity 0, so x86_dispatch_import called the host bridge with zero
+// arguments and trt_wsprintfA strcpy'd whatever stale pointers RCX/RDX held.
+// The fix gives each variadic function its real minimum arity and an exact
+// pointer mask, so the guest stack args are translated into the arena.
+static void test_csgo_wsprintf_variadic_arity() {
+  check(trt_abi_arg_count("user32.dll", "wsprintfA") == 2 &&
+            trt_abi_arg_count("user32.dll", "wsprintfW") == 2 &&
+            trt_abi_arg_count("user32.dll", "wvsprintfA") == 3 &&
+            trt_abi_arg_count("user32.dll", "wvsprintfW") == 3 &&
+            trt_abi_arg_count("msvcrt.dll", "printf") == 1 &&
+            trt_abi_arg_count("msvcrt.dll", "sprintf") == 2 &&
+            trt_abi_arg_count("msvcrt.dll", "snprintf") == 3,
+        "variadic wsprintf/printf family has its real minimum arity (CSGO host fault)");
+  check(x86_is_cdecl("user32.dll", "wsprintfA") == 1 &&
+            x86_is_cdecl("user32.dll", "wvsprintfA") == 1 &&
+            x86_is_cdecl("msvcrt.dll", "sprintf") == 1,
+        "variadic wsprintf/printf family is cdecl (guest cleans its stack)");
+
+  // End-to-end: guest wsprintfA(out, fmt) copies fmt into the guest buffer.
+  x86_context ctx{};
+  x86_cpu_init(&ctx);
+  if (!ctx.mem.base) {
+    check(false, "reserve wsprintf guest address space");
+    return;
+  }
+  check(x86_mem_commit(&ctx, 0x00010000u, 0x40000u) == 0, "commit wsprintf guest code/stack");
+  constexpr u32 kOut = 0x00021000, kFmt = 0x00021100, kVa = 0x00021200;
+  memcpy(ctx.mem.base + kFmt, "CS1.6", 6);
+  memset(ctx.mem.base + kOut, 0, 64);
+  ctx.regs.esp = 0x0003F000u;
+  ctx.regs.eip = 0xF0000010u;
+  int nargs = 0, is_cdecl = 0;
+  const auto call = [&](const char* module, const char* name,
+                        std::initializer_list<u32> args) {
+    ctx.running = 1;
+    ctx.execution = X86_EXEC_OK;
+    u32 stack = ctx.regs.esp;
+    x86_mem_write32(&ctx, stack, 0x10000);
+    for (u32 arg : args) {
+      stack += 4;
+      x86_mem_write32(&ctx, stack, arg);
+    }
+    return x86_dispatch_import(&ctx, -1, module, name, &nargs, &is_cdecl);
+  };
+  const u32 wret = call("user32.dll", "wsprintfA", {kOut, kFmt});
+  check(wret == 5u && nargs == 2 && is_cdecl == 1 &&
+            strcmp(reinterpret_cast<const char*>(ctx.mem.base + kOut), "CS1.6") == 0,
+        "wsprintfA copies its format string into the guest buffer (CSGO host fault)");
+  memset(ctx.mem.base + kOut, 0, 64);
+  const u32 wvret = call("user32.dll", "wvsprintfA", {kOut, kFmt, kVa});
+  check(wvret == 5u && nargs == 3 && is_cdecl == 1 &&
+            strcmp(reinterpret_cast<const char*>(ctx.mem.base + kOut), "CS1.6") == 0,
+        "wvsprintfA copies its format string into the guest buffer");
+  // msvcrt sprintf/snprintf with a format string carrying no directives.
+  memset(ctx.mem.base + kOut, 0, 64);
+  const u32 sret = call("msvcrt.dll", "sprintf", {kOut, kFmt});
+  check(sret == 5u && nargs == 2 && is_cdecl == 1 &&
+            strcmp(reinterpret_cast<const char*>(ctx.mem.base + kOut), "CS1.6") == 0,
+        "sprintf copies a directive-free format string into the guest buffer");
+  memset(ctx.mem.base + kOut, 0, 64);
+  const u32 nret = call("msvcrt.dll", "snprintf", {kOut, 64u, kFmt});
+  check(nret == 5u && nargs == 3 && is_cdecl == 1 &&
+            strcmp(reinterpret_cast<const char*>(ctx.mem.base + kOut), "CS1.6") == 0,
+        "snprintf copies a directive-free format string into the guest buffer");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -6952,6 +7021,7 @@ int main(int argc, char** argv) {
   test_mss64_miles_exports();
   test_vc10_jvm_gap();
   test_vcruntime_destruct_exception_object();
+  test_csgo_wsprintf_variadic_arity();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
