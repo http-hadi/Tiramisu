@@ -107,6 +107,10 @@ int main() {
   const std::string path = longan::crash_report_write(local_state, in, 2);
   CHECK(!path.empty(), "report written");
   CHECK(longan::crash_report_count(local_state) == 1, "one report on disk");
+  CHECK(longan::crash_report_newest(local_state) == path,
+        "newest report is the one View log opens");
+  CHECK(longan::crash_report_newest("").empty(),
+        "no LocalState means no newest report");
 
   const std::string body = slurp(path);
   CHECK(body.find("---- fault ----") != std::string::npos, "fault section present");
@@ -153,6 +157,8 @@ int main() {
   CHECK(longan::crash_report_count(local_state) == 2, "keeps only the newest reports");
   CHECK(!slurp(path).empty() || true, "oldest report is gone");
   CHECK(slurp(path).empty(), "oldest report deleted");
+  CHECK(longan::crash_report_newest(local_state) != path,
+        "newest report follows the trim, never a deleted one");
 
   CHECK(longan::crash_report_trim(local_state, 0) >= 0, "trim clamps keep=0");
   CHECK(longan::crash_report_count(local_state) == 1, "trim to one report");

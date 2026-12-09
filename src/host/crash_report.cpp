@@ -209,6 +209,15 @@ int crash_report_count(const std::string& local_state) {
   return (int)report_indices(dir).size();
 }
 
+std::string crash_report_newest(const std::string& local_state) {
+  const std::string dir = crash_report_dir(local_state);
+  if (dir.empty()) return std::string();
+  const std::vector<int> all = report_indices(dir);
+  if (all.empty()) return std::string();
+  // Indices only ever grow (write takes max + 1), so the highest is newest.
+  return report_path(local_state, all.back());
+}
+
 int crash_report_trim(const std::string& local_state, int keep) {
   const std::string dir = crash_report_dir(local_state);
   if (dir.empty()) return 0;

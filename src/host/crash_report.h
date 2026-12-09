@@ -36,6 +36,10 @@ std::string crash_report_write(const std::string& local_state,
 // Number of report-*.txt files present (offline tests use it).
 int crash_report_count(const std::string& local_state);
 
+// Path of the newest report the failure card's "View log" opens, empty when
+// the directory holds none. Same ordering crash_report_trim uses.
+std::string crash_report_newest(const std::string& local_state);
+
 // Delete all but the newest `keep` reports. Returns the number removed.
 int crash_report_trim(const std::string& local_state, int keep);
 

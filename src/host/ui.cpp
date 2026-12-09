@@ -12,6 +12,7 @@
 #include "cursor_art.h"
 #include "boot_anim.h"
 #include "cover_art.h"
+#include "launch_failure.h"
 #include "settings.h"
 #include "steam_client.h"
 #include "telemetry.h"
@@ -283,6 +284,28 @@ bool g_cursor_visible = false;
 std::wstring g_toast_msg;
 float g_toast_ttl = 0.0f;
 float g_toast_max = 3.2f;
+
+// Persistent failed-launch card (Home + Library). The toast above is the
+// transient half of the same failure; this one stays until dismissed or the
+// next launch starts. The wording lives in launch_failure.cpp.
+struct launch_failure_card_state {
+  bool visible = false;
+  bool dismissed = false;  // main.cpp polls this to persist a dismissal
+  std::string game;
+  std::string detail;
+  uint32_t code = 0;
+  bool host_fault = false;
+};
+launch_failure_card_state g_launch_card;
+
+// Crash report viewer opened by the card's View log button.
+struct crash_log_state {
+  bool open = false;
+  std::wstring title;
+  std::vector<std::wstring> lines;
+  int scroll = 0;
+};
+crash_log_state g_crash_log;
 
 // Real storage telemetry
 double g_storage_used_gb = 0.0;
@@ -3977,6 +4000,148 @@ void draw_toast_overlay() {
   if (fg) fg->Release();
 }
 
+// ============================================================================
+// PERSISTENT FAILED-LAUNCH CARD (Home + Library)
+// ============================================================================
+
+struct launch_failure_layout {
+  float x, y, w, h;
+  float close_x, close_y, close_s;
+  float retry_x, retry_y, retry_w, retry_h;
+  float log_x, log_y, log_w, log_h;
+};
+
+launch_failure_layout get_launch_failure_layout() {
+  launch_failure_layout l{};
+  l.w = std::min(sx(880.0f), g_w - 2.0f * sx(44.0f));
+  l.h = sy(238.0f);
+  l.x = (g_w - l.w) * 0.5f;
+  // Sit just above the controller hint footer, clear of the shelf rows.
+  l.y = g_h - sy(54.0f) - l.h - sy(16.0f);
+  l.close_s = sc(30.0f);
+  l.close_x = l.x + l.w - l.close_s - sc(16.0f);
+  l.close_y = l.y + sc(16.0f);
+  l.retry_w = sx(150.0f);
+  l.retry_h = sy(40.0f);
+  l.retry_x = l.x + sx(30.0f);
+  l.retry_y = l.y + l.h - sy(54.0f);
+  l.log_w = sx(160.0f);
+  l.log_h = l.retry_h;
+  l.log_x = l.retry_x + l.retry_w + sx(14.0f);
+  l.log_y = l.retry_y;
+  return l;
+}
+
+bool launch_failure_card_on_screen() {
+  return g_launch_card.visible && (g_screen == UI_SHELF || g_screen == UI_LIBRARY);
+}
+
+void draw_launch_failure_card() {
+  if (!launch_failure_card_on_screen() || !g_ctx) return;
+  const launch_failure_layout l = get_launch_failure_layout();
+  launch_failure f;
+  f.game = g_launch_card.game;
+  f.detail = g_launch_card.detail;
+  f.code = g_launch_card.code;
+  f.host_fault = g_launch_card.host_fault;
+
+  const std::wstring game = utf8_to_wstring(f.game);
+  const std::wstring what = utf8_to_wstring(launch_failure_explanation(f));
+  const std::wstring advice = utf8_to_wstring(launch_failure_advice(f));
+  const std::wstring code_line = utf8_to_wstring(launch_failure_code_line(f));
+
+  winrt::com_ptr<ID2D1SolidColorBrush> danger;
+  g_ctx->CreateSolidColorBrush(D2D1::ColorF(0.898f, 0.282f, 0.302f, 1.0f),
+                               danger.put());
+
+  fill_rrect(l.x + sc(4.0f), l.y + sc(10.0f), l.w, l.h, sc(18.0f), g_br_shadow);
+  draw_surface(l.x, l.y, l.w, l.h, 18.0f, false);
+  if (danger)
+    fill_rrect(l.x + sc(2.0f), l.y + sc(16.0f), sc(5.0f), l.h - sc(32.0f),
+               sc(2.5f), danger.get());
+
+  const float tx = l.x + sx(30.0f);
+  const float tw = l.w - sx(30.0f) - sx(62.0f);
+  text_out_line(g_f_small, tx, l.y + sy(14.0f), tw, sy(20.0f),
+                L"LAUNCH FAILED", danger ? danger.get() : g_br_sub);
+  text_out_line(g_f_h2, tx, l.y + sy(34.0f), tw, sy(34.0f),
+                game.empty() ? L"This game" : game.c_str(), g_br_white,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  text_out(g_f_body, tx, l.y + sy(76.0f), tw, sy(28.0f), what.c_str(), g_br_white,
+           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  text_out_line(g_f_small, tx, l.y + sy(108.0f), tw, sy(24.0f), advice.c_str(),
+                g_br_sub);
+  text_out_line(g_f_mono, tx, l.y + sy(134.0f), tw, sy(22.0f), code_line.c_str(),
+                g_br_dim);
+
+  draw_primary_control(l.retry_x, l.retry_y, l.retry_w, l.retry_h);
+  text_out(g_f_nav, l.retry_x, l.retry_y, l.retry_w, l.retry_h, L"Retry", g_br_ink,
+           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  fill_rrect(l.log_x, l.log_y, l.log_w, l.log_h, sc(7.0f), g_br_glass2);
+  stroke_rrect(l.log_x, l.log_y, l.log_w, l.log_h, sc(7.0f), g_br_border_hi, sc(1.1f));
+  text_out(g_f_nav, l.log_x, l.log_y, l.log_w, l.log_h, L"View log", g_br_white,
+           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+  fill_rrect(l.close_x, l.close_y, l.close_s, l.close_s, l.close_s * 0.5f,
+             g_br_pill_bg);
+  text_out(g_f_small, l.close_x, l.close_y, l.close_s, l.close_s, L"×", g_br_sub,
+           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+}
+
+// ============================================================================
+// CRASH REPORT VIEWER (the card's View log)
+// ============================================================================
+
+struct crash_log_layout {
+  float x, y, w, h;
+  float close_x, close_y, close_s;
+  float body_x, body_y, body_w, body_h, row_h;
+  int rows;
+};
+
+crash_log_layout get_crash_log_layout() {
+  crash_log_layout l{};
+  l.w = std::min(sx(1240.0f), g_w - 2.0f * sx(60.0f));
+  l.h = std::min(sy(720.0f), g_h - 2.0f * sy(60.0f));
+  l.x = (g_w - l.w) * 0.5f;
+  l.y = (g_h - l.h) * 0.5f;
+  l.close_s = sc(32.0f);
+  l.close_x = l.x + l.w - l.close_s - sc(18.0f);
+  l.close_y = l.y + sc(18.0f);
+  l.body_x = l.x + sx(28.0f);
+  l.body_y = l.y + sy(78.0f);
+  l.body_w = l.w - sx(56.0f);
+  l.body_h = l.h - sy(78.0f) - sy(24.0f);
+  l.row_h = sy(20.0f);
+  l.rows = std::max(1, static_cast<int>(l.body_h / l.row_h));
+  return l;
+}
+
+void draw_crash_log() {
+  if (!g_crash_log.open || !g_ctx) return;
+  const crash_log_layout l = get_crash_log_layout();
+  g_ctx->FillRectangle(D2D1::RectF(0.0f, 0.0f, g_w, g_h), g_br_scrim_deep);
+  draw_surface(l.x, l.y, l.w, l.h, 18.0f, false);
+  text_out_line(g_f_h2, l.body_x, l.y + sy(20.0f), l.w - sx(140.0f), sy(36.0f),
+                g_crash_log.title.c_str(), g_br_white);
+  text_out_line(g_f_small, l.body_x, l.y + sy(52.0f), l.w - sx(140.0f), sy(20.0f),
+                L"B or Esc closes · scroll for more", g_br_dim);
+  const int total = static_cast<int>(g_crash_log.lines.size());
+  const int first = std::clamp(g_crash_log.scroll, 0, std::max(0, total - l.rows));
+  for (int i = 0; i < l.rows && first + i < total; ++i) {
+    text_out_line(g_f_mono, l.body_x, l.body_y + i * l.row_h, l.body_w, l.row_h,
+                  g_crash_log.lines[first + i].c_str(), g_br_sub);
+  }
+  if (total == 0)
+    text_out_line(g_f_body, l.body_x, l.body_y, l.body_w, sy(28.0f),
+                  L"This crash report is empty.", g_br_dim);
+  fill_rrect(l.close_x, l.close_y, l.close_s, l.close_s, l.close_s * 0.5f,
+             g_br_pill_bg);
+  text_out(g_f_small, l.close_x, l.close_y, l.close_s, l.close_s, L"×", g_br_white,
+           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+}
+
 bool prepare_vector_cursor() {
   if (!g_factory || !g_ctx || !g_br_white || !g_br_ink) return false;
   if (!g_cursor_shape) {
@@ -4021,6 +4186,59 @@ void draw_vector_cursor() {
 // ============================================================================
 // PUBLIC API
 // ============================================================================
+// Persistent failed-launch card and its crash-report reader. These live here,
+// outside the file-local namespace above, because ui.h declares them.
+void ui_launch_failure_show(const std::string& game, const std::string& detail,
+                            uint32_t code, bool host_fault) {
+  g_launch_card.visible = true;
+  g_launch_card.dismissed = false;
+  g_launch_card.game = game;
+  g_launch_card.detail = detail;
+  g_launch_card.code = code;
+  g_launch_card.host_fault = host_fault;
+}
+
+void ui_launch_failure_dismiss() {
+  if (!g_launch_card.visible) return;
+  g_launch_card.visible = false;
+  g_launch_card.dismissed = true;
+}
+
+void ui_launch_failure_clear() {
+  // A new launch replaces the card; this is not a dismissal to persist.
+  g_launch_card.visible = false;
+}
+
+bool ui_launch_failure_visible() { return g_launch_card.visible; }
+
+bool ui_launch_failure_take_dismissed() {
+  const bool was = g_launch_card.dismissed;
+  g_launch_card.dismissed = false;
+  return was;
+}
+
+void ui_crash_log_show(std::wstring title, std::vector<std::wstring> lines) {
+  g_crash_log.open = true;
+  g_crash_log.title = std::move(title);
+  g_crash_log.lines = std::move(lines);
+  g_crash_log.scroll = 0;
+}
+
+void ui_crash_log_hide() {
+  g_crash_log.open = false;
+  g_crash_log.lines.clear();
+  g_crash_log.scroll = 0;
+}
+
+bool ui_crash_log_visible() { return g_crash_log.open; }
+
+void ui_crash_log_scroll(int delta) {
+  const crash_log_layout l = get_crash_log_layout();
+  const int total = static_cast<int>(g_crash_log.lines.size());
+  g_crash_log.scroll =
+      std::clamp(g_crash_log.scroll + delta, 0, std::max(0, total - l.rows));
+}
+
 static bool is_steam_qr_modal_active() {
   const bool qr_active =
       (g_qr_size > 0 && g_qr_text.find("s.team") != std::string::npos);
@@ -5085,6 +5303,27 @@ ui_click ui_hit_test(int x, int y) {
     feedback_click(static_cast<float>(x), static_cast<float>(y));
     return {ui_click_type::none, 0};
   }
+  if (g_crash_log.open) {
+    const crash_log_layout l = get_crash_log_layout();
+    if (hits(l.close_x, l.close_y, l.close_s, l.close_s) ||
+        !hits(l.x, l.y, l.w, l.h)) {
+      ui_crash_log_hide();
+    }
+    return {ui_click_type::none, 0};
+  }
+  // The failure card floats over the bottom of Home/Library: its buttons win
+  // the click and the rest of the card swallows it so a shelf action cannot
+  // fire from underneath.
+  if (launch_failure_card_on_screen()) {
+    const launch_failure_layout l = get_launch_failure_layout();
+    if (hits(l.close_x, l.close_y, l.close_s, l.close_s))
+      return {ui_click_type::launch_dismiss, 0};
+    if (hits(l.retry_x, l.retry_y, l.retry_w, l.retry_h))
+      return {ui_click_type::launch_retry, 0};
+    if (hits(l.log_x, l.log_y, l.log_w, l.log_h))
+      return {ui_click_type::launch_view_log, 0};
+    if (hits(l.x, l.y, l.w, l.h)) return {ui_click_type::none, 0};
+  }
 
   // Top capsule nav bar tabs
   const nav_layout nl = get_nav_layout();
@@ -6027,10 +6266,12 @@ void ui_render() {
           anim_scope ov_a(g_intro_t, 0.45f, 0.35f, 0.0f, sy(14.0f));
           if (ov_a.visible && trt_settings_show_sysinfo()) draw_sysinfo_overlay();
         }
+        draw_launch_failure_card();
         draw_toast_overlay();
         if (g_telemetry_modal) draw_telemetry_modal();
         if (g_update_modal) draw_update_modal();
         if (ui_feedback_visible()) draw_feedback();
+        draw_crash_log();
       }
       if (!boot_active) draw_vector_cursor();
     }

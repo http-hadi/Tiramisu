@@ -26,6 +26,7 @@
 #include "host_autopilot.h"
 #include "settings.h"
 #include "crash_report.h"
+#include "launch_failure.h"
 #include "telemetry.h"
 #include "runtime_depot_source.h"
 #include "update_check.h"
@@ -3666,6 +3667,129 @@ struct tiramisu_host
     }
   }
 
+  // ---- persistent failed-launch card -------------------------------------
+  // The toast reports a failure for 3.6 s; this record is what the card on
+  // Home/Library shows afterwards, and the file on disk is what lets a
+  // launch that took the whole app down explain itself on the next boot.
+  longan::launch_failure g_last_failure;
+
+  void remember_launch_failure(const std::string& game, const std::string& detail,
+                               uint32_t code, bool host_fault) {
+    g_last_failure = {};
+    g_last_failure.game = game;
+    g_last_failure.detail = detail;
+    g_last_failure.code = code;
+    g_last_failure.host_fault = host_fault;
+    if (!longan::trt_settings_crash_report()) {
+      // No privacy opt-in means nothing about this launch goes to disk; the
+      // card still explains the session that is still in memory.
+      longan::ui_launch_failure_show(game, detail, code, host_fault);
+      return;
+    }
+    longan::launch_failure_store(g_local_state, longan::launch_failure_state::failed,
+                                 g_last_failure);
+    longan::ui_launch_failure_show(game, detail, code, host_fault);
+  }
+
+  void note_launch_started(const std::string& game) {
+    longan::ui_launch_failure_clear();  // the next launch replaces the card
+    g_last_failure = {};
+    g_last_failure.game = game;
+    if (!longan::trt_settings_crash_report()) return;
+    longan::launch_failure_store(g_local_state, longan::launch_failure_state::running,
+                                 g_last_failure);
+  }
+
+  // A launch that never concluded took the host down with it: the record on
+  // disk still says "running" and that is a host fault by definition.
+  void restore_launch_failure_card() {
+    longan::launch_failure_state state = longan::launch_failure_state::none;
+    longan::launch_failure failure;
+    if (!longan::launch_failure_load(g_local_state, &state, &failure)) return;
+    if (state == longan::launch_failure_state::running) {
+      failure.host_fault = true;
+      if (longan::trt_settings_crash_report())
+        longan::launch_failure_store(g_local_state, longan::launch_failure_state::failed,
+                                     failure);
+      g_last_failure = failure;
+      longan::ui_launch_failure_show(failure.game, failure.detail, failure.code, true);
+      longan::log_line("launch: previous session ended with the host (failure card restored)");
+    } else if (state == longan::launch_failure_state::failed) {
+      g_last_failure = failure;
+      longan::ui_launch_failure_show(failure.game, failure.detail, failure.code,
+                                     failure.host_fault);
+    }
+  }
+
+  // Retry from the card: the same funnel the shelf's Play pill uses.
+  void retry_failed_launch() {
+    const std::string name = g_last_failure.game;
+    if (name.empty()) return;
+    for (const auto& gm : g_games) {
+      if (_stricmp(gm.name.c_str(), name.c_str()) != 0) continue;
+      if (gm.is_external && !gm.win32_readable && !gm.usb_id.empty()) {
+        longan::usb_storage::start_install_by_id(gm.usb_id, gm.name);
+        return;
+      }
+      break;
+    }
+    g_pending_launch = {name, {}, {}};
+    longan::ui_sfx_launch();
+    longan::ui_toast(L"Launching " + u82ws(name) + L"…", 3.0f);
+    longan::ui_launch_failure_clear();
+  }
+
+  // View log: the newest crash bundle, wrapped for the report reader. With no
+  // report on disk the reader still names the code this session produced.
+  void open_failure_log() {
+    std::vector<std::wstring> lines;
+    const std::string path = longan::crash_report_newest(g_local_state);
+    std::wstring title = L"Crash report";
+    if (path.empty()) {
+      title = L"Launch log";
+      lines.push_back(L"No crash report has been written on this console yet.");
+      lines.push_back(L"");
+      lines.push_back(L"Crash reports land in LocalState\\crash when a launch fails");
+      lines.push_back(L"with \"Anonymous crash & launch reports\" enabled in Settings.");
+      lines.push_back(L"");
+      lines.push_back(L"This launch reported:");
+      lines.push_back(u82ws(longan::launch_failure_code_line(g_last_failure)));
+    } else {
+      const size_t sep = path.find_last_of("\\/");
+      const std::string leaf = sep == std::string::npos ? path : path.substr(sep + 1);
+      title = L"Crash report · " + u82ws(leaf);
+      std::string text;
+      if (FILE* f = fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+          text.append(buf, n);
+          if (text.size() >= 256 * 1024) break;  // one report, bounded
+        }
+        fclose(f);
+      }
+      // Wrap: the reader draws one monospace line per row.
+      constexpr size_t k_cols = 150;
+      std::wstring current;
+      for (char c : text) {
+        if (c == '\r') continue;
+        if (c == '\n') {
+          lines.push_back(current);
+          current.clear();
+          continue;
+        }
+        current.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+        if (current.size() >= k_cols) {
+          lines.push_back(current);
+          current.clear();
+        }
+      }
+      if (!current.empty()) lines.push_back(current);
+      if (lines.empty()) lines.push_back(L"(the report is empty)");
+    }
+    longan::ui_crash_log_show(std::move(title), std::move(lines));
+  }
+
   void launcher_click() {
     if (longan::boot_anim_is_active()) {
       longan::boot_anim_skip();
@@ -3832,6 +3956,18 @@ struct tiramisu_host
         break;
       case longan::ui_click_type::update_download:
         handle_update_download_click();
+        break;
+      case longan::ui_click_type::launch_retry:
+        retry_failed_launch();
+        break;
+      case longan::ui_click_type::launch_view_log:
+        open_failure_log();
+        break;
+      case longan::ui_click_type::launch_dismiss:
+        longan::ui_launch_failure_dismiss();
+        break;
+      case longan::ui_click_type::crash_log_close:
+        longan::ui_crash_log_hide();
         break;
       case longan::ui_click_type::none:
         break;
@@ -4066,6 +4202,7 @@ struct tiramisu_host
     } else {
       longan::telemetry_purge_queue(g_local_state);
     }
+    restore_launch_failure_card();
     longan::update_check_start_async();
     if (!install.empty() && longan::settings_get_global().startup_animation &&
         !longan::motion::reduced()) {
@@ -4495,7 +4632,9 @@ struct tiramisu_host
           const i32 wh = trt_mouse_wheel();
           if (wh != 0) {
             const int dir = (wh > 0) ? -1 : 1;
-            if (longan::motion::session.editing)
+            if (longan::ui_crash_log_visible())
+              longan::ui_crash_log_scroll(dir * 3);
+            else if (longan::motion::session.editing)
               longan::motion::editor.move(dir);
             else if (g_screen == longan::UI_SETTINGS && g_set_count > 0) {
               g_set_selected = longan::ui_settings_step(dir);
@@ -4740,6 +4879,14 @@ struct tiramisu_host
         if (!guest_was_running && !reportable_game.empty()) {
           const auto issue = g_launch_issue_code.exchange(-1);
           if (issue != -1) {
+            // The toast above showed the raw line for 3.6 s; leave the card
+            // behind so the failure is still readable once it fades.
+            std::string detail = get_guest_status();
+            const std::string prefix = reportable_game + ": ";
+            if (detail.compare(0, prefix.size(), prefix) == 0)
+              detail = detail.substr(prefix.size());
+            remember_launch_failure(reportable_game, detail,
+                                    static_cast<uint32_t>(issue), false);
             char result[32];
             snprintf(result, sizeof(result), "Code 0x%08x", static_cast<unsigned>(issue));
             longan::ui_feedback_show_failure(reportable_game, result,
@@ -4747,6 +4894,9 @@ struct tiramisu_host
             reportable_game.clear();
           }
         }
+        if (longan::ui_launch_failure_take_dismissed())
+          longan::launch_failure_store(g_local_state,
+                                       longan::launch_failure_state::dismissed, {});
         longan::ui_feedback_poll();
         // Surface a pending update notification once the launcher is idle
         // and no other modal owns the screen.
@@ -4799,6 +4949,15 @@ struct tiramisu_host
             longan::boot_anim_skip();
             a_btn = b_btn = true;  // latch so skip press never launches a game
           }
+        } else if (!g_guest_running.load() && longan::ui_crash_log_visible()) {
+          if (step_up) longan::ui_crash_log_scroll(-3);
+          if (step_dn) longan::ui_crash_log_scroll(3);
+          if ((want_back && !b_btn) || (want_go && !a_btn))
+            longan::ui_crash_log_hide();
+          a_btn = want_go;
+          b_btn = want_back;
+          x_btn = want_x;
+          y_btn = want_st;
         } else if (!g_guest_running.load() && longan::ui_feedback_visible()) {
           static bool feedback_erase_held = false;
           static bool feedback_enter_held = false;
@@ -4859,7 +5018,10 @@ struct tiramisu_host
           if ((step_rt || step_dn) && !g_games.empty() && g_selected + 1 < (int)g_games.size()) ++g_selected;
           if (want_go && !a_btn) {
             a_btn = true;
-            if (g_setup_active && g_setup_done) {
+            if (longan::ui_launch_failure_visible()) {
+              // The failure card is the focused thing on Home: A retries it.
+              retry_failed_launch();
+            } else if (g_setup_active && g_setup_done) {
               g_setup_active = false;
               longan::ui_dismiss_first_run();
             } else if (!g_setup_active && !g_games.empty()) {
@@ -4877,13 +5039,19 @@ struct tiramisu_host
           } else if (!want_go) a_btn = false;
           if (want_x && !x_btn) {
             x_btn = true;
-            longan::ui_sfx_confirm();
-            cycle_selected_exe(g_selected, 1);
+            if (longan::ui_launch_failure_visible()) {
+              open_failure_log();
+            } else {
+              longan::ui_sfx_confirm();
+              cycle_selected_exe(g_selected, 1);
+            }
           } else if (!want_x) x_btn = false;
           if (want_st && !y_btn) {
             y_btn = true;
             on_screen_enter(longan::UI_TOOLS);
           } else if (!want_st) y_btn = false;
+          if (longan::ui_launch_failure_visible() && want_back && !b_btn)
+            longan::ui_launch_failure_dismiss();
           b_btn = want_back;
         } else if (!g_guest_running.load() && g_screen == longan::UI_LIBRARY) {
           // Clear expired 2-step delete confirmation automatically
@@ -5380,6 +5548,7 @@ struct tiramisu_host
               g_running_game_name = want;
               reportable_game = want;
               g_launch_issue_code.store(-1);
+              note_launch_started(want);
               g_guest_running.store(true);
               longan::ui_set_running_game(true, u82ws(want));
               const std::string exe = request.executable.empty() ? ge.exe : request.executable;

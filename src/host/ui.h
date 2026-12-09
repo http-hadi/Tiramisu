@@ -112,6 +112,24 @@ int ui_settings_next_section();
 // Sleek top-center glassmorphic toast banner (auto-fades after duration_sec)
 void ui_toast(std::wstring message, float duration_sec = 3.2f);
 
+// Persistent failed-launch card on Home and Library. Shown when a guest ends
+// with a failure and stays until dismissed (or the next launch starts), so a
+// failure is still explainable after the 3.6 s toast is gone. host_fault
+// means the whole app died with the game. ui_launch_failure_take_dismissed()
+// is consumed once by main.cpp to persist the dismissal.
+void ui_launch_failure_show(const std::string& game, const std::string& detail,
+                            uint32_t code, bool host_fault);
+void ui_launch_failure_dismiss();
+void ui_launch_failure_clear();  // next launch: hide, do not record a dismissal
+bool ui_launch_failure_visible();
+bool ui_launch_failure_take_dismissed();
+
+// Full-screen crash report reader the card's View log button opens.
+void ui_crash_log_show(std::wstring title, std::vector<std::wstring> lines);
+void ui_crash_log_hide();
+bool ui_crash_log_visible();
+void ui_crash_log_scroll(int delta);
+
 // Real Xbox storage telemetry (from GetDiskFreeSpaceExA)
 void ui_set_storage(double used_gb, double total_gb);
 void ui_set_usb_devices(std::vector<std::wstring> volume_summaries,
@@ -238,7 +256,11 @@ enum class ui_click_type {
   telemetry_opt_in,
   telemetry_opt_out,
   update_later,
-  update_download
+  update_download,
+  launch_retry,
+  launch_view_log,
+  launch_dismiss,
+  crash_log_close
 };
 struct ui_click {
   ui_click_type type;

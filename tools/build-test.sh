@@ -1122,6 +1122,14 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_crash_report"
 "$out/test_crash_report"
 
+# --- 49a. Failed-launch card record: code -> plain words (127, 0xC0000005,
+#          0xC0000094, host fault, unknown), and the on-disk record that lets
+#          a launch which took the host down explain itself next boot ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_launch_failure.cpp src/host/launch_failure.cpp \
+  -o "$out/test_launch_failure"
+"$out/test_launch_failure"
+
 # --- 49b. Anonymous telemetry: queue, JSON shape, caps, opt-out purge ---
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_telemetry.cpp src/host/telemetry.cpp src/host/crash_report.cpp \
