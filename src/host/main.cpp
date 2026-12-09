@@ -25,6 +25,7 @@
 #include "webxfer.h"
 #include "host_autopilot.h"
 #include "settings.h"
+#include "tfx_hotkey.h"
 #include "crash_report.h"
 #include "launch_failure.h"
 #include "telemetry.h"
@@ -184,6 +185,18 @@ std::atomic<ULONGLONG> g_f8_edge_ms{0};
 std::atomic<bool> g_f9_down{false};
 std::atomic<bool> g_f9_pressed{false};
 std::atomic<ULONGLONG> g_f9_edge_ms{0};
+// F6 / Shift+F6 / F7 — the TFX hotkeys. Same shape as F8/F9: a down latch,
+// an edge timestamp and the 120 ms debounce, latched in
+// handle_host_cursor_key (which runs with or without a guest) and acted on
+// in the host loop. g_f6_shift_pressed remembers whether Shift was held at
+// the instant of the F6 press, because the loop may run after it is up.
+std::atomic<bool> g_f6_down{false};
+std::atomic<bool> g_f6_pressed{false};
+std::atomic<bool> g_f6_shift_pressed{false};
+std::atomic<ULONGLONG> g_f6_edge_ms{0};
+std::atomic<bool> g_f7_down{false};
+std::atomic<bool> g_f7_pressed{false};
+std::atomic<ULONGLONG> g_f7_edge_ms{0};
 std::atomic<bool> g_km_keys[256]{};
 bool g_booted = false;
 bool g_setup_done = false;      // first-run setup screen flag
@@ -414,6 +427,33 @@ inline bool handle_host_cursor_key(u16 raw_vk, u16 scan, bool ext, bool down) {
     }
     return true;
   }
+  // F6 toggles TFX upscaling, Shift+F6 cycles the upscale mode, F7 cycles
+  // frame generation. Unlike F5 and F9 these are NOT gated on a guest: the
+  // toggle has to work from the dashboard as well as mid-game. The decision
+  // code (latch, 120 ms debounce, Shift sampled at the press) is
+  // tfx_hotkey_decide(); the press edge is latched here and acted on in the
+  // host loop, where ui_toast and the settings write belong.
+  if (raw_vk == longan::k_tfx_hotkey_f6_vk) {
+    const longan::tfx_hotkey_action act = longan::tfx_hotkey_decide(
+        g_f6_down, g_f6_edge_ms,
+        {raw_vk, down, GetTickCount64(), trt_key_down(0xA0) || trt_key_down(0xA1),
+         g_guest_running.load()});
+    if (act == longan::tfx_hotkey_action::toggle ||
+        act == longan::tfx_hotkey_action::cycle_mode) {
+      g_f6_shift_pressed.store(act == longan::tfx_hotkey_action::cycle_mode);
+      g_f6_pressed.store(true);  // consumed by the host loop
+    }
+    return true;
+  }
+  if (raw_vk == longan::k_tfx_hotkey_f7_vk) {
+    if (longan::tfx_hotkey_decide(g_f7_down, g_f7_edge_ms,
+                                  {raw_vk, down, GetTickCount64(), false,
+                                   g_guest_running.load()}) ==
+        longan::tfx_hotkey_action::cycle_frame_gen) {
+      g_f7_pressed.store(true);  // consumed by the host loop
+    }
+    return true;
+  }
   const u16 nvk = normalize_numpad_vk(raw_vk, scan, ext);
   if (is_numpad_cursor_vk(nvk)) {
     if (nvk < 256) g_km_keys[nvk].store(down);
@@ -436,8 +476,8 @@ void refresh_control_hint() {
       ? std::string()
       : ("  |  /controls " + g_control_code_cached);
   const std::string text = g_kbd_mouse_mode
-      ? ("CURSOR ON (Cyan | F8: off | Arrows+Space | Numpad)" + code_part)
-      : ("F8: Cursor Mode | Numpad: Mouse" + code_part);
+      ? ("CURSOR ON (Cyan | F8: off | Arrows+Space | Numpad | F6: TFX)" + code_part)
+      : ("F8: Cursor Mode | Numpad: Mouse | F6: TFX" + code_part);
   longan::ui_set_control_hint(u82ws(text));
 }
 
@@ -4004,6 +4044,10 @@ struct tiramisu_host
     longan::usb_storage::init(g_local_state, g_games_dir, install);
     refresh_storage_stats();
     longan::log_open(install);
+    // Settings-side failures (a hotkey change that could not reach
+    // settings.ini) land in the session log rather than being dropped: the
+    // offline tests link settings.cpp without this logger.
+    longan::settings_set_log_sink(&longan::log_line);
     char line[256];
     snprintf(line, sizeof(line), "tiramisu boot: pkg=%s state=%s",
              install.c_str(), g_local_state.c_str());
@@ -4704,6 +4748,39 @@ struct tiramisu_host
           refresh_control_hint();
           longan::log_line(g_kbd_mouse_mode ? "input: keyboard-mouse cursor mode ON (F8)"
                                             : "input: keyboard-mouse cursor mode OFF (F8)");
+        }
+        // F6 / Shift+F6 / F7 — TFX upscaling and the two settings players
+        // reach for mid-game. The press edge was latched in
+        // handle_host_cursor_key, so this runs whether or not a guest is up
+        // (unlike F9, which is consumed inside the guest-running branch
+        // below), and it runs here where ui_toast and the settings write
+        // have always run.
+        if (g_f6_pressed.exchange(false)) {
+          if (g_f6_shift_pressed.exchange(false)) {
+            const std::string mode = longan::trt_settings_cycle_tfx_mode();
+            longan::ui_toast(L"TFX mode: " + u82ws(mode), 3.0f);
+            longan::log_line(("tfx: hotkey Shift+F6 -> " + mode).c_str());
+          } else {
+            const bool on = longan::trt_settings_toggle_tfx_upscale();
+            if (on) {
+              const std::string mode = longan::trt_settings_tfx_mode();
+              int w = longan::trt_settings_tfx_internal_width();
+              int h = longan::trt_settings_tfx_internal_height();
+              if (w <= 0 || h <= 0) trt_display_size(&w, &h);  // 0x0 = native
+              longan::ui_toast(L"TFX ON — " + u82ws(mode) + L", " +
+                                   std::to_wstring(w) + L"x" + std::to_wstring(h),
+                               3.0f);
+              longan::log_line(("tfx: hotkey F6 -> ON (" + mode + ")").c_str());
+            } else {
+              longan::ui_toast(L"TFX OFF", 3.0f);
+              longan::log_line("tfx: hotkey F6 -> OFF");
+            }
+          }
+        }
+        if (g_f7_pressed.exchange(false)) {
+          const std::string frame_gen = longan::trt_settings_cycle_tfx_frame_gen();
+          longan::ui_toast(L"TFX frame gen: " + u82ws(frame_gen), 3.0f);
+          longan::log_line(("tfx: hotkey F7 -> " + frame_gen).c_str());
         }
         {
           const bool shift_held = trt_key_down(0x10 /*VK_SHIFT*/) ||

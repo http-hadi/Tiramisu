@@ -148,6 +148,12 @@ bool apply_dashboard_settings(std::string_view input, host_settings& settings);
 
 // Persist global defaults and recompute the effective launch settings.
 bool settings_store(const host_settings& s, const std::string& local_state);
+// Sink for settings-side failures: a hotkey change that could not be written
+// back to settings.ini. The host registers longan::log_line here at boot;
+// the offline tests link settings.cpp without a logger and leave it null,
+// which drops the message instead of dragging the logger into the link. A
+// save error must never block input or throw.
+void settings_set_log_sink(void (*sink)(const char*));
 host_settings settings_get_global();
 void settings_clear_profile();
 // Apply per-game TFX defaults mined from data/game-needs.json underneath user
@@ -230,6 +236,20 @@ extern "C" int trt_settings_tfx_frame_gen_int();
 extern "C" int trt_settings_tfx_profile_fg_int();
 extern "C" int trt_settings_tfx_profile_depth_int();
 extern "C" const char* trt_settings_tfx_profile_reason_str();
+
+// ---- TFX hotkeys (F6 / Shift+F6 / F7) ----
+// Flip the global upscaling toggle in the live and the persisted settings
+// and write settings.ini. Returns the new value. A failed write is reported
+// through settings_set_log_sink and the live value stays flipped, so a full
+// disk costs the player a re-press, never the toggle they just made.
+bool trt_settings_toggle_tfx_upscale();
+// Advance auto -> fsr1 -> integer -> rcas -> auto in the live and the
+// persisted settings, write settings.ini, and return the new mode. A mode
+// outside that list is rejected back to auto rather than guessed forward.
+std::string trt_settings_cycle_tfx_mode();
+// Advance off -> auto -> on -> off in the live and the persisted settings,
+// write settings.ini, and return the new value.
+std::string trt_settings_cycle_tfx_frame_gen();
 
 } // namespace longan
 

@@ -1,6 +1,8 @@
 // tiramisu/src/host/settings.cpp
 #include "settings.h"
 
+#include "tfx_hotkey.h"
+
 #include "../trt/trt.h"
 
 #include <cctype>
@@ -1460,6 +1462,88 @@ extern "C" const char* trt_settings_tfx_profile_reason_str() {
   static thread_local std::string buf;
   buf = g_needs_tfx_fg_reason;
   return buf.c_str();
+}
+
+// ---- TFX hotkeys (F6 / Shift+F6 / F7): change one knob, write it back ----
+// The cycle orders come from tfx_next_mode / tfx_next_frame_gen in
+// tfx_hotkey.h, so the order the toast promises and the order settings.ini
+// records cannot drift apart; these functions persist whatever they return.
+// settings.cpp is also linked standalone by the offline settings tests,
+// which have no logger, so a failed write is reported through a sink the
+// host registers instead of a direct log_line call.
+static void (*g_log_sink)(const char*) = nullptr;
+
+void settings_set_log_sink(void (*sink)(const char*)) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  g_log_sink = sink;
+}
+
+// Report without holding g_mu: the sink logs on its own lock and may read
+// settings back, and a save error must never be able to deadlock the key
+// handler that produced it.
+static void settings_report_failure(const char* message) {
+  void (*sink)(const char*) = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    sink = g_log_sink;
+  }
+  if (sink) sink(message);
+}
+
+// Write the globals back to <LocalState>\settings.ini. The caller must not
+// hold g_mu: settings_local_state() and settings_store() both take it.
+// Returns false when there is no LocalState yet or the write failed — the
+// caller has already changed the live value, which is the point: a save
+// error costs a re-press, never the change itself.
+static bool persist_global_settings() {
+  const std::string dir = settings_local_state();
+  if (dir.empty()) return false;
+  return settings_store(settings_get_global(), dir);
+}
+
+bool trt_settings_toggle_tfx_upscale() {
+  bool on;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    on = !g_live.tfx_upscale;
+    g_live.tfx_upscale = on;  // live first: the next presented frame reads it
+    g_base.tfx_upscale = on;  // ... and base, so the next session keeps it
+  }
+  if (!persist_global_settings()) {
+    settings_report_failure(
+        "settings: could not persist tfx_upscale (kept for this session)");
+  }
+  return on;
+}
+
+std::string trt_settings_cycle_tfx_mode() {
+  std::string mode;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    mode = tfx_next_mode(g_live.tfx_mode);
+    g_live.tfx_mode = mode;
+    g_base.tfx_mode = mode;
+  }
+  if (!persist_global_settings()) {
+    settings_report_failure(
+        "settings: could not persist tfx_mode (kept for this session)");
+  }
+  return mode;
+}
+
+std::string trt_settings_cycle_tfx_frame_gen() {
+  std::string mode;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    mode = tfx_next_frame_gen(g_live.tfx_frame_gen);
+    g_live.tfx_frame_gen = mode;
+    g_base.tfx_frame_gen = mode;
+  }
+  if (!persist_global_settings()) {
+    settings_report_failure(
+        "settings: could not persist tfx_frame_gen (kept for this session)");
+  }
+  return mode;
 }
 
 extern "C" int trt_settings_frame_rate_cap_int() {

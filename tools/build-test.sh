@@ -1147,6 +1147,16 @@ clang++ -std=c++20 -O2 -Wall -no-pie -I src/trt \
   -o "$out/test_tfx"
 "$out/test_tfx"
 
+# --- 49ad. TFX hotkeys (F6 / Shift+F6 / F7): the press-edge state machine
+#           handle_host_cursor_key drives (120 ms debounce, auto-repeat, Shift
+#           sampled at the press, the same answer with and without a guest),
+#           plus the mode/frame-gen cycles and the settings.ini write the
+#           toggle performs -- and the report when that write fails ---
+clang++ -std=c++20 -O2 -Wall -no-pie \
+  tests/test_tfx_hotkey.cpp src/host/settings.cpp \
+  -o "$out/test_tfx_hotkey"
+"$out/test_tfx_hotkey"
+
 # --- 49b. Anonymous telemetry: queue, JSON shape, caps, opt-out purge ---
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_telemetry.cpp src/host/telemetry.cpp src/host/crash_report.cpp \
