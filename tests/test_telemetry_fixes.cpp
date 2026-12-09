@@ -787,6 +787,7 @@ static void test_game_api_resolutions() {
       {"dinput.dll", "DirectInputCreateA"},
       {"vcruntime140.dll", "__telemetry_main_invoke_trigger"},
       {"vcruntime140.dll", "__telemetry_main_return_trigger"},
+      {"vcruntime140.dll", "__DestructExceptionObject"},
       {"USER32.dll", "IsWindowArranged"},
       {"USER32.dll", "ChangeWindowMessageFilter"},
       {"USER32.dll", "GetPointerFrameTouchInfoHistory"},
@@ -6144,6 +6145,87 @@ static void test_vc10_jvm_gap() {
   }
 }
 
+// Balatro 0.2.46.0 (love.dll + lua51.dll + SDL2): lua51.dll throws during
+// startup, the C++ EH cleanup calls vcruntime140!__DestructExceptionObject,
+// and because that import was missing the call went nowhere -- guest_fault
+// 0xc0000005 at lua51.dll+0x55ec0, phase native_entry, 0 presents. Offline
+// check: drive the registered entry point through the same resolver the
+// loader uses, with a synthetic Win64 EXCEPTION_RECORD.
+static int g_vcr_dtor_calls = 0;
+static void* g_vcr_dtor_obj = nullptr;
+static void TRT_GUEST_ABI vcr_test_dtor(void* obj) {
+  ++g_vcr_dtor_calls;
+  g_vcr_dtor_obj = obj;
+}
+
+static void test_vcruntime_destruct_exception_object() {
+  using DestructFn = void(TRT_GUEST_ABI*)(u64);
+  auto destruct = resolve_fn<DestructFn>("vcruntime140.dll",
+                                         "__DestructExceptionObject");
+  check(destruct != nullptr,
+        "vcruntime140.dll __DestructExceptionObject resolves");
+  check(resolve_fn<void*>("vcruntime140_app.dll", "__DestructExceptionObject") &&
+            resolve_fn<void*>("vcruntime140_1.dll", "__DestructExceptionObject") &&
+            resolve_fn<void*>("vcruntime140_1_app.dll",
+                              "__DestructExceptionObject"),
+        "vcruntime140 _app/_1 variants share __DestructExceptionObject");
+  if (!destruct) return;
+
+  // Guest EXCEPTION_RECORD layout (Win64, 152 bytes): code, flags, record,
+  // address, num_params, alignment, info[15].
+  struct guest_exception_record {
+    u32 code;
+    u32 flags;
+    u64 record;
+    u64 address;
+    u32 num_params;
+    u32 alignment;
+    u64 info[15];
+  };
+  static_assert(sizeof(guest_exception_record) == 152,
+                "Win64 EXCEPTION_RECORD is 152 bytes");
+  // Wine dlls/msvcrt/cxx.h exception type descriptor: flags, destructor
+  // RVA, custom handler, type_info_table.
+  struct cxx_exception_type {
+    u32 flags;
+    u32 destructor;
+    u32 custom_handler;
+    u32 type_info_table;
+  };
+  static_assert(sizeof(cxx_exception_type) == 16,
+                "C++ exception type descriptor is 16 bytes");
+
+  // Null guest VA returns silently and touches nothing.
+  g_vcr_dtor_calls = 0;
+  g_vcr_dtor_obj = nullptr;
+  destruct(0);
+  check(g_vcr_dtor_calls == 0,
+        "__DestructExceptionObject with a null record VA returns cleanly");
+
+  u8 object[8] = {};
+  cxx_exception_type type{};
+  guest_exception_record rec{};
+  rec.code = 0xe06d7363u;  // EXCEPTION_CPP / MSVC C++ throw
+  rec.num_params = 4;      // CXX_USE_RVA: magic, object, ThrowInfo, image base
+  rec.info[1] = (u64)(uintptr_t)object;
+  rec.info[2] = (u64)(uintptr_t)&type;
+  // The type's destructor is an RVA into the image base held in info[3] and
+  // must be non-zero (zero means "no destructor"), so pin the base one byte
+  // below the test destructor.
+  rec.info[3] = (u64)(uintptr_t)&vcr_test_dtor - 1;
+  type.destructor = 1;
+
+  destruct((u64)(uintptr_t)&rec);
+  check(g_vcr_dtor_calls == 1 && g_vcr_dtor_obj == (void*)object,
+        "__DestructExceptionObject runs the thrown object's destructor once");
+
+  // A non-C++ record code is ignored: no destructor, no crash, no free.
+  rec.code = 0xc0000005u;  // EXCEPTION_ACCESS_VIOLATION
+  destruct((u64)(uintptr_t)&rec);
+  check(g_vcr_dtor_calls == 1,
+        "__DestructExceptionObject ignores a non-C++ record code");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -6305,6 +6387,7 @@ int main(int argc, char** argv) {
   test_steamclient64_synthesis();
   test_mss64_miles_exports();
   test_vc10_jvm_gap();
+  test_vcruntime_destruct_exception_object();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

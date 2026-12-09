@@ -3400,6 +3400,11 @@ static void* TRT_GUEST_ABI crt___current_exception_context(void) {
   return nullptr;
 }
 
+// Forward: __DestructExceptionObject is defined below the registration
+// tables, next to pe64_destruct_exception_object() (same pattern as
+// crt__purecall above).
+static void TRT_GUEST_ABI crt___DestructExceptionObject(u64 rec_va);
+
 extern "C" int trt_bridge_register_vcruntime_fallback(void) {
   static const trt_named_fn k_vcr_fns[] = {
       {"__telemetry_main_invoke_trigger", (void*)&vcrt_telemetry_noop},
@@ -3426,6 +3431,10 @@ extern "C" int trt_bridge_register_vcruntime_fallback(void) {
       {"_CxxThrowException", (void*)&crt__CxxThrowException},
       {"__C_specific_handler", (void*)&crt___C_specific_handler},
       {"__CxxFrameHandler4", (void*)&crt___C_specific_handler},
+      // Balatro 0.2.46.0: lua51.dll throws during startup and the C++ EH
+      // cleanup calls this; without it the import dangles and the guest
+      // faults 0xc0000005 at lua51.dll+0x55ec0 before the first present.
+      {"__DestructExceptionObject", (void*)&crt___DestructExceptionObject},
       {"__std_terminate", (void*)&crt___std_terminate},
       {"__std_exception_copy", (void*)&crt___std_exception_copy},
       {"__std_exception_destroy", (void*)&crt___std_exception_destroy},
@@ -3918,6 +3927,19 @@ void pe64_exception_ptr_destroy(u64 ep_va) {
 }
 
 }  // namespace
+
+// vcruntime140!__DestructExceptionObject (Wine dlls/msvcrt/except.c:961).
+// Guest passes the VA of an EXCEPTION_RECORD; we run the thrown object's
+// destructor (or the WinRT release) for it and return. The record itself
+// stays owned by the caller -- pe64_exception_ptr_destroy() frees it, this
+// entry point frees nothing. Declared above k_vcr_fns so the table can
+// name it.
+static void TRT_GUEST_ABI crt___DestructExceptionObject(u64 rec_va) {
+  if (!rec_va) return;
+  pe64_exception_record rec;
+  memcpy(&rec, as_ptr(rec_va), sizeof(rec));
+  pe64_destruct_exception_object(rec);
+}
 
 // ---- Concurrency Runtime details (Wine dlls/concrt140/details.c @ 42c95e676ec8)
 // The 15 MSVCP140.dll exports below are the last of the 48-symbol gap list
