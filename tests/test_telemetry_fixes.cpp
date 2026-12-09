@@ -57,6 +57,8 @@ void trt_sync_reset_launch_stats(void);
 u32 TRT_STDCALL trt_GetLastError(void);
 void TRT_STDCALL trt_SetLastError(u32 error);
 int trt_bridge_register_nvapi(void);
+void trt_msvcp140_cnd_thread_exit(void);
+u32 TRT_STDCALL trt_GetCurrentThreadId(void);
 }
 
 static size_t g_pass = 0;
@@ -2716,6 +2718,607 @@ static void test_nebula_query_perf() {
   check(c2 >= c1, "msvcp140 _Query_perf_counter is monotonic");
   // The STL divide the guest performs: ticks-per-second / frequency must not fault.
   check(f != 0 && (1000000000ll / f) == 1, "msvcp140 chrono frequency divides cleanly");
+}
+
+// Nebula (run 20): the last 14 MSVCP140 imports NebulaD11.exe 0.2.45.0 could
+// not resolve. The loader answered stubs, the guest called into them and
+// faulted 0xc0000005 at whichever missing function it reached first (5 offsets,
+// one root cause: the same 48-symbol MSVCP140 gap list). These are the exact
+// win64 names from /tmp/wine_msvcp140.spec @ 42c95e676ec8; the two telemetry
+// strings that were cut off (64/96-char cap) are the spec forms below.
+static void test_run20_msvcp140_imports() {
+  static const char* const k_gap_syms[] = {
+      "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z",
+      "?bad@ios_base@std@@QEBA_NXZ",
+      "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A",
+      "?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QEBA_JXZ",
+      "?id@?$ctype@D@std@@2V0locale@2@A",
+      "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z",
+      "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",
+      "_Cnd_register_at_thread_exit",
+      "_Cnd_unregister_at_thread_exit",
+      "?__ExceptionPtrAssign@@YAXPEAXPEBX@Z",
+      "?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z",
+  };
+  for (const char* s : k_gap_syms) {
+    char lbl[192];
+    snprintf(lbl, sizeof(lbl), "run20 msvcp140 resolve %s", s);
+    check(resolve_fn<void*>("msvcp140.dll", s) != nullptr, lbl);
+  }
+  check(resolve_fn<void*>(
+            "msvcp140.dll",
+            "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z") != nullptr,
+        "run20 msvcp140 resolve rdbuf-set (msvcp120-era mangling)");
+
+  using SbCtor = void*(TRT_GUEST_ABI*)(void*);
+  using SbSetp = void(TRT_GUEST_ABI*)(void*, char*, char*, char*);
+  using SbSetg = void(TRT_GUEST_ABI*)(void*, char*, char*, char*);
+  using SbSgetc = i32(TRT_GUEST_ABI*)(void*);
+  using OsCtor = void*(TRT_GUEST_ABI*)(void*, void*, u8, i32);
+  using IsCtor = void*(TRT_GUEST_ABI*)(void*, void*, u8, i32);
+  using OsInt = void*(TRT_GUEST_ABI*)(void*, i32);
+  using OsInt64 = void*(TRT_GUEST_ABI*)(void*, i64);
+  using OsSb = void*(TRT_GUEST_ABI*)(void*, void*);
+  using IsUint = void*(TRT_GUEST_ABI*)(void*, u32*);
+  using IsRead = void*(TRT_GUEST_ABI*)(void*, char*, i64);
+  using IsGcount = i64(TRT_GUEST_ABI*)(void*);
+  using IsTellg = void*(TRT_GUEST_ABI*)(void*, void*);
+  using IsSeekgPos = void*(TRT_GUEST_ABI*)(void*, const void*);
+  using IosSetstate = void(TRT_GUEST_ABI*)(void*, i32, u8);
+  using IosClear = void(TRT_GUEST_ABI*)(void*, i32, u8);
+  using IosBad = u8(TRT_GUEST_ABI*)(void*);
+  using IosRdbuf = void*(TRT_GUEST_ABI*)(void*);
+  using IosRdbufSet = void*(TRT_GUEST_ABI*)(void*, void*);
+  using CndReg = void(TRT_GUEST_ABI*)(void*, void*, i32*);
+  using CndUnreg = void(TRT_GUEST_ABI*)(void*);
+  using CndSet = void(TRT_GUEST_ABI*)(void*);
+  using EpAssign = void(TRT_GUEST_ABI*)(void*, const void*);
+  using EpCopyExc = void(TRT_GUEST_ABI*)(void*, void*, const void*);
+
+  auto sb_ctor = resolve_fn<SbCtor>("msvcp140.dll",
+      "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ");
+  auto sb_setp = resolve_fn<SbSetp>("msvcp140.dll",
+      "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z");
+  auto sb_setg = resolve_fn<SbSetg>("msvcp140.dll",
+      "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z");
+  auto sb_sgetc = resolve_fn<SbSgetc>("msvcp140.dll",
+      "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ");
+  auto os_ctor = resolve_fn<OsCtor>("msvcp140.dll",
+      "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
+  auto is_ctor = resolve_fn<IsCtor>("msvcp140.dll",
+      "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
+  auto os_int = resolve_fn<OsInt>("msvcp140.dll",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z");
+  auto os_int64 = resolve_fn<OsInt64>("msvcp140.dll",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z");
+  auto os_sb = resolve_fn<OsSb>("msvcp140.dll",
+      "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z");
+  auto is_uint = resolve_fn<IsUint>("msvcp140.dll",
+      "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z");
+  auto is_read = resolve_fn<IsRead>("msvcp140.dll",
+      "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z");
+  auto is_gcount = resolve_fn<IsGcount>("msvcp140.dll",
+      "?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QEBA_JXZ");
+  auto is_tellg = resolve_fn<IsTellg>("msvcp140.dll",
+      "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@U_Mbstatet@@@2@XZ");
+  auto is_seekg_pos = resolve_fn<IsSeekgPos>("msvcp140.dll",
+      "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z");
+  auto ios_setstate = resolve_fn<IosSetstate>("msvcp140.dll",
+      "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z");
+  auto ios_clear = resolve_fn<IosClear>("msvcp140.dll",
+      "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z");
+  auto ios_bad = resolve_fn<IosBad>("msvcp140.dll", "?bad@ios_base@std@@QEBA_NXZ");
+  auto ios_rdbuf = resolve_fn<IosRdbuf>("msvcp140.dll",
+      "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ");
+  auto ios_rdbuf_set = resolve_fn<IosRdbufSet>("msvcp140.dll",
+      "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z");
+  auto cnd_init = resolve_fn<CndSet>("msvcp140.dll", "_Cnd_init_in_situ");
+  auto cnd_destroy = resolve_fn<CndSet>("msvcp140.dll", "_Cnd_destroy_in_situ");
+  auto cnd_reg = resolve_fn<CndReg>("msvcp140.dll", "_Cnd_register_at_thread_exit");
+  auto cnd_unreg = resolve_fn<CndUnreg>("msvcp140.dll", "_Cnd_unregister_at_thread_exit");
+  auto ep_assign = resolve_fn<EpAssign>("msvcp140.dll",
+      "?__ExceptionPtrAssign@@YAXPEAXPEBX@Z");
+  auto ep_copyexc = resolve_fn<EpCopyExc>("msvcp140.dll",
+      "?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z");
+  if (!sb_ctor || !sb_setp || !sb_setg || !os_ctor || !is_ctor || !os_int ||
+      !os_int64 || !os_sb || !is_uint || !is_read || !is_gcount || !is_tellg ||
+      !is_seekg_pos || !ios_setstate || !ios_clear || !ios_bad || !ios_rdbuf ||
+      !ios_rdbuf_set || !cnd_init || !cnd_destroy || !cnd_reg || !cnd_unreg ||
+      !ep_assign || !ep_copyexc) {
+    return;
+  }
+
+  // ---- basic_ostream::operator<<(int) / operator<<(__int64) ----
+  alignas(8) u8 os_mem[128]{};
+  alignas(8) u8 sb_mem[128]{};
+  char wbuf[128]{};
+  sb_ctor(sb_mem);
+  sb_setp(sb_mem, wbuf, wbuf, wbuf + sizeof(wbuf));
+  check(os_ctor(os_mem, sb_mem, 0, 1) == os_mem, "run20 PE64 ostream ctor");
+  u8* bios = os_mem + 16;  // ostream vbtable displacement (Wine ios.c @140)
+  i32* fmtfl = reinterpret_cast<i32*>(bios + 24);
+  *fmtfl = 0x0200;  // dec
+  os_int(os_mem, 0);
+  os_int(os_mem, -42);
+  os_int(os_mem, 2147483647);
+  check(strcmp(wbuf, "0-422147483647") == 0,
+        "run20 operator<<(int) formats 0 / -42 / INT_MAX");
+  memset(wbuf, 0, sizeof(wbuf));
+  sb_setp(sb_mem, wbuf, wbuf, wbuf + sizeof(wbuf));
+  *fmtfl = 0x0800 | 0x0008 | 0x0004;  // hex | showbase | uppercase
+  os_int(os_mem, 42);
+  check(strcmp(wbuf, "0X2A") == 0, "run20 operator<<(int) honors hex/showbase/uppercase");
+  memset(wbuf, 0, sizeof(wbuf));
+  sb_setp(sb_mem, wbuf, wbuf, wbuf + sizeof(wbuf));
+  *fmtfl = 0x0200;
+  os_int64(os_mem, -9000000000ll);
+  os_int64(os_mem, 1234567890123ll);
+  check(strcmp(wbuf, "-90000000001234567890123") == 0,
+        "run20 operator<<(__int64) formats the full 64-bit value");
+
+  // ---- basic_ostream::operator<<(basic_streambuf<char>*) ----
+  {
+    alignas(8) u8 src_sb[128]{};
+    char src_buf[8] = "abc";
+    sb_ctor(src_sb);
+    sb_setg(src_sb, src_buf, src_buf, src_buf + 3);
+    memset(wbuf, 0, sizeof(wbuf));
+    sb_setp(sb_mem, wbuf, wbuf, wbuf + sizeof(wbuf));
+    *fmtfl = 0x0200;
+    os_sb(os_mem, src_sb);
+    check(strcmp(wbuf, "abc") == 0 && sb_sgetc(src_sb) == -1,
+          "run20 operator<<(streambuf*) copies the source until EOF");
+    memset(wbuf, 0, sizeof(wbuf));
+    sb_setp(sb_mem, wbuf, wbuf, wbuf + sizeof(wbuf));
+    os_sb(os_mem, nullptr);
+    check(ios_bad(bios) != 0 && wbuf[0] == '\0',
+          "run20 operator<<(streambuf*) sets badbit for a null buffer");
+    ios_clear(bios, 0, 0);
+  }
+
+  // ---- basic_istream::operator>>(unsigned int&) ----
+  alignas(8) u8 is_mem[128]{};
+  {
+    char src[32] = "  42x";
+    alignas(8) u8 read_sb[128]{};
+    sb_ctor(read_sb);
+    sb_setg(read_sb, src, src, src + 5);
+    check(is_ctor(is_mem, read_sb, 0, 1) == is_mem, "run20 PE64 istream ctor");
+    i32* is_fmtfl = reinterpret_cast<i32*>(is_mem + 24 + 24);
+    *is_fmtfl = 0x0201;  // dec | skipws
+    u32 out = 0xdeadbeefu;
+    is_uint(is_mem, &out);
+    check(out == 42u && ios_bad(is_mem + 24) == 0,
+          "run20 operator>>(unsigned int) skips whitespace and parses 42");
+    char next = 0;
+    is_read(is_mem, &next, 1);
+    check(next == 'x', "run20 operator>>(unsigned int) leaves the stream at the first non-digit");
+  }
+  {
+    char src[16] = "0x1f";
+    alignas(8) u8 read_sb[128]{};
+    sb_ctor(read_sb);
+    sb_setg(read_sb, src, src, src + 4);
+    is_ctor(is_mem, read_sb, 0, 1);
+    reinterpret_cast<i32*>(is_mem + 24 + 24)[0] = 0x0001;  // skipws, basefield unset
+    u32 out = 0;
+    is_uint(is_mem, &out);
+    check(out == 31u, "run20 operator>>(unsigned int) accepts a 0x prefix when basefield is unset");
+  }
+  {
+    char src[16] = "ff";
+    alignas(8) u8 read_sb[128]{};
+    sb_ctor(read_sb);
+    sb_setg(read_sb, src, src, src + 2);
+    is_ctor(is_mem, read_sb, 0, 1);
+    reinterpret_cast<i32*>(is_mem + 24 + 24)[0] = 0x0800;  // hex
+    u32 out = 0;
+    is_uint(is_mem, &out);
+    check(out == 255u, "run20 operator>>(unsigned int) honors the hex basefield");
+  }
+  {
+    char src[16] = "abc";
+    alignas(8) u8 read_sb[128]{};
+    sb_ctor(read_sb);
+    sb_setg(read_sb, src, src, src + 3);
+    is_ctor(is_mem, read_sb, 0, 1);
+    reinterpret_cast<i32*>(is_mem + 24 + 24)[0] = 0x0201;
+    u32 out = 0xfeedfaceu;
+    is_uint(is_mem, &out);
+    const i32 st = *reinterpret_cast<i32*>(is_mem + 24 + 16);
+    check(out == 0xfeedfaceu && (st & 0x02) != 0,
+          "run20 operator>>(unsigned int) sets failbit and leaves the target alone");
+  }
+  {
+    char src[24] = "4294967296";
+    alignas(8) u8 read_sb[128]{};
+    sb_ctor(read_sb);
+    sb_setg(read_sb, src, src, src + 10);
+    is_ctor(is_mem, read_sb, 0, 1);
+    reinterpret_cast<i32*>(is_mem + 24 + 24)[0] = 0x0201;
+    u32 out = 0x1234u;
+    is_uint(is_mem, &out);
+    const i32 st = *reinterpret_cast<i32*>(is_mem + 24 + 16);
+    check(out == 0x1234u && (st & 0x02) != 0,
+          "run20 operator>>(unsigned int) sets failbit on 32-bit overflow");
+  }
+
+  // ---- gcount ----
+  {
+    char src[16] = "0123456789";
+    alignas(8) u8 gc_sb[128]{};
+    sb_ctor(gc_sb);
+    sb_setg(gc_sb, src, src, src + 10);
+    is_ctor(is_mem, gc_sb, 0, 1);
+    check(is_gcount(is_mem) == 0, "run20 gcount is 0 on a fresh istream");
+    char dst[4]{};
+    is_read(is_mem, dst, 4);
+    check(is_gcount(is_mem) == 4 && memcmp(dst, "0123", 4) == 0,
+          "run20 gcount reports the last read() count");
+  }
+
+  // ---- basic_ios::rdbuf(streambuf*) ----
+  {
+    alignas(8) u8 other_sb[128]{};
+    sb_ctor(other_sb);
+    ios_setstate(bios, 0x04, 0);  // badbit
+    check(ios_bad(bios) != 0, "run20 ios_base::bad reports badbit");
+    void* old = ios_rdbuf_set(bios, other_sb);
+    check(old == sb_mem && ios_rdbuf(bios) == other_sb && ios_bad(bios) == 0,
+          "run20 rdbuf(streambuf*) returns the old buffer, stores the new one, clears state");
+    check(ios_rdbuf_set(bios, sb_mem) == other_sb,
+          "run20 rdbuf(streambuf*) round-trips the previous buffer");
+    ios_clear(bios, 0, 0);
+  }
+
+  // ---- basic_istream::seekg(fpos) ----
+  {
+    struct run20_fpos { i64 off; i64 pos; i32 wchar_; u16 byte; u16 state; };
+    static i64 g_pos = -1;
+    static i64 g_seen = -1;
+    struct custom_seekpos {
+      static void* TRT_GUEST_ABI seekpos(void*, void* ret, const void* in, i32) {
+        const auto* f = static_cast<const run20_fpos*>(in);
+        g_seen = f ? f->off : -2;
+        g_pos = g_seen;
+        auto* out = static_cast<run20_fpos*>(ret);
+        if (out) {
+          out->off = g_pos;
+          out->pos = g_pos;
+          out->wchar_ = 0;
+          out->byte = 0;
+          out->state = 0;
+        }
+        return ret;
+      }
+    };
+    // tellg() observes the position through seekoff (vtable slot 10), not
+    // seekpos (slot 11): without a custom seekoff it returns the base
+    // streambuf's invalid fpos (-1) even after a successful seekg.
+    struct custom_seekoff {
+      static void* TRT_GUEST_ABI seekoff(void*, void* ret, i64 off, i32 way, i32) {
+        i64 pos = (way == 0) ? off : (way == 2) ? 10 + off : g_pos + off;
+        g_pos = pos;
+        auto* out = static_cast<run20_fpos*>(ret);
+        if (out) {
+          out->off = pos;
+          out->pos = pos;
+          out->wchar_ = 0;
+          out->byte = 0;
+          out->state = 0;
+        }
+        return ret;
+      }
+    };
+    static void* g_sb_vt[15]{};
+    alignas(8) u8 sk_sb[128]{};
+    sb_ctor(sk_sb);
+    void* vptr = nullptr;
+    memcpy(&vptr, sk_sb, 8);
+    for (int i = 0; i < 15; ++i)
+      g_sb_vt[i] = reinterpret_cast<void**>(vptr)[i];
+    g_sb_vt[11] = reinterpret_cast<void*>(&custom_seekpos::seekpos);
+    g_sb_vt[10] = reinterpret_cast<void*>(&custom_seekoff::seekoff);
+    void* custom_vt = g_sb_vt;
+    memcpy(sk_sb, &custom_vt, 8);
+    char sk_src[16] = "0123456789";
+    sb_setg(sk_sb, sk_src, sk_src, sk_src + 10);
+    is_ctor(is_mem, sk_sb, 0, 1);
+    run20_fpos want{7, 7, 0, 0, 0};
+    is_seekg_pos(is_mem, &want);
+    run20_fpos got{};
+    is_tellg(is_mem, &got);
+    check(g_seen == 7 && got.off == 7,
+          "run20 seekg(fpos) forwards to seekpos and moves the get position");
+  }
+
+  // ---- _Cnd_register/unregister_at_thread_exit ----
+  {
+    alignas(8) u8 cnd_mem[64]{};
+    cnd_init(cnd_mem);
+    const u64 mtx_key = 0x00007f20c0deull;
+    i32 owned = 0;
+    trt_msvcp140_pe64_mtx_lock(mtx_key);
+    cnd_reg(cnd_mem, reinterpret_cast<void*>(uintptr_t(mtx_key)), &owned);
+    trt_msvcp140_cnd_thread_exit();
+    check(owned == 1, "run20 _Cnd_register_at_thread_exit releases and flags at thread exit");
+    trt_msvcp140_pe64_mtx_lock(mtx_key);
+    trt_msvcp140_pe64_mtx_unlock(mtx_key);
+    owned = 0;
+    trt_msvcp140_pe64_mtx_lock(mtx_key);
+    cnd_reg(cnd_mem, reinterpret_cast<void*>(uintptr_t(mtx_key)), &owned);
+    cnd_unreg(reinterpret_cast<void*>(uintptr_t(mtx_key)));
+    trt_msvcp140_cnd_thread_exit();
+    check(owned == 0, "run20 _Cnd_unregister_at_thread_exit drops the queued release");
+    trt_msvcp140_pe64_mtx_unlock(mtx_key);
+    trt_msvcp140_pe64_mtx_destroy(mtx_key);
+    cnd_destroy(cnd_mem);
+  }
+
+  // ---- std::exception_ptr assign / copy ----
+  {
+    struct ep_t { void* rec; void* ref; };
+    void* rec1 = malloc(152);
+    void* rec2 = malloc(152);
+    i32* ref1 = static_cast<i32*>(malloc(sizeof(i32)));
+    i32* ref2 = static_cast<i32*>(malloc(sizeof(i32)));
+    if (!rec1 || !rec2 || !ref1 || !ref2) {
+      free(rec1); free(rec2); free(ref1); free(ref2);
+      check(false, "run20 exception_ptr test allocation");
+    } else {
+      memset(rec1, 0, 152);
+      memset(rec2, 0, 152);
+      *ref1 = 1;
+      *ref2 = 1;
+      ep_t src{rec1, ref1}, dst{rec2, ref2}, empty{nullptr, nullptr}, fresh{nullptr, nullptr};
+      ep_assign(&dst, &src);
+      check(dst.rec == rec1 && dst.ref == ref1 && *ref1 == 2,
+            "run20 __ExceptionPtrAssign shares the record and bumps the refcount");
+      ep_assign(&dst, &empty);
+      check(dst.rec == nullptr && dst.ref == nullptr && *ref1 == 1,
+            "run20 __ExceptionPtrAssign from an empty ptr drops one reference");
+      ep_assign(&fresh, &src);
+      check(fresh.rec == rec1 && *ref1 == 2,
+            "run20 __ExceptionPtrAssign populates an empty exception_ptr");
+      ep_assign(&src, &src);
+      check(src.rec == rec1 && src.ref == ref1 && *ref1 == 2,
+            "run20 __ExceptionPtrAssign to self is a no-op");
+      ep_assign(&fresh, &empty);
+      ep_assign(&src, &empty);  // last reference: frees rec1/ref1 (dst freed rec2/ref2)
+      check(src.rec == nullptr && src.ref == nullptr,
+            "run20 __ExceptionPtrAssign releasing the last reference empties the ptr");
+    }
+    // A real exception_ptr is empty {0,0} or holds a valid record: {1,1}
+    // is not a state __ExceptionPtrCopyException must tolerate (Wine
+    // destroys the old value first, same as here).
+    ep_t ce{nullptr, nullptr};
+    ep_copyexc(&ce, nullptr, nullptr);
+    check(ce.rec == nullptr && ce.ref == nullptr,
+          "run20 __ExceptionPtrCopyException without an exception type stays empty");
+  }
+
+  // ---- DATA exports: clog and ctype<char>::id ----
+  {
+    auto clog = resolve_fn<u8*>("msvcp140.dll",
+        "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A");
+    auto cerr_obj = resolve_fn<u8*>("msvcp120.dll",
+        "?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A");
+    auto cout_obj = resolve_fn<u8*>("msvcp120.dll",
+        "?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A");
+    auto ctype_id = resolve_fn<u64*>("msvcp140.dll", "?id@?$ctype@D@std@@2V0locale@2@A");
+    auto codecvt_id = resolve_fn<u64*>("msvcp120.dll", "?id@?$codecvt@_WDH@std@@2V0locale@2@A");
+    check(clog != nullptr && reinterpret_cast<uintptr_t>(clog) % 8 == 0,
+          "run20 std::clog DATA export is an aligned live object");
+    if (clog) {
+      void* sb = ios_rdbuf(clog + 16);
+      u64 tie = 0;
+      memcpy(&tie, clog + 16 + 80, 8);
+      check(sb != nullptr && sb != ios_rdbuf(cerr_obj ? cerr_obj + 16 : nullptr),
+            "run20 std::clog owns its own stderr streambuf (not cerr's)");
+      check(cout_obj && tie == reinterpret_cast<u64>(cout_obj),
+            "run20 std::clog is tied to std::cout");
+    }
+    check(ctype_id != nullptr && ctype_id != codecvt_id && *ctype_id == 0,
+          "run20 ctype<char>::id is a distinct zero-initialized locale::id");
+  }
+}
+
+// Nebula (run 20, Concurrency Runtime group): the last 15 of the 48 MSVCP140
+// imports NebulaD11.exe 0.2.45.0 could not resolve. Resolving them is not the
+// whole fix - the guest calls them, so the chore queue has to actually run a
+// chore on a pool thread and _CallInContext has to actually invoke the stored
+// std::function<void()> and destroy the by-value temporary.
+static std::atomic<int> g_concrt_chore_runs{0};
+static void* g_concrt_chore_arg = nullptr;
+static u32 g_concrt_chore_tid = 0;
+static void TRT_GUEST_ABI concrt_test_chore(void* arg) {
+  g_concrt_chore_arg = arg;
+  g_concrt_chore_tid = trt_GetCurrentThreadId();
+  g_concrt_chore_runs.fetch_add(1);
+}
+static int g_concrt_fn_calls = 0;
+static int g_concrt_delete_flags = -1;
+static void* g_concrt_delete_impl = nullptr;
+static void TRT_GUEST_ABI concrt_test_do_call(void* impl) {
+  (void)impl;
+  ++g_concrt_fn_calls;
+}
+static void TRT_GUEST_ABI concrt_test_delete_this(void* impl, u32 dealloc) {
+  g_concrt_delete_impl = impl;
+  g_concrt_delete_flags = (int)dealloc;
+}
+
+static void test_run20_concrt_details() {
+  static const char* const k_concrt_syms[] = {
+      "??0task_continuation_context@Concurrency@@AEAA@XZ",
+      "?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ",
+      "?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ",
+      "?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z",
+      "?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ",
+      "?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ",
+      "?_LogCancelTask@_TaskEventLogger@details@Concurrency@@QEAAXXZ",
+      "?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z",
+      "?_LogTaskCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ",
+      "?_LogTaskExecutionCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ",
+      "?_LogWorkItemCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ",
+      "?_LogWorkItemStarted@_TaskEventLogger@details@Concurrency@@QEAAXXZ",
+      "?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z",
+      "?_ReportUnobservedException@details@Concurrency@@YAXXZ",
+      "?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z",
+  };
+  for (const char* s : k_concrt_syms) {
+    char lbl[192];
+    snprintf(lbl, sizeof(lbl), "run20 concrt resolve %s", s);
+    check(resolve_fn<void*>("msvcp140.dll", s) != nullptr, lbl);
+  }
+
+  auto get_tid = resolve_fn<u32(TRT_GUEST_ABI*)()>("kernel32.dll", "GetCurrentThreadId");
+  auto cc_tid = resolve_fn<u32(TRT_GUEST_ABI*)()>(
+      "msvcp140.dll", "?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ");
+  auto tc_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "??0task_continuation_context@Concurrency@@AEAA@XZ");
+  auto ctx_capture = resolve_fn<void(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ");
+  auto ctx_reset = resolve_fn<void(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ");
+  auto ctx_call = resolve_fn<void(TRT_GUEST_ABI*)(void*, void*, u8)>(
+      "msvcp140.dll",
+      "?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z");
+  auto sched = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z");
+  auto release = resolve_fn<void(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z");
+  if (!get_tid || !cc_tid || !tc_ctor || !ctx_capture || !ctx_reset || !ctx_call ||
+      !sched || !release) {
+    return;
+  }
+
+  // ??0task_continuation_context: an empty (all-zero) continuation context.
+  alignas(8) u8 tcc[16];
+  memset(tcc, 0xAA, sizeof(tcc));
+  tc_ctor(tcc);
+  bool zeroed = true;
+  for (size_t i = 0; i < sizeof(tcc); ++i) {
+    if (tcc[i]) zeroed = false;
+  }
+  check(zeroed, "run20 task_continuation_context ctor zeroes the empty context");
+
+  // ?GetCurrentThreadId@platform: the tid kernel32 reports to the guest.
+  check(cc_tid() == get_tid(),
+        "run20 Concurrency::GetCurrentThreadId matches kernel32 GetCurrentThreadId");
+
+  // _Capture/_Reset record host-side capture state; the guest object's bytes are
+  // concrt-private, so the bridge must not write into them.
+  alignas(8) u8 ctx_cb[16];
+  memset(ctx_cb, 0x5A, sizeof(ctx_cb));
+  ctx_capture(ctx_cb);
+  ctx_reset(ctx_cb);
+  bool untouched = true;
+  for (size_t i = 0; i < sizeof(ctx_cb); ++i) {
+    if (ctx_cb[i] != 0x5A) untouched = false;
+  }
+  check(untouched, "run20 _Capture/_Reset leave the guest _ContextCallback bytes alone");
+
+  // _CallInContext: invoke the stored std::function<void()> and destroy the
+  // by-value temporary via _Delete_this(bool). An in-situ impl ("_Impl points at
+  // the function's own storage") must be destroyed, not deallocated.
+  {
+    alignas(16) u8 func[64];
+    memset(func, 0, sizeof(func));
+    void* vtable[6] = {nullptr, nullptr,
+                       reinterpret_cast<void*>(&concrt_test_do_call), nullptr,
+                       reinterpret_cast<void*>(&concrt_test_delete_this), nullptr};
+    void** impl = reinterpret_cast<void**>(func);
+    impl[0] = vtable;
+    memcpy(func + 56, &impl, sizeof(impl));
+    g_concrt_fn_calls = 0;
+    g_concrt_delete_flags = -1;
+    g_concrt_delete_impl = nullptr;
+    ctx_call(ctx_cb, func, 0);
+    check(g_concrt_fn_calls == 1, "run20 _CallInContext invokes the stored callable");
+    check(g_concrt_delete_impl == reinterpret_cast<void*>(func) &&
+              g_concrt_delete_flags == 0,
+          "run20 _CallInContext destroys an in-situ std::function without deallocating");
+  }
+  {
+    // Real small callables have _Impl at func+offset (small-object buffer),
+    // not func itself: still in-situ, still no deallocation.
+    alignas(16) u8 func[64];
+    memset(func, 0, sizeof(func));
+    void* vtable[6] = {nullptr, nullptr,
+                       reinterpret_cast<void*>(&concrt_test_do_call), nullptr,
+                       reinterpret_cast<void*>(&concrt_test_delete_this), nullptr};
+    void** impl = reinterpret_cast<void**>(func + 8);
+    impl[0] = vtable;
+    memcpy(func + 56, &impl, sizeof(impl));
+    g_concrt_fn_calls = 0;
+    g_concrt_delete_flags = -1;
+    g_concrt_delete_impl = nullptr;
+    ctx_call(ctx_cb, func, 0);
+    check(g_concrt_fn_calls == 1 &&
+              g_concrt_delete_impl == reinterpret_cast<void*>(func + 8) &&
+              g_concrt_delete_flags == 0,
+          "run20 _CallInContext destroys a func+8 in-situ std::function without deallocating");
+  }
+  {
+    alignas(16) u8 empty_fn[64] = {0};
+    g_concrt_fn_calls = 0;
+    ctx_call(ctx_cb, empty_fn, 0);
+    check(g_concrt_fn_calls == 0,
+          "run20 _CallInContext with an empty std::function calls nothing");
+  }
+
+  // _Schedule_chore / _Release_chore: the chore callback must really run, on a
+  // pool thread, with the chore's argument.
+  {
+    void* chore[3] = {nullptr, reinterpret_cast<void*>(&concrt_test_chore),
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(0x1150))};
+    g_concrt_chore_runs.store(0);
+    g_concrt_chore_arg = nullptr;
+    g_concrt_chore_tid = 0;
+    const u32 caller_tid = get_tid();
+    check(sched(chore) == 0, "run20 _Schedule_chore reports success");
+    check(chore[0] != nullptr, "run20 _Schedule_chore stores a work handle");
+    for (int i = 0; i < 3000 && g_concrt_chore_runs.load() == 0; ++i) usleep(1000);
+    check(g_concrt_chore_runs.load() == 1 &&
+              g_concrt_chore_arg == reinterpret_cast<void*>(static_cast<uintptr_t>(0x1150)),
+          "run20 _Schedule_chore actually runs the chore with its argument");
+    check(g_concrt_chore_tid != 0 && g_concrt_chore_tid != caller_tid,
+          "run20 chore callback runs on a pool thread, not the caller");
+    release(chore);
+    check(chore[0] == nullptr, "run20 _Release_chore clears the work handle");
+    release(chore);
+    check(chore[0] == nullptr, "run20 _Release_chore is idempotent on a released chore");
+  }
+
+  // The six _TaskEventLogger sinks record nothing (ETW-only in MSVC) and the two
+  // exception reports surface instead of swallowing: no crash, and the reports
+  // do reach the log.
+  auto log_cancel = resolve_fn<void(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?_LogCancelTask@_TaskEventLogger@details@Concurrency@@QEAAXXZ");
+  auto log_schedule = resolve_fn<void(TRT_GUEST_ABI*)(void*, u8)>(
+      "msvcp140.dll", "?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z");
+  auto report_unhandled = resolve_fn<void(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ");
+  auto report_unobserved = resolve_fn<void(TRT_GUEST_ABI*)()>(
+      "msvcp140.dll", "?_ReportUnobservedException@details@Concurrency@@YAXXZ");
+  std::vector<std::string> logs;
+  g_capture_logs = &logs;
+  if (log_cancel) log_cancel(ctx_cb);
+  if (log_schedule) log_schedule(ctx_cb, 1);
+  if (report_unhandled) report_unhandled(ctx_cb);
+  if (report_unobserved) report_unobserved();
+  g_capture_logs = nullptr;
+  bool saw_holder = false, saw_unobserved = false;
+  for (const auto& l : logs) {
+    if (l.find("unhandled exception in a PPL task") != std::string::npos) saw_holder = true;
+    if (l.find("_ReportUnobservedException") != std::string::npos) saw_unobserved = true;
+  }
+  check(saw_holder, "run20 _ExceptionHolder::ReportUnhandledError surfaces the exception");
+  check(saw_unobserved, "run20 _ReportUnobservedException surfaces the unobserved task");
 }
 
 static void init_minimal_pe32(std::vector<u8>& buf, u32 size_of_image);
@@ -5590,6 +6193,8 @@ int main(int argc, char** argv) {
   test_wineport_crt();
   test_wineport_msvcp140();
   test_nebula_query_perf();
+  test_run20_msvcp140_imports();
+  test_run20_concrt_details();
   test_wineport_msvcp120();
   test_wineport_crt_residuals();
   test_wineport_msvcp_cnd();

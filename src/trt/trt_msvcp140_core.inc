@@ -40,6 +40,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -400,6 +402,16 @@ static bool str_ends_utf8_ci(const char* s) {
   low[n] = '\0';
   return strstr(low, ".65001") != nullptr || strstr(low, "utf-8") != nullptr ||
          strstr(low, "utf8") != nullptr;
+}
+
+// Numeric value of a digit character in `base` (8/10/16), or -1.
+// Wine dlls/msvcp90/locale.c:7457 (num_get_char__Getifld digits table @ 42c95e676ec8).
+static int int_digit_val(i32 ch, int base) {
+  int v = -1;
+  if (ch >= '0' && ch <= '9') v = ch - '0';
+  else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10;
+  else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
+  return (v >= 0 && v < base) ? v : -1;
 }
 
 // Wine dlls/msvcp90/locale.c (num_put_char__Ffmt @ 42c95e676ec8)
@@ -866,6 +878,61 @@ extern "C" u64 trt_msvcp140_basic_ios_tie_get(const trt_msvcp140_env* env, u64 s
   if (!env || !self_va) return 0;
   const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   return env->read_ptr(env->user, self_va + off.bios_stream);
+}
+
+// Wine dlls/msvcp90/ios.c:5913-5924 (basic_ios_char_rdbuf_set @ 42c95e676ec8):
+// store the new streambuf, clear the stream state, return the PREVIOUS buffer.
+extern "C" u64 trt_msvcp140_basic_ios_rdbuf_set(const trt_msvcp140_env* env, u64 self_va,
+                                                u64 sb_va) {
+  if (!env || !self_va) return 0;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 old_va = env->read_ptr(env->user, self_va + off.bios_strbuf);
+  env->write_ptr(env->user, self_va + off.bios_strbuf, sb_va);
+  trt_msvcp140_basic_ios_clear(env, self_va, kIoGoodbit, false);
+  return old_va;
+}
+
+// Wine dlls/msvcp90/ios.c:5512-5516 (ios_base_bad @ 42c95e676ec8):
+// bad() lives on ios_base, whose subobject address is the basic_ios address
+// (basic_ios : ios_base puts the base at offset 0 in both ABIs).
+extern "C" bool trt_msvcp140_ios_base_bad(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return true;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  return (env->read_i32(env->user, self_va + off.ib_state) & kIoBadbit) != 0;
+}
+
+// Wine dlls/msvcp90/ios.c:8394-8398 (basic_istream_char_gcount @ 42c95e676ec8)
+extern "C" i64 trt_msvcp140_basic_istream_gcount(const trt_msvcp140_env* env, u64 self_va) {
+  if (!env || !self_va) return 0;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  return env->read_i64(env->user, self_va + off.is_chcount);
+}
+
+// Wine dlls/msvcp90/ios.c:8443-8470 (basic_istream_char_seekg_fpos @ 42c95e676ec8)
+extern "C" u64 trt_msvcp140_basic_istream_seekg_fpos(const trt_msvcp140_env* env, u64 self_va,
+                                                      u64 fpos_va) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  const i32 state = env->read_i32(env->user, bios_va + off.ib_state);
+  trt_msvcp140_basic_ios_clear(env, bios_va, state & ~kIoEofbit, false);
+  if (fpos_va && istream_sentry_create(env, off, self_va, false)) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    const u64 ret_va = env->alloc(env->user, 24);
+    if (ret_va) {
+      write_fpos_invalid(env, ret_va);
+      if (sb_va && env->vcall_sb_seekpos) {
+        env->vcall_sb_seekpos(env->user, sb_va, ret_va, fpos_va, kModeIn);
+      }
+      if (fpos_is_invalid(env, ret_va)) {
+        trt_msvcp140_basic_ios_setstate(env, bios_va, kIoFailbit, false);
+      }
+      env->free_mem(env->user, ret_va);
+    }
+  }
+  istream_sentry_destroy(env, off, self_va);
+  return self_va;
 }
 
 // ---- basic_istream<char> ----------------------------------------------------
@@ -1335,6 +1402,102 @@ extern "C" u64 trt_msvcp120_basic_istream_read_double(const trt_msvcp140_env* en
   return istream_read_real<double>(env, self_va, dst_va);
 }
 
+// Wine dlls/msvcp90/ios.c:8404-8426 (basic_istream_char_read_uint @ 42c95e676ec8)
+// + locale.c:7582-7608, 7460-7487 (num_get_char_do_get_uint -> do_get_ulong)
+// + locale.c:7381-7490 (num_get_char__Getifld). Parses with the stream's
+// basefield (dec by default, oct for oct, hex for hex or a 0x prefix), accepts
+// a leading sign, and raises failbit on "no digits" or 32-bit overflow, exactly
+// as _Stoulx does for a 32-bit unsigned long.
+extern "C" u64 trt_msvcp120_basic_istream_read_uint(const trt_msvcp140_env* env, u64 self_va,
+                                                    u64 dst_va) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  i32 state = kIoGoodbit;
+
+  if (istream_sentry_create(env, off, self_va, false)) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    if (!sb_va) {
+      state = kIoFailbit | kIoEofbit;
+    } else {
+      const i32 fmtfl = env->read_i32(env->user, bios_va + off.ib_fmtfl);
+      const i32 basefield = fmtfl & kFmtBasefield;
+      int base = (basefield == kFmtOct) ? 8 : (basefield == kFmtHex) ? 16 : 10;
+      bool base_unspecified = (basefield == 0);
+      if (base_unspecified) base = 10;
+
+      char digs[25];
+      size_t ndig = 0;
+      bool neg = false, have_sign = false, error = true, found_zero = false, dest_empty = true;
+      i32 ch = sb_sgetc_inline(env, off, sb_va);
+      if (ch == '+' || ch == '-') {
+        neg = (ch == '-');
+        have_sign = true;
+        ch = sb_snextc_inline(env, off, sb_va);
+      }
+      if (ch == '0') {
+        found_zero = true;
+        ch = sb_snextc_inline(env, off, sb_va);
+        if (ch == 'x' || ch == 'X') {
+          if (base_unspecified || basefield == kFmtHex) {
+            found_zero = false;
+            ch = sb_snextc_inline(env, off, sb_va);
+            base = 16;
+          } else {
+            base = 10;
+          }
+        } else if (base_unspecified) {
+          base = 8;
+        }
+      }
+      for (; ch != -1; ch = sb_snextc_inline(env, off, sb_va)) {
+        if (int_digit_val(ch, base) < 0) break;
+        error = false;
+        if (dest_empty && ch == '0') {
+          found_zero = true;
+          continue;
+        }
+        dest_empty = false;
+        if (ndig + 1 < sizeof(digs)) digs[ndig++] = (char)ch;
+      }
+      if (ch == -1) state |= kIoEofbit;
+
+      if (error && !found_zero) {
+        state |= kIoFailbit;
+      } else {
+        if (error) {
+          digs[0] = '0';
+          ndig = 1;
+        } else if (dest_empty) {
+          digs[0] = '0';
+          ndig = 1;
+        }
+        u64 mag = 0;
+        bool overflow = false;
+        for (size_t i = 0; i < ndig; ++i) {
+          const u64 d = (u64)int_digit_val((u8)digs[i], base);
+          if (mag > (0xffffffffULL - d) / (u64)base) {
+            overflow = true;
+            break;
+          }
+          mag = mag * (u64)base + d;
+        }
+        if (overflow || (neg && mag > 0xffffffffULL)) {
+          state |= kIoFailbit;
+        } else {
+          const u32 v = neg ? (u32)(0u - (u32)mag) : (u32)mag;
+          if (dst_va) env->write_i32(env->user, dst_va, (i32)v);
+        }
+      }
+      (void)have_sign;
+    }
+  }
+  istream_sentry_destroy(env, off, self_va);
+  trt_msvcp140_basic_ios_setstate(env, bios_va, state, false);
+  return self_va;
+}
+
 // Wine dlls/msvcp90/ios.c:6503 (basic_ostream_char_put @ 42c95e676ec8)
 extern "C" u64 trt_msvcp120_basic_ostream_put(const trt_msvcp140_env* env, u64 self_va, u8 ch) {
   if (!env || !self_va) return self_va;
@@ -1429,6 +1592,114 @@ extern "C" u64 trt_msvcp120_basic_ostream_print_bool(const trt_msvcp140_env* env
   }
   ostream_sentry_destroy(env, off, self_va);
   trt_msvcp140_basic_ios_setstate(env, bios_va, err_state, false);
+  return self_va;
+}
+
+namespace {
+
+// Wine dlls/msvcp90/locale.c:8066-8088 (num_put_char__Ifmt @ 42c95e676ec8):
+// build "%[+][#]<size>o|x|X|d" from the ios_base fmtflags.
+void build_int_fmt(char fmt[12], const char* size, i32 fmtfl) {
+  const char* spec = size;
+  char* p = fmt;
+  *p++ = '%';
+  if (fmtfl & kFmtShowpos) *p++ = '+';
+  if (fmtfl & kFmtShowbase) *p++ = '#';
+  while (*spec) *p++ = *spec++;
+  const i32 base = fmtfl & kFmtBasefield;
+  if (base == kFmtOct) {
+    *p++ = 'o';
+  } else if (base == kFmtHex) {
+    *p++ = (fmtfl & kFmtUppercase) ? 'X' : 'x';
+  } else {
+    *p++ = 'd';
+  }
+  *p = '\0';
+}
+
+// Wine dlls/msvcp90/locale.c (num_put_char__Iput @ 42c95e676ec8): padding,
+// fill and internal adjust are shared with the float printer.
+u64 ostream_print_signed_common(const trt_msvcp140_env* env, u64 self_va, const char* fmt,
+                               bool wide, i64 val) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  i32 err_state = kIoGoodbit;
+  if (ostream_sentry_create(env, off, self_va)) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    if (!sb_va) {
+      err_state = kIoBadbit;
+    } else {
+      char tmp[48];
+      int len = wide ? snprintf(tmp, sizeof(tmp), fmt, (long long)val)
+                     : snprintf(tmp, sizeof(tmp), fmt, (int)val);
+      if (len < 0) len = 0;
+      err_state = ostream_emit_padded(env, off, bios_va, sb_va, tmp, len, true);
+    }
+  } else {
+    err_state = kIoBadbit;
+  }
+  ostream_sentry_destroy(env, off, self_va);
+  trt_msvcp140_basic_ios_setstate(env, bios_va, err_state, false);
+  return self_va;
+}
+
+}  // namespace
+
+// Wine dlls/msvcp90/ios.c:8156-8168 & locale.c:8143-8170
+// (basic_ostream_char_print_int / num_put_char_do_put_long @ 42c95e676ec8)
+extern "C" u64 trt_msvcp120_basic_ostream_print_long(const trt_msvcp140_env* env, u64 self_va,
+                                                     i32 val) {
+  if (!env || !self_va) return self_va;
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  char fmt[12];
+  build_int_fmt(fmt, "", env->read_i32(env->user, bios_va + off.ib_fmtfl));
+  return ostream_print_signed_common(env, self_va, fmt, false, val);
+}
+
+// Wine dlls/msvcp90/ios.c:8352-8364 & locale.c:8348-8362
+// (basic_ostream_char_print_int64 / num_put_char_do_put_int64 @ 42c95e676ec8)
+extern "C" u64 trt_msvcp120_basic_ostream_print_int64(const trt_msvcp140_env* env, u64 self_va,
+                                                      i64 val) {
+  if (!env || !self_va) return self_va;
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  char fmt[12];
+  build_int_fmt(fmt, "ll", env->read_i32(env->user, bios_va + off.ib_fmtfl));
+  return ostream_print_signed_common(env, self_va, fmt, true, val);
+}
+
+// Wine dlls/msvcp90/ios.c:6494 (basic_ostream_char_print_streambuf @ 42c95e676ec8):
+// copy every remaining character of `src_sb_va` into this stream.
+extern "C" u64 trt_msvcp120_basic_ostream_print_streambuf(const trt_msvcp140_env* env, u64 self_va,
+                                                          u64 src_sb_va) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  i32 state = kIoBadbit;
+  if (src_sb_va && ostream_sentry_create(env, off, self_va)) {
+    const u64 dst_sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    if (!dst_sb_va) {
+      state = kIoBadbit;
+    } else {
+      for (i32 ch = sb_sgetc_inline(env, off, src_sb_va); ch != -1;
+           ch = sb_snextc_inline(env, off, src_sb_va)) {
+        state = kIoGoodbit;
+        if (trt_msvcp140_streambuf_sputc(env, dst_sb_va, ch) == -1) {
+          state = kIoBadbit;
+          break;
+        }
+      }
+    }
+  }
+  ostream_sentry_destroy(env, off, self_va);
+  env->write_i64(env->user, bios_va + off.ib_wide, 0);
+  trt_msvcp140_basic_ios_setstate(env, bios_va, state, false);
   return self_va;
 }
 
@@ -1998,4 +2269,69 @@ i32 trt_msvcp140_cnd_broadcast(trt_msvcp_cnd_table* tbl, u64 cnd_va) {
   if (!cv) return kCndError;
   cv->notify_all();
   return kCndSuccess;
+}
+
+// Wine dlls/msvcp90/misc.c:915-1013 @ 42c95e676ec8 (_Cnd_register_at_thread_exit /
+// _Cnd_unregister_at_thread_exit / _Cnd_do_broadcast_at_thread_exit).
+// Wine keys the queue by GetCurrentThreadId(); the host equivalent here is the
+// std::thread::id of the host thread running the guest thread (Tiramisu guest
+// threads are host pthreads, see bridge_thread.cpp). The queue itself holds only
+// guest VAs, never host pointers, and is drained from the DLL_THREAD_DETACH
+// notification (trt_msvcp140_cnd_thread_exit).
+namespace {
+
+struct cnd_exit_entry {
+  u64 tid;
+  u64 cnd_va;
+  u64 mtx_va;
+  u64 owned_va;
+};
+
+std::mutex g_cnd_exit_guard;
+std::vector<cnd_exit_entry> g_cnd_exit_list;
+
+u64 cnd_exit_thread_key() {
+  return (u64)std::hash<std::thread::id>{}(std::this_thread::get_id());
+}
+
+}  // namespace
+
+void trt_msvcp140_cnd_register_at_thread_exit(u64 cnd_va, u64 mtx_va, u64 owned_va) {
+  if (!cnd_va) return;
+  std::lock_guard<std::mutex> lk(g_cnd_exit_guard);
+  g_cnd_exit_list.push_back(cnd_exit_entry{cnd_exit_thread_key(), cnd_va, mtx_va, owned_va});
+}
+
+void trt_msvcp140_cnd_unregister_at_thread_exit(u64 mtx_va) {
+  std::lock_guard<std::mutex> lk(g_cnd_exit_guard);
+  for (size_t i = 0; i < g_cnd_exit_list.size();) {
+    if (g_cnd_exit_list[i].mtx_va != mtx_va) {
+      ++i;
+      continue;
+    }
+    g_cnd_exit_list.erase(g_cnd_exit_list.begin() + (std::ptrdiff_t)i);
+  }
+}
+
+void trt_msvcp140_cnd_do_broadcast_at_thread_exit(const trt_msvcp140_env* env,
+                                                  trt_msvcp_cnd_table* tbl) {
+  if (!env || !tbl) return;
+  const u64 self = cnd_exit_thread_key();
+  std::vector<cnd_exit_entry> mine;
+  {
+    std::lock_guard<std::mutex> lk(g_cnd_exit_guard);
+    for (size_t i = 0; i < g_cnd_exit_list.size();) {
+      if (g_cnd_exit_list[i].tid != self) {
+        ++i;
+        continue;
+      }
+      mine.push_back(g_cnd_exit_list[i]);
+      g_cnd_exit_list.erase(g_cnd_exit_list.begin() + (std::ptrdiff_t)i);
+    }
+  }
+  for (const cnd_exit_entry& e : mine) {
+    if (e.mtx_va && env->mtx_unlock) env->mtx_unlock(env->user, e.mtx_va);
+    trt_msvcp140_cnd_broadcast(tbl, e.cnd_va);
+    if (e.owned_va) env->write_i32(env->user, e.owned_va, 1);
+  }
 }

@@ -35,6 +35,10 @@ extern std::atomic<u64> g_wa_timed_out;
 // wedged owner.
 extern "C" void trt_cs_stall_probe_pause(void);
 
+// msvcp140 _Cnd_register_at_thread_exit queue: release + notify at thread exit
+// (Wine msvcp_main.c:203, called from the DLL_THREAD_DETACH path).
+extern "C" void trt_msvcp140_cnd_thread_exit(void);
+
 #include <mutex>
 #include <string>
 #include <thread>
@@ -2144,6 +2148,7 @@ void notify_thread_exit_once() {
   if (t_detached) return;
   t_detached = true;
   trt_images_notify_thread(3 /*DLL_THREAD_DETACH*/);
+  trt_msvcp140_cnd_thread_exit();
   trt_fls_on_thread_exit();
   {
     std::lock_guard<std::mutex> lk(g_obj_mu);
@@ -5779,6 +5784,10 @@ struct tp_work_obj {
   int queued = 0;
   int active = 0;
   bool closing = false;
+  // msvcp140 Concurrency chore: the callback has the PPL chore signature
+  // `void (*)(void *arg)` (one argument) instead of PTP_WORK_CALLBACK's
+  // (instance, context, work), so the worker must not pass a callback instance.
+  bool chore = false;
 };
 
 struct tp_task {
@@ -5817,8 +5826,14 @@ void tp_worker_loop() {
         else ++w->active;
       }
       if (run && w->cb) {
-        tp_run_guest_cb(w->cb, (u64)(uintptr_t)&inst, (u64)(uintptr_t)w->ctx,
-                        (u64)(uintptr_t)w, 0, &inst);
+        if (w->chore) {
+          // Concurrency Runtime chore: callback(arg) only, no callback instance
+          // and therefore no automatic cleanup object for the guest.
+          tp_run_guest_cb(w->cb, (u64)(uintptr_t)w->ctx, 0, 0, 0, nullptr);
+        } else {
+          tp_run_guest_cb(w->cb, (u64)(uintptr_t)&inst, (u64)(uintptr_t)w->ctx,
+                          (u64)(uintptr_t)w, 0, &inst);
+        }
       }
       bool can_delete = false;
       {
@@ -6071,6 +6086,30 @@ void TRT_STDCALL trt_CloseThreadpoolWork(void* work_ptr) {
     del_now = (w->queued == 0 && w->active == 0);
   }
   if (del_now) delete w;
+}
+
+// ---- msvcp140 Concurrency Runtime chores -----------------------------------
+// Wine dlls/concrt140/details.c (_Schedule_chore / _Release_chore @ 42c95e676ec8)
+// binds a chore to a Vista threadpool work item: _Schedule_chore creates the
+// work, _Reschedule_chore submits it, the pool runs chore->callback(chore->arg)
+// on a worker thread, and _Release_chore closes the work. Tiramisu's Vista
+// threadpool above is that same pool, so a chore is a tp_work_obj flagged with
+// the one-argument chore callback signature. Returns the work handle (opaque to
+// the guest, handed back verbatim to trt_msvcp140_release_chore) or null.
+extern "C" void* trt_msvcp140_schedule_chore(void* cb, void* arg) {
+  if (!cb) return nullptr;
+  tp_work_obj* w = new tp_work_obj();
+  w->cb = cb;
+  w->ctx = arg;
+  w->chore = true;
+  trt_SubmitThreadpoolWork(w);
+  return w;
+}
+
+extern "C" void trt_msvcp140_release_chore(void* work) {
+  // Deferred delete when the chore is still queued or running (closing flag),
+  // exactly like CloseThreadpoolWork.
+  trt_CloseThreadpoolWork(work);
 }
 
 int TRT_STDCALL trt_TrySubmitThreadpoolCallback(void* pfn, void* ctx, void* env) {

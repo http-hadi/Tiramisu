@@ -58,6 +58,7 @@ extern "C" void* TRT_STDCALL trt_EncodePointer(void* p);
 #  include <emmintrin.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <condition_variable>
@@ -3780,6 +3781,321 @@ trt_msvcp140_env make_pe64_msvcp_env(u32 ver) {
 inline u64 as_va(const void* p) { return static_cast<u64>(reinterpret_cast<uintptr_t>(p)); }
 inline void* as_ptr(u64 va) { return reinterpret_cast<void*>(static_cast<uintptr_t>(va)); }
 
+// ---- std::exception_ptr (Wine dlls/msvcrt/exception_ptr.c @ 42c95e676ec8) ---
+// Win64 C++ exception records carry 4 parameters (CXX_USE_RVA): magic, object,
+// ThrowInfo, image base. The guest passes the same record layout it would get
+// from ucrtbase, so the helpers below work on the real guest structures.
+extern "C" void* TRT_STDCALL trt_RtlPcToFileHeader(u64 pc, u64* base_out);
+extern "C" i32 TRT_STDCALL trt_InterlockedIncrement(volatile i32* v);
+extern "C" i32 TRT_STDCALL trt_InterlockedDecrement(volatile i32* v);
+
+constexpr u32 kCxxExceptionCode = 0xe06d7363u;
+constexpr u32 kCxxExceptionParams = 4;
+constexpr u64 kCxxFrameMagicVc6 = 0x19930520ULL;
+constexpr u32 kClassIsSimpleType = 1u;
+constexpr u32 kClassHasVirtualBaseClass = 4u;
+constexpr u32 kTypeFlagWinrt = 16u;
+
+struct pe64_exception_record {
+  u32 code;
+  u32 flags;
+  u64 record;
+  u64 address;
+  u32 num_params;
+  u32 alignment;
+  u64 info[15];
+};
+static_assert(sizeof(pe64_exception_record) == 152,
+              "Win64 EXCEPTION_RECORD is 152 bytes");
+
+// Wine dlls/msvcrt/cxx.h RVA layouts (CXX_USE_RVA on win64).
+struct pe64_cxx_type_info {
+  u32 flags;
+  u32 type_info;
+  i32 this_offset;
+  i32 vbase_descr;
+  i32 vbase_offset;
+  u32 size;
+  u32 copy_ctor;
+};
+struct pe64_cxx_type_info_table {
+  u32 count;
+  u32 info[5];
+};
+struct pe64_cxx_exception_type {
+  u32 flags;
+  u32 destructor;
+  u32 custom_handler;
+  u32 type_info_table;
+};
+
+// Wine dlls/msvcrt/cppexcept.h:259 (get_this_pointer @ 42c95e676ec8)
+u64 pe64_get_this_pointer(const pe64_cxx_type_info& ti, u64 object_va) {
+  if (!object_va) return 0;
+  if (ti.vbase_descr >= 0) {
+    const u64 vb_va = object_va + (u64)ti.vbase_descr;
+    const u64 vbtable = pe64_read_ptr(nullptr, vb_va);
+    if (vbtable) {
+      const i32 disp = pe64_read_i32(nullptr, vbtable + (u64)ti.vbase_offset);
+      object_va = vb_va + (u64)(i64)disp;
+    }
+  }
+  return object_va + (u64)(i64)ti.this_offset;
+}
+
+// Wine dlls/msvcrt/cppexcept.h:248 (copy_exception @ 42c95e676ec8), catch_flags 0.
+void pe64_copy_exception(u64 object_va, u64 dest_va, const pe64_cxx_type_info& ti,
+                         u64 base) {
+  if (!dest_va || !object_va) return;
+  if (ti.flags & kClassIsSimpleType) {
+    if (ti.size) memcpy(as_ptr(dest_va), as_ptr(object_va), ti.size);
+    if (ti.size == sizeof(void*)) {
+      pe64_write_ptr(nullptr, dest_va,
+                     pe64_get_this_pointer(ti, pe64_read_ptr(nullptr, dest_va)));
+    }
+    return;
+  }
+  const u64 src_va = pe64_get_this_pointer(ti, object_va);
+  if (ti.copy_ctor) {
+    const u64 fn_va = base + (u64)ti.copy_ctor;
+    if (ti.flags & kClassHasVirtualBaseClass) {
+      typedef void(TRT_GUEST_ABI * copy_ctor_vb_fn)(void*, const void*, i32);
+      reinterpret_cast<copy_ctor_vb_fn>(static_cast<uintptr_t>(fn_va))(
+          as_ptr(dest_va), as_ptr(src_va), 1);
+    } else {
+      typedef void(TRT_GUEST_ABI * copy_ctor_fn)(void*, const void*);
+      reinterpret_cast<copy_ctor_fn>(static_cast<uintptr_t>(fn_va))(
+          as_ptr(dest_va), as_ptr(src_va));
+    }
+    return;
+  }
+  if (ti.size) memcpy(as_ptr(dest_va), as_ptr(src_va), ti.size);
+}
+
+// Wine dlls/msvcrt/except.c:961 (__DestructExceptionObject @ 42c95e676ec8)
+void pe64_destruct_exception_object(const pe64_exception_record& rec) {
+  if (rec.code != kCxxExceptionCode || rec.num_params != kCxxExceptionParams) return;
+  const u64 type_va = rec.info[2];
+  if (!type_va) return;
+  pe64_cxx_exception_type et{};
+  memcpy(&et, as_ptr(type_va), sizeof(et));
+  if (et.destructor) {
+    typedef void(TRT_GUEST_ABI * dtor_fn)(void*);
+    reinterpret_cast<dtor_fn>(static_cast<uintptr_t>(rec.info[3] + (u64)et.destructor))(
+        as_ptr(rec.info[1]));
+    return;
+  }
+  if ((et.flags & kTypeFlagWinrt) && rec.info[1]) {
+    const u64 unk = pe64_read_ptr(nullptr, rec.info[1]);
+    const u64 vptr = unk ? pe64_read_ptr(nullptr, unk) : 0;
+    const u64 release_va = vptr ? pe64_read_ptr(nullptr, vptr + 2u * sizeof(void*)) : 0;
+    if (release_va) {
+      typedef u64(TRT_GUEST_ABI * release_fn)(u64);
+      reinterpret_cast<release_fn>(static_cast<uintptr_t>(release_va))(unk);
+    }
+  }
+}
+
+// Wine dlls/msvcrt/exception_ptr.c:66 (__ExceptionPtrDestroy @ 42c95e676ec8)
+void pe64_exception_ptr_destroy(u64 ep_va) {
+  if (!ep_va) return;
+  const u64 rec_va = pe64_read_ptr(nullptr, ep_va);
+  if (!rec_va) return;
+  const u64 ref_va = pe64_read_ptr(nullptr, ep_va + sizeof(void*));
+  if (ref_va) {
+    const i32 left = trt_InterlockedDecrement(
+        reinterpret_cast<volatile i32*>(static_cast<uintptr_t>(ref_va)));
+    if (left > 0) return;
+  }
+  pe64_exception_record rec{};
+  memcpy(&rec, as_ptr(rec_va), sizeof(rec));
+  if (rec.code == kCxxExceptionCode) {
+    pe64_destruct_exception_object(rec);
+    if (rec.info[1]) crt_free(as_ptr(rec.info[1]));
+  }
+  crt_free(as_ptr(rec_va));
+  if (ref_va) crt_free(as_ptr(ref_va));
+}
+
+}  // namespace
+
+// ---- Concurrency Runtime details (Wine dlls/concrt140/details.c @ 42c95e676ec8)
+// The 15 MSVCP140.dll exports below are the last of the 48-symbol gap list
+// NebulaD11.exe 0.2.45.0 could not resolve: the loader answered synthesized
+// stubs and the guest faulted 0xc0000005 the first time it called one, at
+// whichever of its five call sites (0x5b07b0, 0x5b0800, 0x33fe, 0xc96a0,
+// 0x11f24e) ran first that launch. The guest owns these objects, so the bridge
+// has to work on the guest's real MSVC STL layouts, not host shadows.
+extern "C" u32 TRT_STDCALL trt_GetCurrentThreadId(void);
+// Host chore queue: the Vista threadpool in bridge_thread.cpp (Wine binds a
+// chore to a Win32 threadpool work item; Tiramisu's pool is the same pool).
+extern "C" void* trt_msvcp140_schedule_chore(void* cb, void* arg);
+extern "C" void trt_msvcp140_release_chore(void* work);
+
+namespace {
+
+// std::function<void()> on win64 (MSVC STL _Func_class): _Small_object_num_ptrs
+// == 8, so 64 bytes total with the _Impl pointer in the last slot at offset 56.
+// The impl's _Func_base vtable is [0] _Copy, [1] _Move, [2] _Do_call,
+// [3] _Target_type, [4] _Delete_this(bool) - the order msvcp140!_CallInContext
+// consumes, ABI-stable since VS2015.
+constexpr u32 kStdFunctionImplOffset = 56;
+constexpr u32 kFuncBaseDoCallSlot = 2;
+constexpr u32 kFuncBaseDeleteThisSlot = 4;
+// Wine details.c task_continuation_context: 9 bytes (pointer + kind byte),
+// 16 with x64 padding; the private ctor zeroes the whole object.
+constexpr u32 kTaskContinuationContextSize = 16;
+// Wine details.c _Threadpool_chore: { PTP_WORK work; void (cdecl *cb)(void*); void *arg; }
+constexpr u32 kChoreCallbackOffset = 8;
+constexpr u32 kChoreArgOffset = 16;
+
+// _ContextCallback's captured state is consumed only by _CallInContext, and
+// concrt's private layout is not published, so the capture is recorded here per
+// guest object instead of written into fields at guessed offsets (a wrong
+// offset would corrupt the guest's stack objects). _Reset drops the entry.
+std::mutex g_concrt_ctx_mu;
+std::unordered_map<u64, u32> g_concrt_ctx_owner;
+constexpr size_t kConcrtCtxMaxEntries = 4096;
+
+void concrt_ctx_capture(u64 self_va) {
+  if (!self_va) return;
+  std::lock_guard<std::mutex> lk(g_concrt_ctx_mu);
+  if (g_concrt_ctx_owner.size() >= kConcrtCtxMaxEntries) {
+    // Captured-but-never-reset callbacks are abandoned; drop the table so a
+    // long session cannot grow it without bound.
+    g_concrt_ctx_owner.clear();
+    trt_core_log("msvcp140: _ContextCallback capture table full, cleared");
+  }
+  g_concrt_ctx_owner[self_va] = trt_GetCurrentThreadId();
+}
+
+void concrt_ctx_reset(u64 self_va) {
+  if (!self_va) return;
+  std::lock_guard<std::mutex> lk(g_concrt_ctx_mu);
+  g_concrt_ctx_owner.erase(self_va);
+}
+
+bool concrt_ctx_owner_tid(u64 self_va, u32* tid_out) {
+  if (!self_va) return false;
+  std::lock_guard<std::mutex> lk(g_concrt_ctx_mu);
+  const auto it = g_concrt_ctx_owner.find(self_va);
+  if (it == g_concrt_ctx_owner.end()) return false;
+  if (tid_out) *tid_out = it->second;
+  return true;
+}
+
+// Wine details.c:_ContextCallback__CallInContext: run the stored std::function
+// and destroy the by-value temporary through its own _Delete_this(bool). There is
+// no COM STA in the bridge to marshal a continuation onto, so a callable captured
+// on another thread is invoked inline and reported once (never silently).
+void concrt_call_std_function(u64 self_va, u64 func_va) {
+  if (!func_va) return;
+  const u64 impl_va = pe64_read_ptr(nullptr, func_va + kStdFunctionImplOffset);
+  if (!impl_va) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true))
+      trt_core_log("msvcp140: _CallInContext with an empty std::function");
+    return;
+  }
+  u32 owner_tid = 0;
+  if (concrt_ctx_owner_tid(self_va, &owner_tid) &&
+      owner_tid != trt_GetCurrentThreadId()) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+      char line[224];
+      snprintf(line, sizeof(line),
+               "msvcp140: _CallInContext runs inline on thread %u, captured on "
+               "thread %u (no COM STA marshalling in the bridge)",
+               (unsigned)trt_GetCurrentThreadId(), (unsigned)owner_tid);
+      trt_core_log(line);
+    }
+  }
+  const u64 vtable_va = pe64_read_ptr(nullptr, impl_va);
+  if (!vtable_va) {
+    trt_core_log("msvcp140: _CallInContext callable without a vtable");
+    return;
+  }
+  const u64 do_call_va = pe64_read_ptr(
+      nullptr, vtable_va + (u64)kFuncBaseDoCallSlot * sizeof(void*));
+  if (!do_call_va) {
+    trt_core_log("msvcp140: _CallInContext callable has no _Do_call slot");
+    return;
+  }
+  typedef void(TRT_GUEST_ABI * do_call_fn)(void*);
+  reinterpret_cast<do_call_fn>(static_cast<uintptr_t>(do_call_va))(as_ptr(impl_va));
+  // By-value parameter destruction, exactly as std::function::~function does it:
+  // a heap-allocated impl is deallocated, an in-situ one is only destroyed.
+  // In-situ means the _Impl pointer lies inside the 64-byte std::function
+  // object itself (small-object buffer at func+0..56); impl != func alone
+  // does NOT mean heap, a real small callable's _Impl is func+offset.
+  const u64 delete_this_va = pe64_read_ptr(
+      nullptr, vtable_va + (u64)kFuncBaseDeleteThisSlot * sizeof(void*));
+  if (delete_this_va) {
+    typedef void(TRT_GUEST_ABI * delete_this_fn)(void*, u32);
+    const bool heap_impl = impl_va < func_va || impl_va >= func_va + 64;
+    reinterpret_cast<delete_this_fn>(static_cast<uintptr_t>(delete_this_va))(
+        as_ptr(impl_va), heap_impl ? 1u : 0u);
+  }
+}
+
+// _TaskEventLogger's six _Log* methods only raise ETW task-scheduling events in
+// MSVC (Concurrency::details tracing); they carry no task state and their effect
+// is unobservable without a trace consumer, so this is a real null log sink that
+// records nothing - not a stub pretending to have logged.
+void concrt_task_event_log(u64 self_va) { (void)self_va; }
+
+// Wine details.c leaves _ExceptionHolder::ReportUnhandledError a FIXME stub. The
+// holder's exception_ptr field layout is not published, so the honest surface is
+// the report itself: MSVC would rethrow and terminate the process, we log the
+// holder instead of swallowing it (a guest that lands here has already failed).
+void concrt_report_unhandled_error(u64 self_va) {
+  char line[192];
+  snprintf(line, sizeof(line),
+           "concurrency: unhandled exception in a PPL task (exception holder %p): "
+           "the task's exception was never observed", as_ptr(self_va));
+  trt_core_log(line);
+}
+
+// details::_ReportUnobservedException takes no arguments at all (Wine's
+// msvcp140.spec marks it @ stub), so the report is all we can surface.
+void concrt_report_unobserved_exception(void) {
+  static std::atomic<u32> seen{0};
+  const u32 n = seen.fetch_add(1) + 1;
+  if (n <= 8 || n % 256 == 0) {
+    char line[192];
+    snprintf(line, sizeof(line),
+             "concurrency: _ReportUnobservedException #%u - a task was destroyed "
+             "without its exception being observed", (unsigned)n);
+    trt_core_log(line);
+  }
+}
+
+// Wine details.c:_Schedule_chore: enqueue chore->callback(chore->arg) on a pool
+// worker and hand the guest a work handle (opaque to it). 0 = scheduled, -1 = no
+// threadpool work could be created, the same contract as Wine.
+i32 concrt_schedule_chore(u64 chore_va) {
+  if (!chore_va) return -1;
+  const u64 cb_va = pe64_read_ptr(nullptr, chore_va + kChoreCallbackOffset);
+  const u64 arg_va = pe64_read_ptr(nullptr, chore_va + kChoreArgOffset);
+  if (!cb_va) {
+    trt_core_log("msvcp140: _Schedule_chore with a null callback");
+    return -1;
+  }
+  void* work = trt_msvcp140_schedule_chore(as_ptr(cb_va), as_ptr(arg_va));
+  if (!work) return -1;
+  pe64_write_ptr(nullptr, chore_va, as_va(work));
+  return 0;
+}
+
+// Wine details.c:_Release_chore: close the work item and clear the guest field.
+void concrt_release_chore(u64 chore_va) {
+  if (!chore_va) return;
+  const u64 work_va = pe64_read_ptr(nullptr, chore_va);
+  if (!work_va) return;
+  trt_msvcp140_release_chore(as_ptr(work_va));
+  pe64_write_ptr(nullptr, chore_va, 0);
+}
+
 }  // namespace
 
 // ---- PE64 msvcp140 TRT_GUEST_ABI adapters (exported via k_msvcp140_fns) ----
@@ -4092,6 +4408,122 @@ static void* TRT_GUEST_ABI msvcp_basic_ostream_print_func_ios_base(void* self, v
   const trt_msvcp140_env env = make_pe64_msvcp_env();
   return as_ptr(trt_msvcp140_basic_ostream_print_func_ios_base(&env, as_va(self), as_va(pfunc)));
 }
+
+// ---- run20: msvcp140 iostream remainder + exception_ptr + _Cnd_* exit queue ---
+// (Wine dlls/msvcp90/{ios,locale,misc}.c, dlls/msvcrt/exception_ptr.c @ 42c95e676ec8)
+static void* TRT_GUEST_ABI msvcp_basic_ios_rdbuf_set(void* self, void* sb) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_ios_rdbuf_set(&env, as_va(self), as_va(sb)));
+}
+static u8 TRT_GUEST_ABI msvcp_ios_base_bad(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_ios_base_bad(&env, as_va(self)) ? 1u : 0u;
+}
+static i64 TRT_GUEST_ABI msvcp_basic_istream_gcount(void* self) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return trt_msvcp140_basic_istream_gcount(&env, as_va(self));
+}
+static void* TRT_GUEST_ABI msvcp_basic_istream_seekg_fpos(void* self, const void* pos) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp140_basic_istream_seekg_fpos(&env, as_va(self), as_va(pos)));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_print_int(void* self, i32 val) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp120_basic_ostream_print_long(&env, as_va(self), val));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_print_int64(void* self, i64 val) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp120_basic_ostream_print_int64(&env, as_va(self), val));
+}
+static void* TRT_GUEST_ABI msvcp_basic_ostream_print_streambuf(void* self, void* sb) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  return as_ptr(trt_msvcp120_basic_ostream_print_streambuf(&env, as_va(self), as_va(sb)));
+}
+static void* TRT_GUEST_ABI msvcp120_basic_istream_read_uint(void* self, u32* val) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env(120);
+  return as_ptr(trt_msvcp120_basic_istream_read_uint(&env, as_va(self), as_va(val)));
+}
+// Wine dlls/msvcp90/misc.c:938-984 (register/unregister @ 42c95e676ec8)
+static void TRT_GUEST_ABI msvcp_cnd_register_at_thread_exit(void* cnd, void* mtx, i32* owned) {
+  trt_msvcp140_cnd_register_at_thread_exit(as_va(cnd), as_va(mtx), as_va(owned));
+}
+static void TRT_GUEST_ABI msvcp_cnd_unregister_at_thread_exit(void* mtx) {
+  trt_msvcp140_cnd_unregister_at_thread_exit(as_va(mtx));
+}
+// Wine dlls/msvcrt/exception_ptr.c:113-123 (__ExceptionPtrAssign @ 42c95e676ec8)
+static void TRT_GUEST_ABI msvcp_exception_ptr_assign(void* ep, const void* src) {
+  const u64 ep_va = as_va(ep), src_va = as_va(src);
+  if (ep_va == src_va) return;  // self-assign is a no-op (destroy would free src first)
+  pe64_exception_ptr_destroy(ep_va);
+  const u64 rec_va = pe64_read_ptr(nullptr, src_va);
+  const u64 ref_va = pe64_read_ptr(nullptr, src_va + sizeof(void*));
+  pe64_write_ptr(nullptr, ep_va, rec_va);
+  pe64_write_ptr(nullptr, ep_va + sizeof(void*), ref_va);
+  if (ref_va) {
+    trt_InterlockedIncrement(reinterpret_cast<volatile i32*>(
+        static_cast<uintptr_t>(ref_va)));
+  }
+}
+// Wine dlls/msvcrt/exception_ptr.c:236-255 (__ExceptionPtrCopyException @ 42c95e676ec8)
+static void TRT_GUEST_ABI msvcp_exception_ptr_copy_exception(void* ep, void* object,
+                                                             const void* type) {
+  const u64 ep_va = as_va(ep);
+  pe64_exception_ptr_destroy(ep_va);
+  pe64_write_ptr(nullptr, ep_va, 0);
+  pe64_write_ptr(nullptr, ep_va + sizeof(void*), 0);
+  if (!ep_va || !object || !type) {
+    trt_core_log("msvcp140: __ExceptionPtrCopyException without exception object/type");
+    return;
+  }
+  u64 base = 0;
+  trt_RtlPcToFileHeader(as_va(type), &base);
+  if (!base) {
+    trt_core_log("msvcp140: __ExceptionPtrCopyException type outside a guest image");
+    return;
+  }
+  pe64_cxx_exception_type et{};
+  memcpy(&et, as_ptr(as_va(type)), sizeof(et));
+  if (!et.type_info_table) {
+    trt_core_log("msvcp140: __ExceptionPtrCopyException without a type table");
+    return;
+  }
+  pe64_cxx_type_info_table table{};
+  memcpy(&table, as_ptr(base + (u64)et.type_info_table), sizeof(table));
+  if (!table.count || !table.info[0]) {
+    trt_core_log("msvcp140: __ExceptionPtrCopyException empty type table");
+    return;
+  }
+  pe64_cxx_type_info ti{};
+  memcpy(&ti, as_ptr(base + (u64)table.info[0]), sizeof(ti));
+  if (!ti.size) {
+    trt_core_log("msvcp140: __ExceptionPtrCopyException zero-size exception type");
+    return;
+  }
+  void* data = crt_malloc(ti.size);
+  void* rec = crt_malloc(sizeof(pe64_exception_record));
+  void* ref = crt_malloc(sizeof(i32));
+  if (!data || !rec || !ref) {
+    crt_free(data);
+    crt_free(rec);
+    crt_free(ref);
+    trt_core_log("msvcp140: __ExceptionPtrCopyException out of memory");
+    return;
+  }
+  memset(data, 0, ti.size);
+  pe64_copy_exception(as_va(object), as_va(data), ti, base);
+  pe64_exception_record r{};
+  r.code = kCxxExceptionCode;
+  r.flags = 1u;  // EXCEPTION_NONCONTINUABLE
+  r.num_params = kCxxExceptionParams;
+  r.info[0] = kCxxFrameMagicVc6;
+  r.info[1] = as_va(data);
+  r.info[2] = as_va(type);
+  r.info[3] = base;
+  memcpy(rec, &r, sizeof(r));
+  *reinterpret_cast<volatile i32*>(ref) = 1;
+  pe64_write_ptr(nullptr, ep_va, as_va(rec));
+  pe64_write_ptr(nullptr, ep_va + sizeof(void*), as_va(ref));
+}
 static void* TRT_GUEST_ABI msvcp_basic_iostream_ctor(void* self, void* strbuf, i32 virt_init) {
   const trt_msvcp140_env env = make_pe64_msvcp_env();
   return as_ptr(trt_msvcp140_basic_iostream_ctor(&env, as_va(self), as_va(strbuf), virt_init != 0));
@@ -4201,6 +4633,13 @@ alignas(8) u8 g_pe64_msvcp120_cout_sb_buf[128] = {0};
 alignas(8) u8 g_pe64_msvcp120_cerr_sb_buf[128] = {0};
 alignas(8) u8 g_pe64_msvcp120_cout_buf[128] = {0};
 alignas(8) u8 g_pe64_msvcp120_cerr_buf[128] = {0};
+// run20: std::clog (rule 1068) and ctype<char>::id (rule 2604) DATA exports.
+// clog is a distinct ostream over stderr WITHOUT unitbuf (unlike cerr), and
+// ctype<char>::id is its own locale::id object (an 8-byte size_t on win64),
+// distinct from codecvt<wchar>::id.
+alignas(8) u8 g_pe64_msvcp140_clog_sb_buf[128] = {0};
+alignas(8) u8 g_pe64_msvcp140_clog_buf[128] = {0};
+alignas(8) u64 g_pe64_msvcp140_ctype_char_id = 0;
 u64 g_pe64_msvcp120_codecvt_wchar_id = 0;
 const u32 g_msvcp120_finf = 0x7f800000u;
 const u32 g_msvcp120_fnan = 0x7fc00000u;
@@ -4219,6 +4658,12 @@ static void pe64_ensure_msvcp120_std_streams() {
                                 as_va(g_pe64_msvcp120_cerr_sb_buf),
                                 as_va(g_pe64_vtable_cerr_sb),
                                 as_va(g_pe64_msvcp120_cout_buf), true);
+  // Wine ios.c:16025-16026: clog is a separate ostream over another stderr
+  // buffer, tied to cout, with unitbuf clear (buffered, flushed via _Osfx/tie).
+  trt_msvcp120_init_std_ostream(&env, as_va(g_pe64_msvcp140_clog_buf),
+                                as_va(g_pe64_msvcp140_clog_sb_buf),
+                                as_va(g_pe64_vtable_cerr_sb),
+                                as_va(g_pe64_msvcp120_cout_buf), false);
 }
 
 static i32 pe64_vcall_codecvt_do_in(void*, u64 self_va, u64 state_va, u64 from_va,
@@ -4605,6 +5050,15 @@ static int TRT_GUEST_ABI msvcp_cnd_broadcast(void* cnd) {
   return trt_msvcp140_cnd_broadcast(&g_pe64_msvcp_cnd, as_va(cnd));
 }
 
+// Wine msvcp_main.c:203 (_Cnd_do_broadcast_at_thread_exit) is called from the
+// DLL_THREAD_DETACH path. Tiramisu's equivalent is
+// bridge_thread.cpp:notify_thread_exit_once(), which already runs the guest
+// DLL_THREAD_DETACH notifications and FLS callbacks for an exiting thread.
+extern "C" void trt_msvcp140_cnd_thread_exit(void) {
+  const trt_msvcp140_env env = make_pe64_msvcp_env();
+  trt_msvcp140_cnd_do_broadcast_at_thread_exit(&env, &g_pe64_msvcp_cnd);
+}
+
 static void* TRT_GUEST_ABI msvcp__Fiopen(const char* filename, i32 mode,
                                          i32 shflag) {
   (void)shflag;
@@ -4669,6 +5123,64 @@ static i64 TRT_GUEST_ABI msvcp_query_perf_counter(void) {
 }
 static i64 TRT_GUEST_ABI msvcp_query_perf_frequency(void) {
   return 1000000000ll;  // nanosecond ticks, matches trt_QueryPerformanceFrequency
+}
+
+// ---- run20: Concurrency Runtime details (15 exported adapters) --------------
+// ?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ: Wine forwards this to
+// kernel32!GetCurrentThreadId, so the guest gets the tid it already knows.
+static u32 TRT_GUEST_ABI msvcp_concrt_get_current_thread_id(void) {
+  return trt_GetCurrentThreadId();
+}
+// ??0task_continuation_context@Concurrency@@AEAA@XZ (Wine details.c): an empty
+// continuation context - the continuation runs wherever the predecessor ended.
+static void* TRT_GUEST_ABI msvcp_concrt_task_continuation_context_ctor(void* self) {
+  if (self) memset(self, 0, kTaskContinuationContextSize);
+  return self;
+}
+static void TRT_GUEST_ABI msvcp_concrt_context_callback_capture(void* self) {
+  concrt_ctx_capture(as_va(self));
+}
+static void TRT_GUEST_ABI msvcp_concrt_context_callback_reset(void* self) {
+  concrt_ctx_reset(as_va(self));
+}
+// ?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z
+// The trailing bool is unused by Wine's implementation too (it only chooses the
+// STA fast path we do not have).
+static void TRT_GUEST_ABI msvcp_concrt_context_callback_call_in_context(
+    void* self, void* func, u8 unknown) {
+  (void)unknown;
+  concrt_call_std_function(as_va(self), as_va(func));
+}
+static void TRT_GUEST_ABI msvcp_concrt_report_unhandled_error(void* self) {
+  concrt_report_unhandled_error(as_va(self));
+}
+static void TRT_GUEST_ABI msvcp_concrt_report_unobserved_exception(void) {
+  concrt_report_unobserved_exception();
+}
+static void TRT_GUEST_ABI msvcp_concrt_log_cancel_task(void* self) {
+  concrt_task_event_log(as_va(self));
+}
+static void TRT_GUEST_ABI msvcp_concrt_log_schedule_task(void* self, u8 continuation) {
+  (void)continuation;
+  concrt_task_event_log(as_va(self));
+}
+static void TRT_GUEST_ABI msvcp_concrt_log_task_completed(void* self) {
+  concrt_task_event_log(as_va(self));
+}
+static void TRT_GUEST_ABI msvcp_concrt_log_task_execution_completed(void* self) {
+  concrt_task_event_log(as_va(self));
+}
+static void TRT_GUEST_ABI msvcp_concrt_log_work_item_completed(void* self) {
+  concrt_task_event_log(as_va(self));
+}
+static void TRT_GUEST_ABI msvcp_concrt_log_work_item_started(void* self) {
+  concrt_task_event_log(as_va(self));
+}
+static i32 TRT_GUEST_ABI msvcp_concrt_schedule_chore(void* chore) {
+  return concrt_schedule_chore(as_va(chore));
+}
+static void TRT_GUEST_ABI msvcp_concrt_release_chore(void* chore) {
+  concrt_release_chore(as_va(chore));
 }
 
 extern "C" int trt_bridge_register_msvcp140_fallback(void) {
@@ -4799,8 +5311,60 @@ extern "C" int trt_bridge_register_msvcp140_fallback(void) {
       {"?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@std@@XZ", (void*)&msvcp_basic_ios_tie},
       {"?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MAEHXZ", (void*)&msvcp_sb_uflow},
       {"?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QAEAAV12@PBD_J@Z", (void*)&msvcp_basic_ostream_write},
+
+      // run20: the last 14 MSVCP140 imports NebulaD11.exe (0.2.45.0) could not
+      // resolve; the loader synthesized stubs and the guest faulted 0xc0000005
+      // at whichever missing symbol it reached first (ledger offsets 0x5b07b0,
+      // 0x5b0800, 0x33fe, 0xc96a0, 0x11f24e — one root cause). Exact win64
+      // names from /tmp/wine_msvcp140.spec @ 42c95e676ec8.
+      // iostream remainder (Wine ios.c/locale.c)
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z", (void*)&msvcp_basic_ostream_print_int},
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z", (void*)&msvcp_basic_ostream_print_int64},
+      {"??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", (void*)&msvcp_basic_ostream_print_streambuf},
+      {"??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z", (void*)&msvcp120_basic_istream_read_uint},
+      {"?bad@ios_base@std@@QEBA_NXZ", (void*)&msvcp_ios_base_bad},
+      {"?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QEBA_JXZ", (void*)&msvcp_basic_istream_gcount},
+      {"?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", (void*)&msvcp_basic_istream_seekg_fpos},
+      // rdbuf SET overload; the repo already registers the msvcp120-era
+      // namespace-qualified variant alongside the spec form for rdbuf get.
+      {"?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z", (void*)&msvcp_basic_ios_rdbuf_set},
+      {"?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z", (void*)&msvcp_basic_ios_rdbuf_set},
+      // DATA exports: std::clog (Wine ios.c:15535) and ctype<char>::id
+      // (Wine locale.c:1611). Both are distinct live objects, not aliases of
+      // cerr / codecvt<wchar>::id.
+      {"?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", (void*)g_pe64_msvcp140_clog_buf},
+      {"?id@?$ctype@D@std@@2V0locale@2@A", (void*)&g_pe64_msvcp140_ctype_char_id},
+      // condition variables: thread-exit release queue (Wine misc.c:915-1013)
+      {"_Cnd_register_at_thread_exit", (void*)&msvcp_cnd_register_at_thread_exit},
+      {"_Cnd_unregister_at_thread_exit", (void*)&msvcp_cnd_unregister_at_thread_exit},
+      // std::exception_ptr reference transfer (Wine msvcrt/exception_ptr.c)
+      {"?__ExceptionPtrAssign@@YAXPEAXPEBX@Z", (void*)&msvcp_exception_ptr_assign},
+      {"?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z", (void*)&msvcp_exception_ptr_copy_exception},
+
+      // run20: the Concurrency Runtime details group (15 symbols, the remainder
+      // of NebulaD11.exe 0.2.45.0's 48-symbol MSVCP140 gap list after the
+      // iostream/exception_ptr lane above). Exact win64 names from
+      // /tmp/wine_msvcp140.spec @ 42c95e676ec8; the telemetry strings were cut
+      // at 96 chars, which is why _CallInContext's trailing `_N` was missing.
+      // Wine dlls/concrt140/details.c semantics (see the helpers above).
+      {"??0task_continuation_context@Concurrency@@AEAA@XZ", (void*)&msvcp_concrt_task_continuation_context_ctor},
+      {"?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ", (void*)&msvcp_concrt_get_current_thread_id},
+      {"?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ", (void*)&msvcp_concrt_report_unhandled_error},
+      {"?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z", (void*)&msvcp_concrt_context_callback_call_in_context},
+      {"?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ", (void*)&msvcp_concrt_context_callback_capture},
+      {"?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ", (void*)&msvcp_concrt_context_callback_reset},
+      {"?_LogCancelTask@_TaskEventLogger@details@Concurrency@@QEAAXXZ", (void*)&msvcp_concrt_log_cancel_task},
+      {"?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z", (void*)&msvcp_concrt_log_schedule_task},
+      {"?_LogTaskCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", (void*)&msvcp_concrt_log_task_completed},
+      {"?_LogTaskExecutionCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", (void*)&msvcp_concrt_log_task_execution_completed},
+      {"?_LogWorkItemCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", (void*)&msvcp_concrt_log_work_item_completed},
+      {"?_LogWorkItemStarted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", (void*)&msvcp_concrt_log_work_item_started},
+      {"?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z", (void*)&msvcp_concrt_release_chore},
+      {"?_ReportUnobservedException@details@Concurrency@@YAXXZ", (void*)&msvcp_concrt_report_unobserved_exception},
+      {"?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z", (void*)&msvcp_concrt_schedule_chore},
   };
   const int n = (int)(sizeof(k_msvcp140_fns) / sizeof(k_msvcp140_fns[0]));
+  pe64_ensure_msvcp120_std_streams();  // cout/cerr/clog DATA exports must be live
   trt_module_register("msvcp140.dll", TRT_ROUTE_SYSTEM, k_msvcp140_fns, n);
   trt_module_register("msvcp140_app.dll", TRT_ROUTE_SYSTEM, k_msvcp140_fns, n);
   return 0;
