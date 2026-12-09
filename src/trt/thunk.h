@@ -31,6 +31,11 @@ void trt_core_log(const char* line);
 // Defined in bridge_kernel32.cpp (Win32: ::GetCurrentThreadId()).
 u32 TRT_STDCALL trt_GetCurrentThreadId(void);
 
+// Wait for a guest HANDLE (defined in bridge_thread.cpp:3222; Win32
+// WaitForSingleObject). Returns 0 on success, 0x102 on timeout,
+// 0xFFFFFFFF on failure.
+u32 TRT_STDCALL trt_WaitForSingleObject(u64 handle, u32 ms);
+
 // Build (or reuse) a callable that logs "kind mod!sym called" and returns
 // 0. `be` may be NULL to use the remembered backend.
 void* trt_thunk_make(const trt_backend* be, const char* kind,

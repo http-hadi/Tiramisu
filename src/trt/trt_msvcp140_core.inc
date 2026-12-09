@@ -271,6 +271,49 @@ static inline i32 sb_snextc_inline(const trt_msvcp140_env* env, const msvcp140_a
   return sb_sgetc_inline(env, off, sb_va);
 }
 
+// ---- basic_streambuf<wchar_t> helpers (element size 2) --------------------
+// The wchar streambuf shares the char layout (same offsets, counts in
+// ELEMENTS), but pointer arithmetic is in wchar_t units, so the char bump
+// helpers (which advance by 1 byte) cannot be reused here.
+// A wchar streambuf whose vtable is the char base table has no guest
+// override: the wchar base implementation below is authoritative, never the
+// char one (which would count bytes as wchars). A real wchar override (a
+// vtable whose slot differs from the base slot) wins, like the char vcall
+// path. Wine dlls/msvcp90/ios.c (basic_streambuf_wchar_xsgetn/xsputn):
+// same get/put-area walk as the char versions, counts in wchar_t ELEMENTS.
+static inline void sb_gbump_elem(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                                u64 sb_va, i32 delta, i32 elem) {
+  const u64 prpos = env->read_ptr(env->user, sb_va + off.sb_prpos);
+  const u64 prsize = env->read_ptr(env->user, sb_va + off.sb_prsize);
+  if (!prpos || !prsize) return;
+  const u64 cur = env->read_ptr(env->user, prpos);
+  const i32 cnt = env->read_i32(env->user, prsize);
+  env->write_ptr(env->user, prpos, (u64)((i64)cur + (i64)delta * elem));
+  env->write_i32(env->user, prsize, cnt - delta);
+}
+
+static inline void sb_pbump_elem(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
+                                u64 sb_va, i32 delta, i32 elem) {
+  const u64 pwpos = env->read_ptr(env->user, sb_va + off.sb_pwpos);
+  const u64 pwsize = env->read_ptr(env->user, sb_va + off.sb_pwsize);
+  if (!pwpos || !pwsize) return;
+  const u64 cur = env->read_ptr(env->user, pwpos);
+  const i32 cnt = env->read_i32(env->user, pwsize);
+  env->write_ptr(env->user, pwpos, (u64)((i64)cur + (i64)delta * elem));
+  env->write_i32(env->user, pwsize, cnt - delta);
+}
+
+static inline bool sb_has_guest_override(const trt_msvcp140_env* env, u64 sb_va,
+                                         size_t slot_idx) {
+  if (!env || !sb_va || !env->vtable_sb) return false;
+  const u64 vptr = env->read_ptr(env->user, sb_va);
+  if (!vptr || vptr == env->vtable_sb) return false;
+  const u64 fn = env->read_ptr(env->user, vptr + slot_idx * env->ptr_size);
+  if (!fn) return false;
+  const u64 base_fn = env->read_ptr(env->user, env->vtable_sb + slot_idx * env->ptr_size);
+  return fn != base_fn;
+}
+
 // Wine dlls/msvcp90/ios.c (basic_ostream_char_sentry_create / destroy @ 42c95e676ec8)
 static bool ostream_sentry_create(const trt_msvcp140_env* env, const msvcp140_abi_offsets& off,
                                   u64 ostr_va) {
@@ -529,6 +572,27 @@ extern "C" i32 trt_msvcp140_codecvt_char_out(u64 from_va, u64 from_end_va, u64* 
   return kCodecvtNoconv;
 }
 
+// Wine dlls/msvcp90/locale.c (codecvt_char__Getcat): char is the identity
+// conversion, so the facet is a bare locale::facet (16 bytes) over the
+// codecvt<char> vtable; no _Cvtvec. Category is ctype (2), the same value
+// the wchar codecvt _Getcat returns. Creates the facet once; a second call
+// with an existing facet leaves it alone.
+extern "C" u64 trt_msvcp140_codecvt_char_getcat(const trt_msvcp140_env* env, u64 pfacet_va,
+                                                u64 loc_va) {
+  (void)loc_va;
+  if (!env) return (u64)kLcCtype;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  if (pfacet_va && env->read_ptr(env->user, pfacet_va) == 0) {
+    const u64 obj_va = env->alloc(env->user, off.facet_size);
+    if (obj_va) {
+      env->write_ptr(env->user, obj_va, env->vtable_codecvt_char);
+      env->write_i32(env->user, obj_va + off.facet_refs, 0);
+      env->write_ptr(env->user, pfacet_va, obj_va);
+    }
+  }
+  return (u64)kLcCtype;
+}
+
 // ---- _Xlength_error log helper ----------------------------------------------
 // Wine dlls/msvcp90/exception.c (_Xlength_error @ 42c95e676ec8)
 extern "C" void trt_msvcp140_xlength_error_log(const char* msg) {
@@ -682,6 +746,85 @@ extern "C" i64 trt_msvcp140_streambuf_sputn(const trt_msvcp140_env* env, u64 sel
   if (!env || !self_va) return 0;
   if (env->vcall_sb_xsputn) return env->vcall_sb_xsputn(env->user, self_va, ptr_va, count);
   return trt_msvcp140_streambuf_xsputn(env, self_va, ptr_va, count);
+}
+
+// Wine dlls/msvcp90/ios.c (basic_streambuf_wchar_xsgetn/xsputn): same
+// get/put-area walk as the char versions, counts in wchar_t ELEMENTS
+// (2 bytes each). A guest wchar override wins; otherwise the wchar base
+// implementation runs -- never the char one.
+extern "C" i64 trt_msvcp140_streambuf_xsgetn_w(const trt_msvcp140_env* env, u64 self_va,
+                                               u64 dst_va, i64 count) {
+  if (!env || !self_va || !dst_va || count <= 0) return 0;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  i64 copied = 0;
+  while (copied < count) {
+    i64 chunk = sb_gnavail(env, off, self_va);
+    if (chunk > count - copied) chunk = count - copied;
+    if (chunk > 0) {
+      const u64 prpos = env->read_ptr(env->user, self_va + off.sb_prpos);
+      const u64 src_va = env->read_ptr(env->user, prpos);
+      void* dst_h = env->host_ptr(env->user, dst_va + (u64)copied * 2, (size_t)chunk * 2);
+      void* src_h = env->host_ptr(env->user, src_va, (size_t)chunk * 2);
+      if (dst_h && src_h) {
+        memcpy(dst_h, src_h, (size_t)chunk * 2);
+      } else {
+        for (i64 i = 0; i < chunk; ++i)
+          write_u16_safe(env, dst_va + (u64)(copied + i) * 2, read_u16_safe(env, src_va + (u64)i * 2));
+      }
+      sb_gbump_elem(env, off, self_va, (i32)chunk, 2);
+      copied += chunk;
+    } else {
+      // No guest wchar uflow override: the base streambuf underflows to EOF.
+      if (!sb_has_guest_override(env, self_va, 7)) break;
+      const i32 c = env->vcall_sb_uflow ? env->vcall_sb_uflow(env->user, self_va) : -1;
+      if (c == -1) break;
+      write_u16_safe(env, dst_va + (u64)copied * 2, (u16)c);
+      ++copied;
+    }
+  }
+  return copied;
+}
+
+extern "C" i64 trt_msvcp140_streambuf_xsputn_w(const trt_msvcp140_env* env, u64 self_va,
+                                               u64 ptr_va, i64 count) {
+  if (!env || !self_va || !ptr_va || count <= 0) return 0;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  i64 copied = 0;
+  while (copied < count) {
+    i64 chunk = sb_pnavail(env, off, self_va);
+    if (chunk > count - copied) chunk = count - copied;
+    if (chunk > 0) {
+      const u64 pwpos = env->read_ptr(env->user, self_va + off.sb_pwpos);
+      const u64 dst_va = env->read_ptr(env->user, pwpos);
+      void* dst_h = env->host_ptr(env->user, dst_va, (size_t)chunk * 2);
+      void* src_h = env->host_ptr(env->user, ptr_va + (u64)copied * 2, (size_t)chunk * 2);
+      if (dst_h && src_h) {
+        memcpy(dst_h, src_h, (size_t)chunk * 2);
+      } else {
+        for (i64 i = 0; i < chunk; ++i)
+          write_u16_safe(env, dst_va + (u64)i * 2,
+                         read_u16_safe(env, ptr_va + (u64)(copied + i) * 2));
+      }
+      sb_pbump_elem(env, off, self_va, (i32)chunk, 2);
+      copied += chunk;
+    } else {
+      // No guest wchar overflow override: the base streambuf cannot grow.
+      if (!sb_has_guest_override(env, self_va, 3)) break;
+      const u16 ch = read_u16_safe(env, ptr_va + (u64)copied * 2);
+      const i32 r = env->vcall_sb_overflow ? env->vcall_sb_overflow(env->user, self_va, (i32)ch) : -1;
+      if (r == -1) break;
+      ++copied;
+    }
+  }
+  return copied;
+}
+
+extern "C" i64 trt_msvcp140_streambuf_sputn_w(const trt_msvcp140_env* env, u64 self_va,
+                                              u64 ptr_va, i64 count) {
+  if (!env || !self_va) return 0;
+  if (env->vcall_sb_xsputn && sb_has_guest_override(env, self_va, 9))
+    return env->vcall_sb_xsputn(env->user, self_va, ptr_va, count);
+  return trt_msvcp140_streambuf_xsputn_w(env, self_va, ptr_va, count);
 }
 
 extern "C" i32 trt_msvcp140_streambuf_uflow(const trt_msvcp140_env* env, u64 self_va) {
@@ -981,6 +1124,38 @@ extern "C" u64 trt_msvcp140_basic_istream_read(const trt_msvcp140_env* env, u64 
   return self_va;
 }
 
+// Wine dlls/msvcp90/ios.c (basic_istream_wchar_read): same sentry/state/
+// gcount discipline as the char read, counts in wchar_t. The guest xsgetn
+// vcall is used ONLY when the streambuf genuinely has a wchar override;
+// otherwise the wchar base implementation runs -- the char vcall would
+// count bytes as wchars.
+extern "C" u64 trt_msvcp140_basic_istream_read_w(const trt_msvcp140_env* env, u64 self_va,
+                                                  u64 dst_va, i64 count) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  i32 state = kIoGoodbit;
+  if (istream_sentry_create(env, off, self_va)) {
+    const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+    i64 n = 0;
+    if (sb_va) {
+      if (env->vcall_sb_xsgetn && sb_has_guest_override(env, sb_va, 8)) {
+        n = env->vcall_sb_xsgetn(env->user, sb_va, dst_va, count);
+      } else {
+        n = trt_msvcp140_streambuf_xsgetn_w(env, sb_va, dst_va, count);
+      }
+    }
+    env->write_i64(env->user, self_va + off.is_chcount, n);
+    if (n != count) state |= kIoFailbit | kIoEofbit;
+  } else {
+    env->write_i64(env->user, self_va + off.is_chcount, 0);
+  }
+  istream_sentry_destroy(env, off, self_va);
+  trt_msvcp140_basic_ios_setstate(env, bios_va, state, false);
+  return self_va;
+}
+
 extern "C" u64 trt_msvcp140_basic_istream_seekg(const trt_msvcp140_env* env, u64 self_va,
                                                 i64 offset, i32 dir) {
   if (!env || !self_va) return self_va;
@@ -1112,6 +1287,29 @@ extern "C" u64 trt_msvcp140_basic_ostream_write(const trt_msvcp140_env* env, u64
   return self_va;
 }
 
+// Wine dlls/msvcp90/ios.c (basic_ostream_wchar_write): same sentry
+// discipline as the char write, counts in wchar_t. Dispatches through the
+// wchar sputn, which uses a guest xsputn override only when one genuinely
+// exists for the wchar streambuf.
+extern "C" u64 trt_msvcp140_basic_ostream_write_w(const trt_msvcp140_env* env, u64 self_va,
+                                                  u64 src_va, i64 count) {
+  if (!env || !self_va) return self_va;
+  const msvcp140_abi_offsets off = get_abi_offsets_env(env);
+  const u64 bios_va = get_basic_ios_va(env, self_va);
+  if (!bios_va) return self_va;
+  const bool ok = ostream_sentry_create(env, off, self_va);
+  const u64 sb_va = env->read_ptr(env->user, bios_va + off.bios_strbuf);
+  i64 written = 0;
+  if (ok && sb_va) {
+    written = trt_msvcp140_streambuf_sputn_w(env, sb_va, src_va, count);
+  }
+  ostream_sentry_destroy(env, off, self_va);
+  if (!ok || !sb_va || written != count) {
+    trt_msvcp140_basic_ios_setstate(env, bios_va, kIoBadbit, false);
+  }
+  return self_va;
+}
+
 extern "C" u64 trt_msvcp140_basic_ostream_print_double(const trt_msvcp140_env* env, u64 self_va,
                                                        double val) {
   if (!env || !self_va) return self_va;
@@ -1169,8 +1367,8 @@ extern "C" u64 trt_msvcp140_basic_ostream_print_func_ios_base(const trt_msvcp140
 
 // ---- basic_iostream<char> ---------------------------------------------------
 // Wine dlls/msvcp90/ios.c (basic_iostream_char_ctor @ 42c95e676ec8)
-extern "C" u64 trt_msvcp140_basic_iostream_ctor(const trt_msvcp140_env* env, u64 self_va,
-                                                u64 strbuf_va, bool virt_init) {
+extern "C" u64 trt_msvcp140_basic_iostream_ctor_init(const trt_msvcp140_env* env, u64 self_va,
+                                                     u64 strbuf_va, bool noinit, bool virt_init) {
   if (!env || !self_va) return self_va;
   const msvcp140_abi_offsets off = get_abi_offsets_env(env);
   const u64 base2_va = self_va + off.iostream_base2;
@@ -1186,10 +1384,15 @@ extern "C" u64 trt_msvcp140_basic_iostream_ctor(const trt_msvcp140_env* env, u64
   } else {
     base_va = get_basic_ios_va(env, self_va);
   }
-  trt_msvcp140_basic_istream_ctor(env, self_va, strbuf_va, false, false, false);
+  trt_msvcp140_basic_istream_ctor(env, self_va, strbuf_va, false, noinit, false);
   trt_msvcp140_basic_ostream_ctor_uninit(env, base2_va, 0, false, false);
   if (base_va) env->write_ptr(env->user, base_va, env->vtable_iostream);
   return self_va;
+}
+
+extern "C" u64 trt_msvcp140_basic_iostream_ctor(const trt_msvcp140_env* env, u64 self_va,
+                                                u64 strbuf_va, bool virt_init) {
+  return trt_msvcp140_basic_iostream_ctor_init(env, self_va, strbuf_va, false, virt_init);
 }
 
 // ============================================================================

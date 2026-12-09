@@ -267,8 +267,13 @@ static void test_handles_and_sync() {
   void* crt2 = load ? load(msvcp) : nullptr;
   void* thrd_id2 = crt2 && proc ? proc(crt2, "_Thrd_id") : nullptr;
   void* cnd2 = crt2 && proc ? proc(crt2, "_Cnd_broadcast") : nullptr;
-  check(crt2 != nullptr && thrd_id2 == nullptr && cnd2 != nullptr,
-        "MSVCP table still serves gap symbols without the host runtime; runtime-only symbols do not resolve");
+  void* missing2 = crt2 && proc ? proc(crt2, "missing_export") : nullptr;
+  // Run 34: _Thrd_id is no longer runtime-only -- the MSVCP140 fallback
+  // table now fills it (Geometry Dash needs it), so it resolves from the
+  // table without the host runtime. Symbols the table does not have still
+  // do not resolve.
+  check(crt2 != nullptr && thrd_id2 != nullptr && cnd2 != nullptr && missing2 == nullptr,
+        "MSVCP table still serves gap symbols without the host runtime; unknown symbols still do not resolve");
   auto fn_ideal = resolve_fn<int(TRT_STDCALL*)(void*, void*)>(
       "kernel32.dll", "GetThreadIdealProcessorEx");
   check(fn_ideal != nullptr, "GetThreadIdealProcessorEx resolves");
@@ -1719,7 +1724,7 @@ static void test_geometry_dash_crt() {
       "MSVCP140.dll", "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ");
   auto sb_setp = resolve_fn<void(TRT_GUEST_ABI*)(void*, char*, char*)>(
       "MSVCP140.dll", "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z");
-  auto os_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, i32)>(
+  auto os_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*)>(
       "MSVCP140.dll", "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@std@@@Z");
   auto ios_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
       "MSVCP140.dll", "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ");
@@ -1727,7 +1732,7 @@ static void test_geometry_dash_crt() {
       "MSVCP140.dll", "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ");
   check(sb_ctor && sb_ctor(gd_sb) == gd_sb, "gd_sb_ctor");
   if (sb_setp) sb_setp(gd_sb, gd_wbuf, gd_wbuf + sizeof(gd_wbuf));
-  check(os_ctor && os_ctor(gd_os, gd_sb, 1) == gd_os, "gd_os_ctor");
+  check(os_ctor && os_ctor(gd_os, gd_sb) == gd_os, "gd_os_ctor");
   alignas(8) u8 gd_ios_only[128]{};
   check(ios_ctor && ios_ctor(gd_ios_only) == gd_ios_only, "gd_ctor_returns_this");
   check(ios_dtor && ios_dtor(gd_ios_only) == gd_ios_only, "gd_dtor_returns_this");
@@ -2310,7 +2315,7 @@ static void test_wineport_msvcp140() {
   check(fpos_out.off == -1, "msvcp140 PE64 base streambuf::seekpos returns invalid fpos");
 
   // basic_ostream ctor + write + operator<<(double) + setprecision + flush
-  auto os_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, u8, i32)>(
+  auto os_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, u8)>(
       "msvcp140.dll", "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
   auto os_write = resolve_fn<void*(TRT_GUEST_ABI*)(void*, const char*, i64)>(
       "msvcp140.dll", "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z");
@@ -2326,7 +2331,7 @@ static void test_wineport_msvcp140() {
       "msvcp140.dll", "?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z");
 
   alignas(8) u8 os_mem[128]{};
-  check(os_ctor && os_ctor(os_mem, sb_mem, 0, 1) == os_mem, "msvcp140 PE64 ostream ctor");
+  check(os_ctor && os_ctor(os_mem, sb_mem, 0) == os_mem, "msvcp140 PE64 ostream ctor");
   u64 os_vb = 0;
   memcpy(&os_vb, os_mem, 8);
   check(os_vb != 0 && ios_rdbuf(os_mem + 16) == sb_mem,
@@ -2379,7 +2384,7 @@ static void test_wineport_msvcp140() {
   char is_src[16] = "0123456789";
   sb_setg(custom_sb, is_src, is_src, is_src + 10);
 
-  auto is_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, u8, i32)>(
+  auto is_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, u8)>(
       "msvcp140.dll", "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
   auto is_read = resolve_fn<void*(TRT_GUEST_ABI*)(void*, char*, i64)>(
       "msvcp140.dll", "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z");
@@ -2389,7 +2394,7 @@ static void test_wineport_msvcp140() {
       "msvcp140.dll", "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QAE?AV?$fpos@U_Mbstatet@@@2@XZ");
 
   alignas(8) u8 is_mem[128]{};
-  check(is_ctor && is_ctor(is_mem, custom_sb, 0, 1) == is_mem, "msvcp140 PE64 istream ctor");
+  check(is_ctor && is_ctor(is_mem, custom_sb, 0) == is_mem, "msvcp140 PE64 istream ctor");
   char is_dst[8]{};
   is_read(is_mem, is_dst, 4);
   i64 gcount = 0;
@@ -2433,8 +2438,8 @@ static void test_wineport_msvcp140() {
   alignas(8) u8 vd_is[128]{};
   alignas(8) u8 vd_os[128]{};
   check(sb_ctor && sb_ctor(vd_sb) == vd_sb, "msvcp140 PE64 vdtor sb ctor");
-  check(is_ctor && is_ctor(vd_is, vd_sb, 0, 1) == vd_is, "msvcp140 PE64 vdtor istream ctor");
-  check(os_ctor && os_ctor(vd_os, vd_sb, 0, 1) == vd_os, "msvcp140 PE64 vdtor ostream ctor");
+  check(is_ctor && is_ctor(vd_is, vd_sb, 0) == vd_is, "msvcp140 PE64 vdtor istream ctor");
+  check(os_ctor && os_ctor(vd_os, vd_sb, 0) == vd_os, "msvcp140 PE64 vdtor ostream ctor");
   {
     u64 vb = 0;
     memcpy(&vb, vd_is, 8);
@@ -2520,6 +2525,565 @@ static void test_wineport_msvcp140() {
     if (l.find("_CxxThrowException") != std::string::npos) saw_cxx = true;
   }
   check(saw_xlen && saw_cxx, "msvcp140 PE64 _Xlength_error logs and routes through _CxxThrowException");
+
+  // ---- 2b. Run 34: Geometry Dash MSVCP140 gap batch (32 symbols + 2 iostream forms) ----
+  static const char* const k_syms_gd34[] = {
+      "??0_Lockit@std@@QEAA@H@Z",
+      "??1_Lockit@std@@QEAA@XZ",
+      "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z",
+      "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@Z@Z",
+      "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z",
+      "?always_noconv@codecvt_base@std@@QEBA_NXZ",
+      "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z",
+      "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A",
+      "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ",
+      "?_Id_cnt@id@locale@std@@0HA",
+      "?_Throw_Cpp_error@std@@YAXH@Z",
+      "?_Xout_of_range@std@@YAXPEBD@Z",
+      "?clear@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z",
+      "?eof@ios_base@std@@QEBA_NXZ",
+      "?fail@ios_base@std@@QEBA_NXZ",
+      "?good@ios_base@std@@QEBA_NXZ",
+      "?flags@ios_base@std@@QEBAHXZ",
+      "?width@ios_base@std@@QEAA_J_J@Z",
+      "?width@ios_base@std@@QEBA_JXZ",
+      "?setf@ios_base@std@@QEAAHHH@Z",
+      "?gcount@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEBA_JXZ",
+      "?read@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEA_W_J@Z",
+      "?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@_JH@Z",
+      "?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z",
+      "?tellg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ",
+      "?write@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEB_W_J@Z",
+      "_Cnd_do_broadcast_at_thread_exit",
+      "_Mtx_lock",
+      "_Mtx_unlock",
+      "_Thrd_id",
+      "_Thrd_join",
+      "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z",
+      "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N1@Z",
+  };
+  for (const char* s : k_syms_gd34) {
+    check(resolve_fn<void*>("msvcp140.dll", s) != nullptr, s);
+  }
+  check(resolve_fn<void*>("vcruntime140.dll", "__RTDynamicCast") != nullptr,
+        "vcruntime140.dll __RTDynamicCast resolves");
+
+  // ios_base state accessors (run34 group 7). Fresh ostream; its basic_ios
+  // sits at +16 (ostream vbtable disp 16).
+  alignas(8) u8 ib_sb[128]{};
+  alignas(8) u8 ib_os[128]{};
+  check(sb_ctor && sb_ctor(ib_sb) == ib_sb, "run34 ios_base sb ctor");
+  check(os_ctor && os_ctor(ib_os, ib_sb, 0) == ib_os, "run34 ios_base ostream ctor");
+  void* ib = ib_os + 16;
+  auto ios_eof = resolve_fn<u8(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "?eof@ios_base@std@@QEBA_NXZ");
+  auto ios_fail = resolve_fn<u8(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "?fail@ios_base@std@@QEBA_NXZ");
+  auto ios_good = resolve_fn<u8(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "?good@ios_base@std@@QEBA_NXZ");
+  auto ios_flags = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "?flags@ios_base@std@@QEBAHXZ");
+  auto ios_width_get = resolve_fn<i64(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "?width@ios_base@std@@QEBA_JXZ");
+  auto ios_width_set = resolve_fn<i64(TRT_GUEST_ABI*)(void*, i64)>("msvcp140.dll", "?width@ios_base@std@@QEAA_J_J@Z");
+  auto ios_setf = resolve_fn<i32(TRT_GUEST_ABI*)(void*, i32, i32)>("msvcp140.dll", "?setf@ios_base@std@@QEAAHHH@Z");
+  auto ios_clear = resolve_fn<void(TRT_GUEST_ABI*)(void*, i32, u8)>(
+      "msvcp140.dll", "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z");
+  check(ios_eof && ios_fail && ios_good && ios_flags && ios_width_get && ios_width_set &&
+            ios_setf && ios_clear,
+        "run34 ios_base accessors resolve");
+  if (ios_eof && ios_fail && ios_good && ios_flags && ios_width_get && ios_width_set &&
+      ios_setf && ios_clear) {
+    check(ios_good(ib) == 1 && ios_eof(ib) == 0 && ios_fail(ib) == 0,
+          "run34 ios_base good on fresh stream");
+    check(ios_flags(ib) == 0x201, "run34 ios_base flags skipws|dec on fresh stream");
+    check(ios_width_get(ib) == 0 && ios_width_set(ib, 5) == 0 && ios_width_get(ib) == 5,
+          "run34 ios_base width set/get round-trip");
+    check(ios_setf(ib, 0x80, 0x1C0) == 0x201 && ios_flags(ib) == 0x281,
+          "run34 ios_base setf right/adjustfield");
+    ios_clear(ib, 2, 0);
+    check(ios_fail(ib) == 1 && ios_good(ib) == 0 && ios_eof(ib) == 0,
+          "run34 ios_base failbit state");
+    ios_clear(ib, 1, 0);
+    check(ios_eof(ib) == 1 && ios_fail(ib) == 0, "run34 ios_base eofbit state");
+    ios_clear(ib, 4, 0);
+    check(ios_fail(ib) == 1 && ios_good(ib) == 0, "run34 ios_base badbit state");
+    ios_clear(ib, 0, 0);
+    check(ios_good(ib) == 1, "run34 ios_base clear restores good");
+  }
+  if (ios_dtor) ios_dtor(ib);
+  if (sb_dtor) sb_dtor(ib_sb);
+
+  // wchar istream/ostream round-trip (run34 groups 6, 8, 9). A
+  // basic_streambuf<wchar_t> shares the char layout (counts in wchar
+  // ELEMENTS); the char sb ctor initializes it, and the wchar get/put areas
+  // are laid out directly into the inline fields (the ctor's init_empty
+  // already points the indirect ptrs at them). The char istream/ostream
+  // ctors build the wchar objects: the layouts are identical.
+  // 64-bit basic_streambuf offsets: rbuf=8 wbuf=16 rpos=40 wpos=48 rsize=72 wsize=76.
+  auto wsb_setg = [](u8* sb, u16* first, u16* next, u16* last) {
+    memcpy(sb + 8, &first, 8);   // _Gfirst
+    memcpy(sb + 40, &next, 8);   // _Gnext
+    const i32 cnt = (i32)(last - next);
+    memcpy(sb + 72, &cnt, 4);    // _Gcount (wchar ELEMENTS)
+  };
+  auto wsb_setp = [](u8* sb, u16* first, u16* next, u16* last) {
+    memcpy(sb + 16, &first, 8);  // _Pfirst
+    memcpy(sb + 48, &next, 8);   // _Pnext
+    const i32 cnt = (i32)(last - next);
+    memcpy(sb + 76, &cnt, 4);    // _Pcount (wchar ELEMENTS)
+  };
+  auto is_read_w = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u16*, i64)>(
+      "msvcp140.dll", "?read@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEA_W_J@Z");
+  auto is_seekg_w = resolve_fn<void*(TRT_GUEST_ABI*)(void*, i64, i32)>(
+      "msvcp140.dll", "?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@_JH@Z");
+  auto is_seekg_fpos_w = resolve_fn<void*(TRT_GUEST_ABI*)(void*, const void*)>(
+      "msvcp140.dll", "?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z");
+  auto is_tellg_w = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*)>(
+      "msvcp140.dll", "?tellg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ");
+  auto is_gcount_w = resolve_fn<i64(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "?gcount@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEBA_JXZ");
+  auto os_write_w = resolve_fn<void*(TRT_GUEST_ABI*)(void*, const u16*, i64)>(
+      "msvcp140.dll", "?write@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEB_W_J@Z");
+  auto ios_clear_w = resolve_fn<void(TRT_GUEST_ABI*)(void*, i32, u8)>(
+      "msvcp140.dll", "?clear@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z");
+  check(is_read_w && is_seekg_w && is_seekg_fpos_w && is_tellg_w && is_gcount_w && os_write_w &&
+            ios_clear_w,
+        "run34 wchar stream symbols resolve");
+  alignas(8) u8 wis_sb[128]{};
+  check(sb_ctor && sb_ctor(wis_sb) == wis_sb, "run34 wchar sb ctor");
+  u16 wsrc[16] = {'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd'};
+  wsb_setg(wis_sb, wsrc, wsrc, wsrc + 10);
+  alignas(8) u8 wis_mem[128]{};
+  check(is_ctor && is_ctor(wis_mem, wis_sb, 0) == wis_mem,
+        "run34 wchar istream ctor (char ctor, identical layout)");
+  u16 wdst[8]{};
+  if (is_read_w) is_read_w(wis_mem, wdst, 5);
+  i64 wgcount = 0;
+  memcpy(&wgcount, wis_mem + 8, 8);
+  check(is_gcount_w && is_gcount_w(wis_mem) == 5 && wgcount == 5 && wdst[0] == 'h' &&
+            wdst[4] == 'o',
+        "run34 wchar istream read + gcount (5 wchars)");
+  // wchar seekg/tellg through a guest seekoff override (same shape as the char test)
+  static void* g_wcustom_sb_base_vtbl[15]{};
+  {
+    void** base_vt = reinterpret_cast<void**>(static_cast<uintptr_t>(sb_vtbl));
+    for (int i = 0; i < 15; ++i) g_wcustom_sb_base_vtbl[i] = base_vt[i];
+  }
+  struct wcustom_seek_fn {
+    // The derived streambuf owns its position: seekoff/seekpos must move it,
+    // or tellg (seekoff(0, cur)) can never observe an earlier seekg.
+    static i64& wpos() {
+      static i64 pos = 0;  // 10-wchar get area (wsrc), seekdir beg=0 cur=1 end=2
+      return pos;
+    }
+    static void* TRT_GUEST_ABI seekoff(void*, void* ret, i64 off, i32 way, i32) {
+      i64& pos = wpos();
+      if (way == 0) pos = off;
+      else if (way == 1) pos += off;
+      else if (way == 2) pos = 10 + off;
+      auto* fp = static_cast<test_fpos*>(ret);
+      fp->off = pos;
+      fp->pos = pos;
+      fp->wchar = 0;
+      fp->byte = 0;
+      fp->state = 0;
+      return ret;
+    }
+    static void* TRT_GUEST_ABI seekpos(void*, void* ret, const void* pos_in, i32) {
+      const auto* fp_in = static_cast<const test_fpos*>(pos_in);
+      i64& pos = wpos();
+      pos = fp_in ? fp_in->off : -1;
+      auto* fp = static_cast<test_fpos*>(ret);
+      fp->off = pos;
+      fp->pos = pos;
+      fp->wchar = 0;
+      fp->byte = 0;
+      fp->state = 0;
+      return ret;
+    }
+  };
+  g_wcustom_sb_base_vtbl[10] = reinterpret_cast<void*>(&wcustom_seek_fn::seekoff);
+  g_wcustom_sb_base_vtbl[11] = reinterpret_cast<void*>(&wcustom_seek_fn::seekpos);
+  void* wcvp = g_wcustom_sb_base_vtbl;
+  memcpy(wis_sb, &wcvp, 8);
+  if (is_seekg_w) is_seekg_w(wis_mem, 7, 0);
+  test_fpos wtg{};
+  if (is_tellg_w) is_tellg_w(wis_mem, &wtg);
+  check(wtg.off == 7, "run34 wchar istream seekg/tellg dispatches through guest vcall override");
+  test_fpos wpos_in{3, 0, 0, 0, 0};
+  if (is_seekg_fpos_w) is_seekg_fpos_w(wis_mem, &wpos_in);
+  if (is_tellg_w) is_tellg_w(wis_mem, &wtg);
+  check(wtg.off == 3, "run34 wchar istream seekg(fpos)/tellg round-trip");
+  if (ios_clear_w && ios_good && ios_fail) {
+    ios_clear_w(wis_mem + 24, 2, 0);  // basic_ios at +24 (istream vbtable disp)
+    check(ios_fail(wis_mem + 24) == 1, "run34 wchar basic_ios clear sets failbit");
+    ios_clear_w(wis_mem + 24, 0, 0);
+    check(ios_good(wis_mem + 24) == 1, "run34 wchar basic_ios clear restores good");
+  }
+  alignas(8) u8 wos_sb[128]{};
+  check(sb_ctor && sb_ctor(wos_sb) == wos_sb, "run34 wchar ostream sb ctor");
+  u16 wout[16]{};
+  wsb_setp(wos_sb, wout, wout, wout + 16);
+  alignas(8) u8 wos_mem[128]{};
+  check(os_ctor && os_ctor(wos_mem, wos_sb, 0) == wos_mem,
+        "run34 wchar ostream ctor (char ctor, identical layout)");
+  const u16 wtext[] = {'v', '=', '3', '.', '2', '5'};
+  if (os_write_w) os_write_w(wos_mem, wtext, 6);
+  check(wout[0] == 'v' && wout[1] == '=' && wout[5] == '5',
+        "run34 wchar ostream write round-trip");
+  if (ios_dtor) {
+    ios_dtor(wis_mem + 24);
+    ios_dtor(wos_mem + 16);
+  }
+  if (sb_dtor) {
+    sb_dtor(wis_sb);
+    sb_dtor(wos_sb);
+  }
+
+  // operator>>(float) + operator>>(ios_base manipulator) (run34 group 2)
+  auto is_read_float = resolve_fn<void*(TRT_GUEST_ABI*)(void*, float*)>(
+      "msvcp140.dll", "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z");
+  auto is_read_manip = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*)>(
+      "msvcp140.dll", "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@Z@Z");
+  alignas(8) u8 fl_sb[128]{};
+  check(sb_ctor && sb_ctor(fl_sb) == fl_sb, "run34 op>> sb ctor");
+  char fl_src[16] = "2.5";
+  sb_setg(fl_sb, fl_src, fl_src, fl_src + 3);
+  alignas(8) u8 fl_is[128]{};
+  check(is_ctor && is_ctor(fl_is, fl_sb, 0) == fl_is, "run34 op>> istream ctor");
+  float fval = 0;
+  check(is_read_float && is_read_float(fl_is, &fval) == fl_is && fval == 2.5f,
+        "run34 operator>>(float) parses 2.5");
+  struct manip_fn {
+    static void* TRT_GUEST_ABI apply(void* ios_base) {
+      i64 seven = 7;
+      memcpy(static_cast<u8*>(ios_base) + 40, &seven, 8);  // _Wide at +40
+      return ios_base;
+    }
+  };
+  check(is_read_manip && is_read_manip(fl_is, (void*)&manip_fn::apply) == fl_is,
+        "run34 operator>>(ios_base manip) returns the stream");
+  i64 fl_wide = 0;
+  memcpy(&fl_wide, fl_is + 24 + 40, 8);  // basic_ios(+24) + _Wide(+40)
+  check(fl_wide == 7, "run34 operator>>(ios_base manip) runs on the stream's ios_base");
+  if (ios_dtor) ios_dtor(fl_is + 24);
+  if (sb_dtor) sb_dtor(fl_sb);
+
+  // _Lockit + _Mtx_* + _Thrd_* + _Cnd_do_broadcast_at_thread_exit (run34 groups 1, 10)
+  auto lockit_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, i32)>(
+      "msvcp140.dll", "??0_Lockit@std@@QEAA@H@Z");
+  auto lockit_dtor = resolve_fn<void*(TRT_GUEST_ABI*)(void*)>(
+      "msvcp140.dll", "??1_Lockit@std@@QEAA@XZ");
+  alignas(8) u8 lk1[8]{};
+  alignas(8) u8 lk2[8]{};
+  check(lockit_ctor && lockit_ctor(lk1, 0) == lk1, "run34 _Lockit ctor kind 0");
+  i32 lk_kind = -1;
+  memcpy(&lk_kind, lk1, 4);
+  check(lk_kind == 0, "run34 _Lockit stores its kind");
+  check(lockit_ctor && lockit_ctor(lk2, 0) == lk2, "run34 _Lockit nests same kind (recursive)");
+  check(lockit_dtor && lockit_dtor(lk2) == lk2, "run34 _Lockit inner dtor");
+  check(lockit_dtor && lockit_dtor(lk1) == lk1, "run34 _Lockit outer dtor");
+  // Real mutual exclusion: a second thread must block while main holds the lock.
+  std::atomic<int> lk_attempting{0}, lk_acquired{0};
+  alignas(8) u8 lk_main[8]{};
+  if (lockit_ctor) lockit_ctor(lk_main, 2);
+  std::thread lk_thr([&]() {
+    lk_attempting.store(1);
+    alignas(8) u8 lk_other[8]{};
+    if (lockit_ctor) lockit_ctor(lk_other, 2);
+    lk_acquired.store(1);
+    if (lockit_dtor) lockit_dtor(lk_other);
+  });
+  while (lk_attempting.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  check(lk_acquired.load() == 0, "run34 _Lockit blocks a second thread while held");
+  if (lockit_dtor) lockit_dtor(lk_main);
+  lk_thr.join();
+  check(lk_acquired.load() == 1, "run34 _Lockit releases to the waiting thread");
+
+  auto mtx_lock = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Mtx_lock");
+  auto mtx_unlock = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Mtx_unlock");
+  alignas(8) u8 mtx_obj[16]{};
+  check(mtx_lock && mtx_lock(mtx_obj) == 0, "run34 _Mtx_lock succeeds");
+  check(mtx_lock && mtx_lock(mtx_obj) == 0, "run34 _Mtx_lock recurses on the same thread");
+  check(mtx_unlock && mtx_unlock(mtx_obj) == 0, "run34 _Mtx_unlock once");
+  check(mtx_unlock && mtx_unlock(mtx_obj) == 0, "run34 _Mtx_unlock twice");
+  check(mtx_lock && mtx_lock(nullptr) != 0, "run34 _Mtx_lock null fails honestly");
+  check(mtx_unlock && mtx_unlock(nullptr) != 0, "run34 _Mtx_unlock null fails honestly");
+  std::atomic<int> mtx_took{0};
+  std::thread mtx_thr([&]() {
+    if (mtx_lock && mtx_lock(mtx_obj) == 0) {
+      mtx_took.store(1);
+      mtx_unlock(mtx_obj);
+    }
+  });
+  mtx_thr.join();
+  check(mtx_took.load() == 1, "run34 _Mtx_lock usable from another thread");
+
+  auto thrd_id = resolve_fn<u32(TRT_GUEST_ABI*)()>("msvcp140.dll", "_Thrd_id");
+  check(thrd_id && thrd_id() == trt_GetCurrentThreadId() && thrd_id() != 0,
+        "run34 _Thrd_id matches GetCurrentThreadId and is nonzero");
+  std::atomic<u32> other_tid{0};
+  std::thread id_thr([&]() {
+    if (thrd_id) other_tid.store(thrd_id());
+  });
+  id_thr.join();
+  check(other_tid.load() != 0 && thrd_id && other_tid.load() != thrd_id(),
+        "run34 _Thrd_id differs across threads");
+
+  auto thrd_join = resolve_fn<i32(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Thrd_join");
+  check(thrd_join && thrd_join(nullptr) != 0, "run34 _Thrd_join null fails honestly");
+  using BeginThreadExFn = u64(TRT_GUEST_ABI*)(void*, u32, void*, void*, u32, u32*);
+  auto begin_ex = resolve_fn<BeginThreadExFn>("MSVCR100.dll", "_beginthreadex");
+  check(begin_ex != nullptr, "run34 _beginthreadex resolves for _Thrd_join");
+  // The thread function + ran flag are local to this section (the VC10
+  // test's jvm_thread_fn is defined later in this file).
+  static std::atomic<int> g_gd34_join_ran{0};
+  struct gd34_join_fn {
+    static u32 TRT_GUEST_ABI run(void*) {
+      g_gd34_join_ran.store(1);
+      return 0;
+    }
+  };
+  if (begin_ex && thrd_join) {
+    g_gd34_join_ran.store(0);
+    u32 tid = 0;
+    u64 h = begin_ex(nullptr, 0, (void*)&gd34_join_fn::run, nullptr, 0, &tid);
+    check(h != 0 && tid != 0, "run34 _beginthreadex starts a real thread for _Thrd_join");
+    if (h) {
+      check(thrd_join((void*)h) == 0, "run34 _Thrd_join waits and returns success");
+      check(g_gd34_join_ran.load() == 1, "run34 _Thrd_join target thread ran to completion");
+      auto close_h = resolve_fn<i32(TRT_STDCALL*)(void*)>("kernel32.dll", "CloseHandle");
+      if (close_h) close_h((void*)h);
+    }
+  }
+
+  auto cnd_init = resolve_fn<void(TRT_GUEST_ABI*)(void*)>("msvcp140.dll", "_Cnd_init_in_situ");
+  auto cnd_reg = resolve_fn<void(TRT_GUEST_ABI*)(void*, void*, i32*)>(
+      "msvcp140.dll", "_Cnd_register_at_thread_exit");
+  auto cnd_broadcast_exit = resolve_fn<void(TRT_GUEST_ABI*)()>(
+      "msvcp140.dll", "_Cnd_do_broadcast_at_thread_exit");
+  check(cnd_init && cnd_reg && cnd_broadcast_exit,
+        "run34 _Cnd_* thread-exit exports resolve");
+  if (cnd_init && cnd_reg && cnd_broadcast_exit) {
+    alignas(8) u8 cnd_obj[16]{};
+    alignas(8) u8 cnd_mtx[16]{};
+    i32 cnd_owned = 0;
+    cnd_init(cnd_obj);
+    cnd_reg(cnd_obj, cnd_mtx, &cnd_owned);
+    cnd_broadcast_exit();
+    check(cnd_owned == 1, "run34 _Cnd_do_broadcast_at_thread_exit drains the thread-exit queue");
+    cnd_broadcast_exit();  // empty queue: no-op, no crash
+    check(cnd_owned == 1, "run34 _Cnd_do_broadcast_at_thread_exit empty queue is a no-op");
+  }
+
+  // codecvt<char> _Getcat / always_noconv / unshift / id + locale globals (run34 groups 3, 4)
+  auto cv_getcat = resolve_fn<u64(TRT_GUEST_ABI*)(void**, const void*)>(
+      "msvcp140.dll", "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z");
+  auto cv_always_noconv = resolve_fn<u8(TRT_GUEST_ABI*)(const void*)>(
+      "msvcp140.dll", "?always_noconv@codecvt_base@std@@QEBA_NXZ");
+  auto cv_unshift = resolve_fn<i32(TRT_GUEST_ABI*)(const void*, void*, char*, char*, char**)>(
+      "msvcp140.dll", "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z");
+  void* char_facet = nullptr;
+  check(cv_getcat && cv_getcat(&char_facet, nullptr) == 2 && char_facet != nullptr,
+        "run34 codecvt<char>::_Getcat creates the facet (category ctype=2)");
+  void* char_facet2 = char_facet;
+  check(cv_getcat && cv_getcat(&char_facet2, nullptr) == 2 && char_facet2 == char_facet,
+        "run34 codecvt<char>::_Getcat does not recreate an existing facet");
+  check(cv_always_noconv && cv_always_noconv(char_facet) == 1,
+        "run34 codecvt<char> always_noconv is true (identity)");
+  auto cv_wchar_ctor = resolve_fn<void*(TRT_GUEST_ABI*)(void*, u64)>(
+      "msvcp120.dll", "??0?$codecvt@_WDH@std@@QEAA@_K@Z");
+  alignas(8) u8 wcv[64]{};
+  check(cv_wchar_ctor && cv_wchar_ctor(wcv, 0) == wcv,
+        "run34 codecvt<wchar> ctor for always_noconv");
+  check(cv_always_noconv && cv_always_noconv(wcv) == 0,
+        "run34 codecvt<wchar> always_noconv is false");
+  char unshift_dst[8]{};
+  char* unshift_next = nullptr;
+  u64 unshift_state = 0;
+  check(cv_unshift && cv_unshift(char_facet, &unshift_state, unshift_dst, unshift_dst + 8,
+                                  &unshift_next) == 0 &&
+            unshift_next == unshift_dst,
+        "run34 codecvt<char>::unshift returns ok with to_next == to");
+  void* id_char = resolve_fn<void*>("msvcp140.dll", "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A");
+  void* id_wchar = resolve_fn<void*>("msvcp120.dll", "?id@?$codecvt@_WDH@std@@2V0locale@2@A");
+  void* id_cnt = resolve_fn<void*>("msvcp140.dll", "?_Id_cnt@id@locale@std@@0HA");
+  check(id_char && id_wchar && id_cnt && id_char != id_wchar && id_char != id_cnt,
+        "run34 codecvt<char>::id and locale::id::_Id_cnt are distinct DATA exports");
+  if (id_char) check(*reinterpret_cast<u64*>(id_char) == 0, "run34 codecvt<char>::id starts unassigned (0)");
+  if (id_cnt) check(*reinterpret_cast<i32*>(id_cnt) == 0, "run34 locale::id::_Id_cnt starts at 0");
+  auto get_global_loc = resolve_fn<void*(TRT_GUEST_ABI*)()>(
+      "msvcp140.dll", "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ");
+  void* gl1 = get_global_loc ? get_global_loc() : nullptr;
+  void* gl2 = get_global_loc ? get_global_loc() : nullptr;
+  check(gl1 != nullptr && gl1 == gl2, "run34 locale::_Getgloballocale returns a stable _Locimp*");
+  if (gl1) {
+    u64 gl_vtbl = 0;
+    memcpy(&gl_vtbl, gl1, 8);
+    i32 gl_refs = 0;
+    memcpy(&gl_refs, static_cast<u8*>(gl1) + 8, 4);
+    check(gl_vtbl != 0 && gl_refs == 1, "run34 global _Locimp has a real vtable and refs==1");
+  }
+
+  // _Xout_of_range + _Throw_Cpp_error throw path (run34 group 5)
+  auto xoor = resolve_fn<void(TRT_GUEST_ABI*)(const char*)>(
+      "msvcp140.dll", "?_Xout_of_range@std@@YAXPEBD@Z");
+  auto throw_cpp = resolve_fn<void(TRT_GUEST_ABI*)(i32)>(
+      "msvcp140.dll", "?_Throw_Cpp_error@std@@YAXH@Z");
+  std::vector<std::string> gd_logs;
+  g_capture_logs = &gd_logs;
+  if (xoor) xoor("range_msg");
+  if (throw_cpp) throw_cpp(42);
+  g_capture_logs = nullptr;
+  bool saw_xoor = false, saw_throw_cpp = false, saw_cxx2 = false;
+  for (const auto& l : gd_logs) {
+    if (l.find("_Xout_of_range(range_msg)") != std::string::npos) saw_xoor = true;
+    if (l.find("_Throw_Cpp_error(42)") != std::string::npos) saw_throw_cpp = true;
+    if (l.find("_CxxThrowException") != std::string::npos) saw_cxx2 = true;
+  }
+  check(saw_xoor && saw_throw_cpp && saw_cxx2,
+        "run34 _Xout_of_range/_Throw_Cpp_error log and route through _CxxThrowException");
+
+  // __RTDynamicCast (run34 group 11, vcruntime140): MSVC x64 RTTI, COL
+  // signature 1 (RVA form). One buffer holds both hierarchies so every
+  // RVA is buffer-relative; the COL pointer in each vtable is absolute.
+  auto rt_cast = resolve_fn<void*(TRT_GUEST_ABI*)(void*, i32, void*, void*, i32)>(
+      "vcruntime140.dll", "__RTDynamicCast");
+  if (rt_cast) {
+    alignas(8) u8 rtti[512]{};
+    auto w64 = [&](size_t off, u64 v) { memcpy(rtti + off, &v, 8); };
+    auto w32 = [&](size_t off, u32 v) { memcpy(rtti + off, &v, 4); };
+    auto wname = [&](size_t off, const char* s) {
+      memcpy(rtti + off + 16, s, strlen(s) + 1);
+    };
+    // TypeDescriptors: header (16 bytes) + name at +16.
+    wname(0, ".?AVBase@@");       // TD_Base at 0 (32 bytes)
+    wname(32, ".?AVDerived@@");   // TD_Derived at 32 (32 bytes)
+    wname(64, ".?AVUnrelated@@"); // TD_Unrelated at 64 (40 bytes)
+    wname(224, ".?AVMulti@@");    // TD_Multi at 224 (32 bytes)
+    wname(256, ".?AVBase@@");     // TD_Base copy (same name, different TD) at 256
+    // CHD_Derived at 104: {sig=0, attrs=0, num=1, baseArrayRVA=152}
+    w32(104, 0);
+    w32(108, 0);
+    w32(112, 1);
+    w32(116, 152);
+    // BCD_Base at 120: {pTD RVA=0, numContained=0, mdisp=0, pdisp=-1, vdisp=0, attrs=0, pCHD=0}
+    w32(120, 0);
+    w32(124, 0);
+    w32(128, 0);
+    w32(132, 0xFFFFFFFFu);
+    w32(136, 0);
+    w32(140, 0);
+    w32(144, 0);
+    // BaseClassArray at 152: [120]
+    w32(152, 120);
+    // COL_Derived at 160: {sig=1, offset=0, cdOffset=0, pTD=32, pCHD=104, pSelf=160}
+    w32(160, 1);
+    w32(164, 0);
+    w32(168, 0);
+    w32(172, 32);
+    w32(176, 104);
+    w32(180, 160);
+    // vtable at 192: [COL ptr (absolute), func]; vfptr = buf+200
+    w64(192, (u64)(rtti + 160));
+    w64(200, (u64)rt_cast);
+    // object at 216: [vfptr]
+    w64(216, (u64)(rtti + 200));
+    void* obj = rtti + 216;
+    void* td_base = rtti + 0;
+    void* td_derived = rtti + 32;
+    void* td_unrelated = rtti + 64;
+    void* td_base_copy = rtti + 256;
+    check(rt_cast(obj, 0, td_derived, td_derived, 0) == obj,
+          "run34 __RTDynamicCast same-type cast returns the complete object");
+    check(rt_cast(obj, 0, td_derived, td_base, 0) == obj,
+          "run34 __RTDynamicCast base cast returns the complete object (mdisp 0)");
+    check(rt_cast(obj, 0, td_derived, td_base_copy, 0) == obj,
+          "run34 __RTDynamicCast matches the target by type name across modules");
+    check(rt_cast(obj, 0, td_base, td_derived, 0) == obj,
+          "run34 __RTDynamicCast downcast from a base pointer succeeds");
+    check(rt_cast(obj, 0, td_derived, td_base, 1) == obj,
+          "run34 __RTDynamicCast valid reference cast returns the pointer");
+    check(rt_cast(obj, 0, td_derived, td_unrelated, 0) == nullptr,
+          "run34 __RTDynamicCast unrelated target returns null");
+    check(rt_cast(nullptr, 0, td_derived, td_base, 0) == nullptr,
+          "run34 __RTDynamicCast null input returns null");
+    check(rt_cast(obj, 0, td_unrelated, td_base, 0) == nullptr,
+          "run34 __RTDynamicCast bogus source type returns null");
+    check(rt_cast(obj, 0, td_derived, td_unrelated, 1) == nullptr,
+          "run34 __RTDynamicCast invalid reference cast returns null (no fake success)");
+    // Ambiguous hierarchy: Multi has TWO bases of the same type at mdisp 0 and 8.
+    // CHD_Multi at 288: {sig=0, attrs=0, num=2, baseArrayRVA=304}
+    w32(288, 0);
+    w32(292, 0);
+    w32(296, 2);
+    w32(300, 304);
+    // BaseClassArray at 304: [320, 352]
+    w32(304, 320);
+    w32(308, 352);
+    // BCD_Base1 at 320: {pTD=0, numContained=0, mdisp=0, pdisp=-1, vdisp=0, attrs=0, pCHD=0}
+    w32(320, 0);
+    w32(324, 0);
+    w32(328, 0);
+    w32(332, 0xFFFFFFFFu);
+    w32(336, 0);
+    w32(340, 0);
+    w32(344, 0);
+    // BCD_Base2 at 352: {pTD=0, numContained=0, mdisp=8, pdisp=-1, vdisp=0, attrs=0, pCHD=0}
+    w32(352, 0);
+    w32(356, 0);
+    w32(360, 8);
+    w32(364, 0xFFFFFFFFu);
+    w32(368, 0);
+    w32(372, 0);
+    w32(376, 0);
+    // COL_Multi at 384: {sig=1, offset=0, cdOffset=0, pTD=224, pCHD=288, pSelf=384}
+    w32(384, 1);
+    w32(388, 0);
+    w32(392, 0);
+    w32(396, 224);
+    w32(400, 288);
+    w32(404, 384);
+    // vtable2 at 416: [COL ptr (absolute), func]; vfptr2 = buf+424
+    w64(416, (u64)(rtti + 384));
+    w64(424, (u64)rt_cast);
+    // object2 at 432: [vfptr2]
+    w64(432, (u64)(rtti + 424));
+    void* obj2 = rtti + 432;
+    void* td_multi = rtti + 224;
+    check(rt_cast(obj2, 0, td_multi, td_multi, 0) == obj2,
+          "run34 __RTDynamicCast ambiguous hierarchy same-type cast still works");
+    check(rt_cast(obj2, 0, td_multi, td_base, 0) == nullptr,
+          "run34 __RTDynamicCast ambiguous base cast returns null");
+  }
+
+  // basic_iostream bool-init ctors (run34 extra)
+  auto iostr_ctor_bool = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, u8)>(
+      "msvcp140.dll", "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z");
+  auto iostr_ctor_bool2 = resolve_fn<void*(TRT_GUEST_ABI*)(void*, void*, u8, u8)>(
+      "msvcp140.dll", "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N1@Z");
+  alignas(8) u8 iostr_b_sb[128]{};
+  check(sb_ctor && sb_ctor(iostr_b_sb) == iostr_b_sb, "run34 iostream bool sb ctor");
+  alignas(8) u8 iostr_b_mem[160]{};
+  check(iostr_ctor_bool && iostr_ctor_bool(iostr_b_mem, iostr_b_sb, 0) == iostr_b_mem,
+        "run34 basic_iostream ctor (streambuf*, bool) constructs");
+  u64 b_vb1 = 0, b_vb2 = 0;
+  memcpy(&b_vb1, iostr_b_mem, 8);
+  memcpy(&b_vb2, iostr_b_mem + 16, 8);
+  const i32 b_d1 = b_vb1 ? reinterpret_cast<const i32*>(static_cast<uintptr_t>(b_vb1))[1] : -1;
+  const i32 b_d2 = b_vb2 ? reinterpret_cast<const i32*>(static_cast<uintptr_t>(b_vb2))[1] : -1;
+  check(b_d1 == 32 && b_d2 == 16 && ios_rdbuf(iostr_b_mem + 32) == iostr_b_sb,
+        "run34 basic_iostream (bool) vbtable disps 32/16 and rdbuf set");
+  alignas(8) u8 iostr_n_mem[160]{};
+  check(iostr_ctor_bool2 && iostr_ctor_bool2(iostr_n_mem, iostr_b_sb, 0, 1) == iostr_n_mem,
+        "run34 basic_iostream ctor (streambuf*, bool, bool) noinit constructs");
+  i32 noinit_fmt = 0;
+  i64 noinit_prec = 0;
+  memcpy(&noinit_fmt, iostr_n_mem + 32 + 24, 4);
+  memcpy(&noinit_prec, iostr_n_mem + 32 + 32, 8);
+  check(noinit_fmt == 0 && noinit_prec == 0, "run34 basic_iostream noinit skips basic_ios init");
+  if (ios_dtor) {
+    ios_dtor(iostr_b_mem + 32);
+    ios_dtor(iostr_n_mem + 32);
+  }
+  if (sb_dtor) sb_dtor(iostr_b_sb);
 
   // ---- 3. PE32 trap lane (x86_special_msvcp140) ----
   x86_guest_heap_reset();
@@ -2758,8 +3322,8 @@ static void test_run20_msvcp140_imports() {
   using SbSetp = void(TRT_GUEST_ABI*)(void*, char*, char*, char*);
   using SbSetg = void(TRT_GUEST_ABI*)(void*, char*, char*, char*);
   using SbSgetc = i32(TRT_GUEST_ABI*)(void*);
-  using OsCtor = void*(TRT_GUEST_ABI*)(void*, void*, u8, i32);
-  using IsCtor = void*(TRT_GUEST_ABI*)(void*, void*, u8, i32);
+  using OsCtor = void*(TRT_GUEST_ABI*)(void*, void*, u8);
+  using IsCtor = void*(TRT_GUEST_ABI*)(void*, void*, u8);
   using OsInt = void*(TRT_GUEST_ABI*)(void*, i32);
   using OsInt64 = void*(TRT_GUEST_ABI*)(void*, i64);
   using OsSb = void*(TRT_GUEST_ABI*)(void*, void*);
@@ -2838,7 +3402,7 @@ static void test_run20_msvcp140_imports() {
   char wbuf[128]{};
   sb_ctor(sb_mem);
   sb_setp(sb_mem, wbuf, wbuf, wbuf + sizeof(wbuf));
-  check(os_ctor(os_mem, sb_mem, 0, 1) == os_mem, "run20 PE64 ostream ctor");
+  check(os_ctor(os_mem, sb_mem, 0) == os_mem, "run20 PE64 ostream ctor");
   u8* bios = os_mem + 16;  // ostream vbtable displacement (Wine ios.c @140)
   i32* fmtfl = reinterpret_cast<i32*>(bios + 24);
   *fmtfl = 0x0200;  // dec
@@ -2887,7 +3451,7 @@ static void test_run20_msvcp140_imports() {
     alignas(8) u8 read_sb[128]{};
     sb_ctor(read_sb);
     sb_setg(read_sb, src, src, src + 5);
-    check(is_ctor(is_mem, read_sb, 0, 1) == is_mem, "run20 PE64 istream ctor");
+    check(is_ctor(is_mem, read_sb, 0) == is_mem, "run20 PE64 istream ctor");
     i32* is_fmtfl = reinterpret_cast<i32*>(is_mem + 24 + 24);
     *is_fmtfl = 0x0201;  // dec | skipws
     u32 out = 0xdeadbeefu;
@@ -2903,7 +3467,7 @@ static void test_run20_msvcp140_imports() {
     alignas(8) u8 read_sb[128]{};
     sb_ctor(read_sb);
     sb_setg(read_sb, src, src, src + 4);
-    is_ctor(is_mem, read_sb, 0, 1);
+    is_ctor(is_mem, read_sb, 0);
     reinterpret_cast<i32*>(is_mem + 24 + 24)[0] = 0x0001;  // skipws, basefield unset
     u32 out = 0;
     is_uint(is_mem, &out);
@@ -2914,7 +3478,7 @@ static void test_run20_msvcp140_imports() {
     alignas(8) u8 read_sb[128]{};
     sb_ctor(read_sb);
     sb_setg(read_sb, src, src, src + 2);
-    is_ctor(is_mem, read_sb, 0, 1);
+    is_ctor(is_mem, read_sb, 0);
     reinterpret_cast<i32*>(is_mem + 24 + 24)[0] = 0x0800;  // hex
     u32 out = 0;
     is_uint(is_mem, &out);
@@ -2925,7 +3489,7 @@ static void test_run20_msvcp140_imports() {
     alignas(8) u8 read_sb[128]{};
     sb_ctor(read_sb);
     sb_setg(read_sb, src, src, src + 3);
-    is_ctor(is_mem, read_sb, 0, 1);
+    is_ctor(is_mem, read_sb, 0);
     reinterpret_cast<i32*>(is_mem + 24 + 24)[0] = 0x0201;
     u32 out = 0xfeedfaceu;
     is_uint(is_mem, &out);
@@ -2938,7 +3502,7 @@ static void test_run20_msvcp140_imports() {
     alignas(8) u8 read_sb[128]{};
     sb_ctor(read_sb);
     sb_setg(read_sb, src, src, src + 10);
-    is_ctor(is_mem, read_sb, 0, 1);
+    is_ctor(is_mem, read_sb, 0);
     reinterpret_cast<i32*>(is_mem + 24 + 24)[0] = 0x0201;
     u32 out = 0x1234u;
     is_uint(is_mem, &out);
@@ -2953,7 +3517,7 @@ static void test_run20_msvcp140_imports() {
     alignas(8) u8 gc_sb[128]{};
     sb_ctor(gc_sb);
     sb_setg(gc_sb, src, src, src + 10);
-    is_ctor(is_mem, gc_sb, 0, 1);
+    is_ctor(is_mem, gc_sb, 0);
     check(is_gcount(is_mem) == 0, "run20 gcount is 0 on a fresh istream");
     char dst[4]{};
     is_read(is_mem, dst, 4);
@@ -3027,7 +3591,7 @@ static void test_run20_msvcp140_imports() {
     memcpy(sk_sb, &custom_vt, 8);
     char sk_src[16] = "0123456789";
     sb_setg(sk_sb, sk_src, sk_src, sk_src + 10);
-    is_ctor(is_mem, sk_sb, 0, 1);
+    is_ctor(is_mem, sk_sb, 0);
     run20_fpos want{7, 7, 0, 0, 0};
     is_seekg_pos(is_mem, &want);
     run20_fpos got{};
