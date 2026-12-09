@@ -3283,6 +3283,20 @@ extern "C" int trt_bridge_register_msvcrt(void) {
       {"_beginthreadex", (void*)&crt__beginthreadex},
       {"_onexit", (void*)&crt__onexit},
       {"_purecall", (void*)&crt__purecall},
+      // Monaco (telemetry host_fault 0xc0000005 tiramisu.exe+0x48bd31,
+      // 0.2.41.0): the last 7 of its 44 MSVCR100 static imports; the other
+      // 37 already resolve. fseek/fclose/fopen/_close/qsort reuse the
+      // msvcrt core; _crt_debugger_hook is the single-underscore alias of
+      // __crt_debugger_hook; _except_handler4_common is the x86 SEH frame
+      // handler — the same ExceptionContinueSearch compromise as
+      // __CxxFrameHandler4 (no funclet walk on the console).
+      {"fseek", (void*)&crt_fseek},
+      {"fclose", (void*)&crt_fclose},
+      {"fopen", (void*)&crt_fopen},
+      {"_close", (void*)&crt__close},
+      {"qsort", (void*)&crt_qsort},
+      {"_crt_debugger_hook", (void*)&crt_debugger_hook},
+      {"_except_handler4_common", (void*)&trt_crt_C_specific_handler},
   };
   trt_module_register("msvcr100.dll", TRT_ROUTE_BUILTIN, k_vc10_fns,
                       (int)(sizeof(k_vc10_fns) / sizeof(k_vc10_fns[0])));

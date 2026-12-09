@@ -519,6 +519,11 @@ static void test_abi_and_pe32_crt() {
         "d3dx9_42 D3DXMatrixTranslation ABI");
   check(trt_abi_arg_count("d3dx9_41.dll", "D3DXSaveSurfaceToFileInMemory") == 5,
         "d3dx9_41 D3DXSaveSurfaceToFileInMemory ABI");
+  check(trt_abi_arg_count("d3dx9_43.dll", "D3DXCreateTextureFromFileExA") == 14 &&
+            trt_abi_arg_count("d3dx9_43.dll", "D3DXSaveTextureToFileInMemory") == 5 &&
+            trt_abi_arg_count("d3dx9_43.dll", "D3DXSaveTextureToFileW") == 5 &&
+            trt_abi_arg_count("d3dx9_43.dll", "D3DXCreateEffect") == 9,
+        "Monaco d3dx9_43 ABI");
   check(trt_abi_arg_count("mss32.dll", "_AIL_sample_buffer_info@20") == 5 &&
             x86_is_cdecl("mss32.dll", "_AIL_sample_buffer_info@20") == 0,
         "mss32 @20 stdcall ABI");
@@ -751,6 +756,19 @@ static void test_game_api_resolutions() {
       {"d3dx9_43.dll", "D3DXCreateTextureFromFileInMemoryEx"},
       {"d3dx9_43.dll", "D3DXCreateTextureFromFileW"},
       {"d3dx9_43.dll", "D3DXCreateTextureFromFileExW"},
+      // Monaco (host_fault 0xc0000005 tiramisu.exe+0x48bd31, 0.2.41.0):
+      // the last 4 d3dx9_43 + 7 MSVCR100 static imports.
+      {"d3dx9_43.dll", "D3DXCreateTextureFromFileExA"},
+      {"d3dx9_43.dll", "D3DXSaveTextureToFileInMemory"},
+      {"d3dx9_43.dll", "D3DXSaveTextureToFileW"},
+      {"d3dx9_43.dll", "D3DXCreateEffect"},
+      {"msvcr100.dll", "fseek"},
+      {"msvcr100.dll", "fclose"},
+      {"msvcr100.dll", "fopen"},
+      {"msvcr100.dll", "_close"},
+      {"msvcr100.dll", "qsort"},
+      {"msvcr100.dll", "_crt_debugger_hook"},
+      {"msvcr100.dll", "_except_handler4_common"},
       {"d3dx9_43.dll", "D3DXCreateTextureFromResourceExW"},
       {"d3dx9_43.dll", "D3DXCreateCubeTexture"},
       {"d3dx9_43.dll", "D3DXCreateCubeTextureFromFileInMemoryEx"},
@@ -7074,6 +7092,102 @@ int main(int argc, char** argv) {
       trt_d3d9_set_hooks(&prev_hooks);
     }
   }
+
+  // Monaco regression: the last 4 d3dx9_43 + 7 MSVCR100 imports, and the
+  // texture-save delegation (SaveTextureToFileInMemory via level-0).
+  {
+    using SaveTex_t = i32(TRT_GUEST_ABI*)(void**, u32, void*, const void*, const void*);
+    auto save_tex = resolve_fn<SaveTex_t>("d3dx9_43.dll", "D3DXSaveTextureToFileInMemory");
+    using SaveTexFile_t = i32(TRT_GUEST_ABI*)(const void*, u32, void*, const void*, const void*);
+    auto save_tex_file = resolve_fn<SaveTexFile_t>("d3dx9_43.dll", "D3DXSaveTextureToFileW");
+    using CreateFx_t = i32(TRT_GUEST_ABI*)(void*, const void*, u32, const void*, const void*, u32, void*, void**, void**);
+    auto create_fx = resolve_fn<CreateFx_t>("d3dx9_43.dll", "D3DXCreateEffect");
+    using CreateTexExA_t = i32(TRT_GUEST_ABI*)(void*, const char*, u32, u32, u32, u32, u32, u32, u32, u32, u32, void*, void*, void**);
+    auto create_tex_exa = resolve_fn<CreateTexExA_t>("d3dx9_43.dll", "D3DXCreateTextureFromFileExA");
+    using Except4_t = i32(TRT_GUEST_ABI*)(void*, void*, void*, void*);
+    auto except4 = resolve_fn<Except4_t>("msvcr100.dll", "_except_handler4_common");
+    check(save_tex != nullptr && save_tex_file != nullptr && create_fx != nullptr &&
+              create_tex_exa != nullptr && except4 != nullptr,
+          "Monaco d3dx9_43 + msvcr100 imports resolve");
+    if (save_tex) {
+      void* buf = reinterpret_cast<void*>(uintptr_t(0x1234));
+      check(save_tex(&buf, 0u, nullptr, nullptr, nullptr) == (i32)0x80070057u && buf == nullptr,
+            "D3DXSaveTextureToFileInMemory null texture -> E_INVALIDARG");
+      check(save_tex(nullptr, 0u, reinterpret_cast<void*>(uintptr_t(0x1234)), nullptr, nullptr) == (i32)0x80070057u,
+            "D3DXSaveTextureToFileInMemory null ppDestBuf -> E_INVALIDARG");
+      // A bare D3DX backend handle (small integer, not a COM object) must
+      // fail honestly, never dereference into a host fault.
+      buf = reinterpret_cast<void*>(uintptr_t(0x1234));
+      check(save_tex(&buf, 0u, reinterpret_cast<void*>(uintptr_t(0x1001)), nullptr, nullptr) == (i32)0x80070057u &&
+                buf == nullptr,
+            "D3DXSaveTextureToFileInMemory backend handle -> E_INVALIDARG, no host fault");
+    }
+    if (save_tex_file) {
+      check(save_tex_file(nullptr, 0u, nullptr, nullptr, nullptr) == (i32)0x80004001u,
+            "D3DXSaveTextureToFileW -> E_NOTIMPL");
+    }
+    if (create_fx) {
+      check(create_fx(nullptr, nullptr, 0u, nullptr, nullptr, 0u, nullptr, nullptr, nullptr) == (i32)0x80004001u,
+            "D3DXCreateEffect -> E_NOTIMPL");
+    }
+    if (create_tex_exa) {
+      void* tex = nullptr;
+      check(create_tex_exa(nullptr, nullptr, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, nullptr, nullptr, &tex) == (i32)0x80004001u,
+            "D3DXCreateTextureFromFileExA null path -> E_NOTIMPL");
+      check(create_tex_exa(nullptr, "no-such-file.dds", 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, nullptr, nullptr, &tex) == (i32)0x80070002u,
+            "D3DXCreateTextureFromFileExA missing file -> ERROR_FILE_NOT_FOUND");
+    }
+    if (except4) {
+      check(except4(nullptr, nullptr, nullptr, nullptr) == 0,
+            "_except_handler4_common returns ExceptionContinueSearch");
+    }
+
+    // End-to-end: a real bridge texture (device CreateTexture, vtable
+    // slot 23) saves through its level-0 surface to a valid BMP.
+    const d3d9_hooks prev_hooks2 = *trt_d3d9_hooks_get();
+    d3d9_hooks tmp_hooks2{};
+    tmp_hooks2.present = [](void*) {};
+    trt_d3d9_set_hooks(&tmp_hooks2);
+    auto d3d_create2 = resolve_fn<void*(TRT_GUEST_ABI*)(u32)>("d3d9.dll", "Direct3DCreate9");
+    void* d3d2 = d3d_create2 ? d3d_create2(32u) : nullptr;
+    void* dev2 = nullptr;
+    u32 pp2[16] = {64, 64, 21, 1};
+    if (d3d2) {
+      using CreateDev_t = i32(TRT_GUEST_ABI*)(void*, u32, u32, void*, u32, void*, void**);
+      auto create_dev2 = reinterpret_cast<CreateDev_t>((*(void***)d3d2)[16]);
+      create_dev2(d3d2, 0u, 1u, nullptr, 0x40u, pp2, &dev2);
+    }
+    void* tex2 = nullptr;
+    if (dev2) {
+      using CreateTex_t = i32(TRT_GUEST_ABI*)(void*, u32, u32, u32, u32, u32, u32, void**);
+      auto create_tex2 = reinterpret_cast<CreateTex_t>((*(void***)dev2)[23]);
+      create_tex2(dev2, 2u, 2u, 1u, 0u, 21u /*D3DFMT_A8R8G8B8*/, 0u, &tex2);
+    }
+    check(tex2 != nullptr, "bridge CreateTexture constructed for D3DXSaveTextureToFileInMemory");
+    if (tex2 && save_tex) {
+      void* out_buf = nullptr;
+      const i32 save_hr = save_tex(&out_buf, 0u /*BMP*/, tex2, nullptr, nullptr);
+      bool tex_ok = false;
+      if (save_hr == 0 && out_buf) {
+        void** ovt = *(void***)out_buf;
+        auto o_ptr = reinterpret_cast<void*(TRT_GUEST_ABI*)(void*)>(ovt[3]);
+        auto o_sz = reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>(ovt[4]);
+        auto o_rel = reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>(ovt[2]);
+        const u32 osz = o_sz(out_buf);
+        const u8* opx = reinterpret_cast<const u8*>(o_ptr(out_buf));
+        tex_ok = (osz == 70u && opx && opx[0] == 'B' && opx[1] == 'M' && o_rel(out_buf) == 0u);
+      }
+      check(tex_ok, "D3DXSaveTextureToFileInMemory saves real 2x2 texture to valid 70-byte BMP");
+      auto rel_tex = reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>((*(void***)tex2)[2]);
+      rel_tex(tex2);
+    } else {
+      check(false, "D3DXSaveTextureToFileInMemory saves real 2x2 texture to valid 70-byte BMP");
+    }
+    if (dev2) reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>((*(void***)dev2)[2])(dev2);
+    if (d3d2) reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>((*(void***)d3d2)[2])(d3d2);
+    trt_d3d9_set_hooks(&prev_hooks2);
+  }
+
 
   test_steamclient64_synthesis();
   test_mss64_miles_exports();

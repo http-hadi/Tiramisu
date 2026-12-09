@@ -21,6 +21,11 @@
 #include <string.h>
 #include <math.h>
 
+// The bridge's 2D-texture vtable (bridge_d3d9.cpp). Declared here, at
+// global scope, so SaveTexture can tell a real texture COM object from a
+// bare D3DX backend handle.
+extern const void* g_tex9_vtbl[];
+
 namespace {
 
 constexpr int E_NOTIMPL_DX = (int)0x80004001;
@@ -1465,6 +1470,59 @@ i32 TRT_GUEST_ABI dx_SaveSurfaceToFileInMemory(void** ppDestBuf, u32 DestFormat,
   return 0;
 }
 
+// Monaco (telemetry host_fault 0xc0000005 tiramisu.exe+0x48bd31,
+// 0.2.41.0): the ANSI Ex form widens the path and delegates to the W
+// form; the size/format/filter requests stay advisory, as in ExW.
+int TRT_GUEST_ABI dx_CreateTextureFromFileExA(
+    void* dev, const char* path, u32, u32, u32, u32, u32, u32, u32, u32, u32,
+    void*, void*, void** out_tex) {
+  if (!path || !out_tex) return E_NOTIMPL_DX;
+  u16 wide[512];
+  size_t i = 0;
+  for (; path[i] && i + 1 < sizeof(wide) / sizeof(wide[0]); ++i)
+    wide[i] = (u16)(unsigned char)path[i];
+  wide[i] = 0;
+  return dx_CreateTextureFromFileExW(dev, wide, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                     nullptr, nullptr, out_tex);
+}
+
+// D3DXSaveTextureToFileInMemory(ppDestBuf, DestFormat, pSrcTexture,
+//                               pSrcPalette, pSrcRect)
+// A texture is saved through its level-0 surface: GetSurfaceLevel is
+// vtable slot 18 in the bridge's texture vtable (bridge_d3d9.cpp), and
+// the surface is released (slot 2) after the save. The surface writer
+// above does the real encoding; unsupported formats report E_NOTIMPL.
+//
+// Two representations reach this function and only one is a COM object:
+// a D3DX-created texture is a bare backend handle (a small integer), so
+// it is rejected by range before any dereference, and any other object
+// type (surface, cube/volume texture) is rejected by the vtable check.
+// Either way the failure is an honest E_INVALIDARG, never a host fault.
+i32 TRT_GUEST_ABI dx_SaveTextureToFileInMemory(void** ppDestBuf, u32 DestFormat,
+                                               void* pSrcTexture,
+                                               const void* pSrcPalette,
+                                               const void* pSrcRect) {
+  if (!ppDestBuf) return E_INVALIDARG_DX;
+  *ppDestBuf = nullptr;
+  if (!pSrcTexture) return E_INVALIDARG_DX;
+  if ((uintptr_t)pSrcTexture < 65536u) return E_INVALIDARG_DX;
+  void** vt = *(void***)pSrcTexture;
+  if (!vt || (const void**)vt != g_tex9_vtbl) return E_INVALIDARG_DX;
+  auto get_level =
+      reinterpret_cast<i32(TRT_GUEST_ABI*)(void*, u32, void**)>(vt[18]);
+  void* surf = nullptr;
+  const i32 level_rc = get_level(pSrcTexture, 0, &surf);
+  if (level_rc != 0 || !surf) return level_rc != 0 ? level_rc : E_FAIL_DX;
+  const i32 save_rc = dx_SaveSurfaceToFileInMemory(ppDestBuf, DestFormat, surf,
+                                                   pSrcPalette, pSrcRect);
+  void** svt = *(void***)surf;
+  if (svt && svt[2]) {
+    auto release = reinterpret_cast<u32(TRT_GUEST_ABI*)(void*)>(svt[2]);
+    release(surf);
+  }
+  return save_rc;
+}
+
 int trt_bridge_register_d3dx9(void) {
   static const trt_named_fn k_fns[] = {
       {"D3DXMatrixIdentity", (void*)&dx_MatrixIdentity},
@@ -1528,6 +1586,14 @@ int trt_bridge_register_d3dx9(void) {
       {"D3DXSaveTextureToFileA", (void*)&dx9_stub_e_notimpl},
       {"D3DXSaveSurfaceToFileA", (void*)&dx9_stub_e_notimpl},
       {"D3DXSaveSurfaceToFileInMemory", (void*)&dx_SaveSurfaceToFileInMemory},
+      {"D3DXCreateTextureFromFileExA", (void*)&dx_CreateTextureFromFileExA},
+      {"D3DXSaveTextureToFileInMemory", (void*)&dx_SaveTextureToFileInMemory},
+      // D3DXSaveTextureToFileW: no guest-FS write plumbing in the D3DX
+      // bridge yet (sibling D3DXSaveTextureToFileA is the same stub);
+      // D3DXCreateEffect needs a DXBC CTAB parser (see the stub comment
+      // above). Both resolve the import and report E_NOTIMPL honestly.
+      {"D3DXSaveTextureToFileW", (void*)&dx9_stub_e_notimpl},
+      {"D3DXCreateEffect", (void*)&dx9_stub_e_notimpl},
       {"D3DXGetShaderConstantTable", (void*)&dx9_stub_e_notimpl},
       {"D3DXCreateFontW", (void*)&dx9_stub_e_notimpl},
       {"D3DXCreateFontA", (void*)&dx9_stub_e_notimpl},

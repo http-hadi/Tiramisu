@@ -2444,6 +2444,8 @@ static int lookup_arg_count(const char* module, const char* symbol) {
         {"d3dx9_43","D3DXCreateMatrixStack",2},{"d3dx9_43","D3DXPlaneTransform",3},
         {"d3dx9_43","D3DXPlaneNormalize",2},{"d3dx9_43","D3DXMatrixOrthoOffCenterRH",7},
         {"d3dx9_43","D3DXMatrixPerspectiveOffCenterRH",7},{"d3dx9_43","D3DXMatrixPerspectiveRH",5},
+        {"d3dx9_43","D3DXCreateTextureFromFileExA",14},{"d3dx9_43","D3DXSaveTextureToFileInMemory",5},
+        {"d3dx9_43","D3DXSaveTextureToFileW",5},{"d3dx9_43","D3DXCreateEffect",9},
         {"uxtheme","DrawThemeTextEx",9},{"uxtheme","GetThemeSysFont",3},
         {"uxtheme","SetWindowThemeAttribute",4},{"uxtheme","GetThemeBackgroundRegion",6},
         {"uxtheme","GetThemeEnumValue",5},{"uxtheme","GetThemePropertyOrigin",5},
