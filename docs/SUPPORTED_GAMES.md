@@ -19,9 +19,22 @@
 | **C** | Loads PE + DllMains, fails before window |
 | **X** | Permanent exclusion |
 
+## Console-verified / measured titles
+
+| Game | Status | Notes |
+|------|--------|-------|
+| RACCOIN | Tier S [XBOX] — fully playable | Menu + full run (Round 8/15); 7.2 s capture |
+| Celeste v1.4.0.0 | Tier S [XBOX] — playable | Title, menu, Chapter 1 gameplay. Audio is broken on the released build (loud noise, then the app crashes) — fixed on main, ships in v0.2.46.0. |
+| Cuphead | Tier S [XBOX] — playable | Menu, tutorial, overworld, Forest Follies at 1280×720 |
+| Ultra Pool | Tier A | Full lifecycle, exits cleanly |
+| God of War (PC) | Tier A (renders) | Opening forest across four boots; menu/gameplay not yet reached |
+| Sekiro | Tier C (boots) | Guest entry invoked; no visible game frame yet |
+| Go Next! Demo | Tier C (offline) | Reaches UnityMain2, dies in SEH unwinding |
+| OrTMM | Tier C (offline) | Boots through CRT + WinMain, EH livelock |
+
 ## Built-in title tweak & preset database (24 titles)
 
-These receive verified optimal runtime configurations automatically on detection.
+These have a config preset applied automatically on detection. A preset is not a promise the game works — see the console-verified table above.
 
 | # | Game | Steam AppID | Engine | Per-game tweaks |
 |---|------|-------------|--------|-----------------|
@@ -50,19 +63,6 @@ These receive verified optimal runtime configurations automatically on detection
 | 23 | Cuphead | — | Unity (D3D11) | `default_input=kbm`, `resolution_scale=100` |
 | 24 | Ultra Pool | — | Godot 4.3 + GodotSteam (Vulkan) | `frame_rate_cap=60`, `resolution_scale=100` |
 
-## Console-verified / measured titles
-
-| Game | Status | Notes |
-|------|--------|-------|
-| RACCOIN | Tier S [XBOX] — fully playable | Menu + full run (Round 8/15); 7.2 s capture |
-| Celeste v1.4.0.0 | Tier S [XBOX] — playable (silent) | Title, menu, Chapter 1 gameplay; FSB5 Vorbis decode disabled |
-| Cuphead | Tier S [XBOX] — playable | Menu, tutorial, overworld, Forest Follies at 1280×720 |
-| Ultra Pool | Tier A | Full lifecycle, exits cleanly |
-| God of War (PC) | Tier A (renders) | Opening forest across four boots; menu/gameplay not yet reached |
-| Sekiro | Tier C (boots) | Guest entry invoked; no visible game frame yet |
-| Go Next! Demo | Tier C (offline) | Reaches UnityMain2, dies in SEH unwinding |
-| OrTMM | Tier C (offline) | Boots through CRT + WinMain, EH livelock |
-
 ## Additional supported / in-progress titles
 
 | Game | Status | Notes |
@@ -78,6 +78,6 @@ These receive verified optimal runtime configurations automatically on detection
 
 ---
 
-Total supported titles with per-game tweaks or verified evidence: **30** (24 built-in presets + 6 additional measured/in-progress).
+Titles with a preset or verified evidence: **30** (24 built-in presets + 6 measured/in-progress). Only the console-verified table above is tested working — a preset does not mean the game boots.
 
 Generated from `src/host/settings.cpp` (`settings_title_preset_ini`) and `docs/title-matrix.md`.

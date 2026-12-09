@@ -21,14 +21,14 @@ Wine's job, targeting UWP instead of POSIX.
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![DRM](https://img.shields.io/badge/DRM%20bypass-none%2C%20ever-red)
 
-[Install](#-quick-start-xbox-dev-mode) · [What Works](#-before-you-download-what-works-today) · [Console proof](#console-proof) · [What boots](#-what-boots-today) · [Build](#-build-from-source-linux) · [Issues](https://github.com/xanstomper/Tiramisu/issues/new/choose)
+[Install](#-quick-start-xbox-dev-mode) · [What Works](#-what-boots-today) · [Console proof](#console-proof) · [What boots](#-what-boots-today) · [Build](#-build-from-source-linux) · [Issues](https://github.com/xanstomper/Tiramisu/issues/new/choose)
 
 **[⬇ Download Latest Release](https://github.com/xanstomper/Tiramisu/releases)** · **[🎮 Compatibility Matrix](docs/title-matrix.md)** · **[📋 Supported Games](docs/SUPPORTED_GAMES.md)** · **[▶ Cuphead Gameplay](#cuphead--native-xbox-gameplay)**
 
 </div>
 
 > [!IMPORTANT]
-> **New in v0.2.26.0 — out now. Everything below was tested live on a Series S:**
+> **Current release v0.2.45.0 — out now. Everything below was tested live on a Series S:**
 > - The in-game menu works now. Press F9, or View+Menu on the controller, while a game is running. Resume, switch to another game, check Steam, or go back home, without closing the game. The game gets no input while the menu is open.
 > - Mods work now. Enabled mods load when a game launches. Manage them on the console in Tools, Mods, or in the dashboard Mod Manager, where you can drop in a zip file or loose files.
 > - Steam is finished. Sign in with a QR code, see your library and the store, and download games. Buying a game shows a QR code and finishes in the Steam app on your phone.
@@ -221,6 +221,159 @@ War. Two titles are not universal compatibility.
   through the console's GameInput instead of a desktop-only assumption.
 - **Manifest and memory-ledger changes for God of War.** The larger title
   needed host manifest work and a bigger slice of the 5 GB Game package.
+
+## 🎮 What boots today
+
+| Game (corpus, gitignored) | Type | Result |
+|---|---|---|
+| **Cuphead** | Unity, Windows x64, D3D11 | **Native on Xbox Series S.** Main menu, tutorial, overworld, and opening Forest Follies gameplay verified. |
+| **RACCOIN** | Unity 6 IL2CPP, Steam, D3D11 | **Playable on console.** Menu, live run, coin physics, HUD progression; 7.2 s capture. |
+| **God of War** (PC) | AAA in-house engine, x64, D3D11 | **Boots and renders on console.** The opening forest, across four boots; menu and gameplay next. |
+| **Celeste** (v1.4.0.0) | XNA / Mono + FNA (managed .NET) | **Playable on console.** Title, menu, Chapter 1 gameplay; first managed game to run. Audio is broken on the released build (loud noise, then the app crashes) — fixed on main, ships in v0.2.46.0. |
+| **Ultra Pool** | Godot 4.3 + GodotSteam (Vulkan) | **Full lifecycle** — scene load → pump → Godot's own quit chain, exit(0) |
+| **Go Next (demo)** | Unity IL2CPP | boots, reaches `UNITYMAIN2` |
+| **OrTMM** | PyInstaller / commercial | full CRT→WinMain→window→pump lifecycle |
+| **BotW-Native (launcher + recomp exe)** | BOTW Wii U static recomp | whole MinGW/SDL3/OpenSSL/glslang binary set loads + `DllMain` clean |
+| **GoWLauncher** | Win32 launcher | loads 1/0 — launcher only, not the game above |
+
+**Engine classes covered:** Unity IL2CPP + **mono**, **XNA/Mono via FNA (managed .NET)**,
+AAA in-house D3D11, Godot 4.x (Vulkan),
+PyInstaller/Python, static-recomp ports, Win32 launchers, GDI+ UI apps,
+FMOD-audio games, DirectStorage/Bink/Oodle-shipping titles (honest fallbacks).
+
+**Not yet:** ARM64 and other non-x86 guests; D3D12 AAA titles verified on
+hardware (the console path exists, hardware-verification pending); Wwise/Miles-audio
+games; save/profile round-trips. See [GAP-MAP.md](GAP-MAP.md). PE32 (x86-32)
+titles are staged and run via the host x86-32 JIT (`tools/game-stage.py`,
+`src/host/main.cpp`); treat them as experimental and validate on hardware.
+
+## 🚀 Quick start (Xbox Dev Mode)
+
+No Linux or coding tools required to install a release on your Xbox.
+
+> **New here? Start with the [setup guide](docs/BEGINNER-INSTALL.md) — it walks through every step (Dev Mode, Device Portal, install, game transfer), including what to do with the `dev.cer` file.**
+
+### 1. Install Tiramisu on your console
+
+
+1. Enable **Xbox Dev Mode** and open **Dev Home**.
+2. Go to **Settings → Dev Home** and turn **ON** `"Treat UWP apps as games by default"` *(this gives Tiramisu **5 GB RAM** instead of 1 GB)*.
+3. Download **`Tiramisu.msix`** + **`dev.cer`** (normal build) **or** **`Tiramisu-EdgeSpoof.msix`** + **`edge-dev.cer`** (KBM edition, below) from the [latest GitHub Release](https://github.com/xanstomper/Tiramisu/releases).
+
+**Start with the normal build** (`Tiramisu.msix` + `dev.cer`). The KBM edition is experimental — install it *instead*, not alongside. It uses its own package family, so games and saves start fresh.
+4. Open your Xbox **Device Portal** in any Windows, Mac, or phone browser (`https://<your-xbox-ip>:11443`).
+5. Under **My games & apps → Add**, upload **only** the `.msix` you chose. Do not upload the `.cer` — the current portal has no certificate box. (If the install fails with a signature error, use the command-line installer in the [setup guide](docs/BEGINNER-INSTALL.md), which sends the certificate automatically.)
+   *(From a Linux dev PC you can also deploy with `DP_HOST=<console-ip> DP_PASS=<portal-pass> tools/deploy.sh install out/Tiramisu.msix out/dev.cer`.)*
+
+#### The `.cer` file — just leave it alone
+
+The `.cer` is the **signing certificate**, not a dependency or an app. It tells
+Xbox to trust the signature on the `.msix`.
+
+**Do nothing with it.** Do not open it. Do not double-click it. Do not install
+it on your computer. Do not put it in the Dependencies list. Just leave it in
+the same folder as the `.msix`. The command-line installer (`tools/deploy.sh`)
+sends it automatically when needed; the portal website does not ask for it.
+See the [setup guide](docs/BEGINNER-INSTALL.md) for the full steps.
+
+Correct pairs:
+
+| Package | Certificate |
+|---|---|
+| `Tiramisu.msix` | `dev.cer` |
+| `Tiramisu-EdgeSpoof.msix` | `edge-dev.cer` |
+
+If you mix them, install fails with `0x8007000B` (publisher/signature mismatch).
+If the app installs but closes instantly, check that "Treat UWP apps as games by
+default" is ON and pull `LocalState\tiramisu.log` through Device Portal.
+
+**Install said success but the app shows 0 MB and never launches?** Sign in to your Xbox account first, then fully remove the stale package and install fresh (back up saves first — removing the package wipes LocalState). Full steps: [troubleshooting](docs/troubleshooting.md).
+
+### 2. Transfer games & play
+
+- **Over Wi-Fi / LAN:** Launch **Tiramisu** on Xbox, scan the **QR code** (or open `http://<xbox-ip>:9127` on PC/phone):
+  - **On PC:** Drag & drop a game folder or `.zip`, or select an uncompressed folder.
+  - **On iPhone / mobile:** Mobile browsers don't allow folder selection — compress your game folder to a **`.zip`** first and tap **Upload .zip** (or use **Pick Files** / a direct `.zip` URL).
+  - **Download directly on Xbox:** Paste a direct ZIP or disc image URL into the LAN dashboard and select **Download on Xbox**. Tiramisu downloads to temporary internal storage and adds the game to the library after it finishes. For an archive, leave room for both the ZIP and the extracted game. The Steam tab downloads games from the signed-in account.
+- **External USB SSD or hard drive:** Use a drive that Xbox Dev Mode exposes as
+  removable media. Put one folder per game, a complete game ZIP, or a disc
+  image in `Games` or `TiramisuGames` at the USB root. Tiramisu checks for
+  changes while the launcher is idle. Directly readable games can launch from
+  USB. For a ZIP or an item available only through Windows.Storage, open
+  **Transfer** in Tiramisu and choose **Download to Xbox**. A ZIP preserves all
+  the game files when Xbox limits which file types the app can see on the drive.
+  [Microsoft removable storage documentation](https://learn.microsoft.com/en-us/uwp/api/windows.storage.knownfolders.removabledevices)
+- **Xbox Device Portal:** Launch Tiramisu once to create its drop folder. Open
+  **File Explorer → LocalAppData → Tiramisu's installed package → LocalState →
+  TiramisuGames** and upload a complete game ZIP or an ISO. If you already have
+  an unpacked game directory there, leave its relative paths in place. Tiramisu
+  adds folders and disc images on its next library refresh. It extracts ZIPs
+  to `LocalState/games` after the upload settles. After a successful import,
+  the archive is kept with a `.imported` suffix so you can remove it to reclaim
+  space. Leave space for the archive and the extracted contents.
+  [Device Portal file upload](https://learn.microsoft.com/en-us/windows/uwp/debug-test-perf/device-portal-api-core)
+- **Mouse games on Xbox (normal build):** use your **Xbox controller (`pad2kbm` right stick = mouse, triggers = click)** or the **Phone Remote Trackpad (`/controls` link on the LAN dashboard)**.
+- **Keyboard & mouse (KBM) edition:** the same release ships **`Tiramisu-EdgeSpoof.msix` + `edge-dev.cer`**. It is the experimental Microsoft Edge-identity build that asks the Xbox shell for real hardware pointer input; install it *instead of* the normal package on your own Dev Mode console. It is unsupported and unverified — read [XBOX-MOUSE.md](XBOX-MOUSE.md) before installing. The Edge identity has its own package family name, so games/saves start in a fresh `LocalState`; use `tools/migrate-localstate.py --from-pfn <old> --to-pfn <new>` to move an existing library across.
+- **Back up saves before updating:** Open the LAN dashboard → **Saves & Support → Backup Saves (.zip)** before uninstalling/reinstalling Tiramisu, since Dev Mode wipes `LocalState` when a package is removed.
+
+### For developers / maintainers (CLI staging & proof)
+
+```sh
+python3 tools/game-stage.py "~/Games/<Title>" --out staging/<Title> --exe <rel.exe>
+python3 tools/console.py upload --game staging/<Title> --console <console-ip>
+python3 tools/console.py proof  --game staging/<Title> --console <console-ip>
+```
+
+`game-stage.py` runs PE32 (x86-32) titles via the host x86-32 JIT and blocks
+the remaining unsupported archs (ARM64 today) instead of uploading gigabytes
+that cannot start. `--set key=value` stages a per-game `tiramisu.profile.ini`
+(e.g. `--set fsb_decode=1` to try FSB5 audio decode on one title); it is the
+only settings channel a packaged app can read. Proven titles live in
+[docs/title-matrix.md](docs/title-matrix.md), which is generated from
+`docs/proof/titles.json` + `proof.json` — `python3 tools/title-matrix.py
+--check` fails if a row cites an artifact that is not on disk.
+
+No console on the network? The whole deploy path can be rehearsed offline:
+`python3 -m unittest discover -s tests/py_tools` runs `console.py` against a
+fake Device Portal over real TLS (CSRF cookie/header, basic auth, multipart
+install, batched file upload, launch, screenshot, log fetch, `proof.json`).
+
+Prereqs on the console: Device Portal enabled and **"Treat UWP apps as games
+by default" ON** (5 GB limit, not 1 GB). Games you **own**; DRM-free builds
+or your own Steam account auth. **No DRM bypass, ever.**
+
+## 🖥️ Dashboard (TV) & phone/web dashboard
+
+The launcher on the TV has five screens — cycle with **RB/LB** (or `Tab`):
+
+- **Shelf** — game list (U/D pick, L/R choose the exe when a game has several),
+  A launches, Y opens the Steam QR link, R3/F1 toggles gamepad-as-mouse.
+  The LAN URL + QR for game transfer is always on screen, and each entry shows
+  what the pre-boot scanner found (`[d3d11 OK]`, `[steam-auth]`, 32-bit…).
+- **Steam** — QR sign-in, your account, your library, friends, and depot
+  downloads with progress ("Downloading Steam depot…") straight into the
+  shelf.
+- **Settings** — editable rows: default input mode (`auto`/`controller`/`kbm`/
+  `pad2kbm`), pad-as-mouse + wheel speed, pad vibration on/off, the **Windows
+  version reported to games** (major.minor.build, Win11 personality toggle),
+  write-watch GC on/off, Steam link on/off, QR overlay on/off, log tail size,
+  frame cap, VSync, render scale, texture tier, shader cache, crash reports.
+  Every change persists to `LocalState\settings.ini` and applies to guests
+  immediately.
+- **Setup** — pairing and the first-run checklist: storage, D3D11, gamepads,
+  audio, transfer, shelf, self-test, each one live.
+- **Live log** — the same ring the web dashboard shows, streamed from memory.
+
+An in-game quick overlay (Steam social) sits on top of any of them.
+
+The phone/PC web dashboard (open the LAN URL shown on the TV, or scan the QR)
+adds a Connect card, the game manager (**upload folder/zip → extract → pick
+exe**, per-game args/appid/input, launch/stop/delete), the live log, and the
+**same settings editor** (`GET/POST /api/settings`) — all offline-gated in
+`tests/test_webxfer.cpp`.
+
+Autodetect the console family (`series_x`, `series_s`, `one_x`, `one_s`) with
+`tools/console_type.py detect --console <ip>`; see [docs/console-type.md](docs/console-type.md).
 
 ## ⚙️ How it works
 
@@ -580,155 +733,6 @@ are worth calling out because they define the shape of every other claim:
   zero named-silent across the whole corpus; `docs/gap-worklist.md` (generated
   from the same run) is empty, which is the point — a non-empty worklist is a
   measurement of what is missing, not a wish list.
-
-## 🎮 What boots today
-
-| Game (corpus, gitignored) | Type | Result |
-|---|---|---|
-| **Cuphead** | Unity, Windows x64, D3D11 | **Native on Xbox Series S.** Main menu, tutorial, overworld, and opening Forest Follies gameplay verified. |
-| **RACCOIN** | Unity 6 IL2CPP, Steam, D3D11 | **Playable on console.** Menu, live run, coin physics, HUD progression; 7.2 s capture. |
-| **God of War** (PC) | AAA in-house engine, x64, D3D11 | **Boots and renders on console.** The opening forest, across four boots; menu and gameplay next. |
-| **Celeste** (v1.4.0.0) | XNA / Mono + FNA (managed .NET) | **Playable on console.** Title, menu, Chapter 1 gameplay; first managed game to run. Audio silent. |
-| **Ultra Pool** | Godot 4.3 + GodotSteam (Vulkan) | **Full lifecycle** — scene load → pump → Godot's own quit chain, exit(0) |
-| **Go Next (demo)** | Unity IL2CPP | boots, reaches `UNITYMAIN2` |
-| **OrTMM** | PyInstaller / commercial | full CRT→WinMain→window→pump lifecycle |
-| **BotW-Native (launcher + recomp exe)** | BOTW Wii U static recomp | whole MinGW/SDL3/OpenSSL/glslang binary set loads + `DllMain` clean |
-| **GoWLauncher** | Win32 launcher | loads 1/0 — launcher only, not the game above |
-
-**Engine classes covered:** Unity IL2CPP + **mono**, **XNA/Mono via FNA (managed .NET)**,
-AAA in-house D3D11, Godot 4.x (Vulkan),
-PyInstaller/Python, static-recomp ports, Win32 launchers, GDI+ UI apps,
-FMOD-audio games, DirectStorage/Bink/Oodle-shipping titles (honest fallbacks).
-
-**Not yet:** ARM64 and other non-x86 guests; D3D12 AAA titles verified on
-hardware (the console path exists, hardware-verification pending); Wwise/Miles-audio
-games; save/profile round-trips. See [GAP-MAP.md](GAP-MAP.md). PE32 (x86-32)
-titles are staged and run via the host x86-32 JIT (`tools/game-stage.py`,
-`src/host/main.cpp`); treat them as experimental and validate on hardware.
-
-## 🖥️ Dashboard (TV) & phone/web dashboard
-
-The launcher on the TV has five screens — cycle with **RB/LB** (or `Tab`):
-
-- **Shelf** — game list (U/D pick, L/R choose the exe when a game has several),
-  A launches, Y opens the Steam QR link, R3/F1 toggles gamepad-as-mouse.
-  The LAN URL + QR for game transfer is always on screen, and each entry shows
-  what the pre-boot scanner found (`[d3d11 OK]`, `[steam-auth]`, 32-bit…).
-- **Steam** — QR sign-in, your account, your library, friends, and depot
-  downloads with progress ("Downloading Steam depot…") straight into the
-  shelf.
-- **Settings** — editable rows: default input mode (`auto`/`controller`/`kbm`/
-  `pad2kbm`), pad-as-mouse + wheel speed, pad vibration on/off, the **Windows
-  version reported to games** (major.minor.build, Win11 personality toggle),
-  write-watch GC on/off, Steam link on/off, QR overlay on/off, log tail size,
-  frame cap, VSync, render scale, texture tier, shader cache, crash reports.
-  Every change persists to `LocalState\settings.ini` and applies to guests
-  immediately.
-- **Setup** — pairing and the first-run checklist: storage, D3D11, gamepads,
-  audio, transfer, shelf, self-test, each one live.
-- **Live log** — the same ring the web dashboard shows, streamed from memory.
-
-An in-game quick overlay (Steam social) sits on top of any of them.
-
-The phone/PC web dashboard (open the LAN URL shown on the TV, or scan the QR)
-adds a Connect card, the game manager (**upload folder/zip → extract → pick
-exe**, per-game args/appid/input, launch/stop/delete), the live log, and the
-**same settings editor** (`GET/POST /api/settings`) — all offline-gated in
-`tests/test_webxfer.cpp`.
-
-Autodetect the console family (`series_x`, `series_s`, `one_x`, `one_s`) with
-`tools/console_type.py detect --console <ip>`; see [docs/console-type.md](docs/console-type.md).
-
-## 🚀 Quick start (Xbox Dev Mode)
-
-No Linux or coding tools required to install a release on your Xbox.
-
-> **New here? Start with the [setup guide](docs/BEGINNER-INSTALL.md) — it walks through every step (Dev Mode, Device Portal, install, game transfer), including what to do with the `dev.cer` file.**
-
-### 1. Install Tiramisu on your console
-
-
-1. Enable **Xbox Dev Mode** and open **Dev Home**.
-2. Go to **Settings → Dev Home** and turn **ON** `"Treat UWP apps as games by default"` *(this gives Tiramisu **5 GB RAM** instead of 1 GB)*.
-3. Download **`Tiramisu.msix`** + **`dev.cer`** (normal build) **or** **`Tiramisu-EdgeSpoof.msix`** + **`edge-dev.cer`** (KBM edition, below) from the [latest GitHub Release](https://github.com/xanstomper/Tiramisu/releases).
-4. Open your Xbox **Device Portal** in any Windows, Mac, or phone browser (`https://<your-xbox-ip>:11443`).
-5. Under **My games & apps → Add**, upload **only** the `.msix` you chose. Do not upload the `.cer` — the current portal has no certificate box. (If the install fails with a signature error, use the command-line installer in the [setup guide](docs/BEGINNER-INSTALL.md), which sends the certificate automatically.)
-   *(From a Linux dev PC you can also deploy with `DP_HOST=<console-ip> DP_PASS=<portal-pass> tools/deploy.sh install out/Tiramisu.msix out/dev.cer`.)*
-
-#### The `.cer` file — just leave it alone
-
-The `.cer` is the **signing certificate**, not a dependency or an app. It tells
-Xbox to trust the signature on the `.msix`.
-
-**Do nothing with it.** Do not open it. Do not double-click it. Do not install
-it on your computer. Do not put it in the Dependencies list. Just leave it in
-the same folder as the `.msix`. The command-line installer (`tools/deploy.sh`)
-sends it automatically when needed; the portal website does not ask for it.
-See the [setup guide](docs/BEGINNER-INSTALL.md) for the full steps.
-
-Correct pairs:
-
-| Package | Certificate |
-|---|---|
-| `Tiramisu.msix` | `dev.cer` |
-| `Tiramisu-EdgeSpoof.msix` | `edge-dev.cer` |
-
-If you mix them, install fails with `0x8007000B` (publisher/signature mismatch).
-If the app installs but closes instantly, check that "Treat UWP apps as games by
-default" is ON and pull `LocalState\tiramisu.log` through Device Portal.
-
-### 2. Transfer games & play
-
-- **Over Wi-Fi / LAN:** Launch **Tiramisu** on Xbox, scan the **QR code** (or open `http://<xbox-ip>:9127` on PC/phone):
-  - **On PC:** Drag & drop a game folder or `.zip`, or select an uncompressed folder.
-  - **On iPhone / mobile:** Mobile browsers don't allow folder selection — compress your game folder to a **`.zip`** first and tap **Upload .zip** (or use **Pick Files** / a direct `.zip` URL).
-  - **Download directly on Xbox:** Paste a direct ZIP or disc image URL into the LAN dashboard and select **Download on Xbox**. Tiramisu downloads to temporary internal storage and adds the game to the library after it finishes. For an archive, leave room for both the ZIP and the extracted game. The Steam tab downloads games from the signed-in account.
-- **External USB SSD or hard drive:** Use a drive that Xbox Dev Mode exposes as
-  removable media. Put one folder per game, a complete game ZIP, or a disc
-  image in `Games` or `TiramisuGames` at the USB root. Tiramisu checks for
-  changes while the launcher is idle. Directly readable games can launch from
-  USB. For a ZIP or an item available only through Windows.Storage, open
-  **Transfer** in Tiramisu and choose **Download to Xbox**. A ZIP preserves all
-  the game files when Xbox limits which file types the app can see on the drive.
-  [Microsoft removable storage documentation](https://learn.microsoft.com/en-us/uwp/api/windows.storage.knownfolders.removabledevices)
-- **Xbox Device Portal:** Launch Tiramisu once to create its drop folder. Open
-  **File Explorer → LocalAppData → Tiramisu's installed package → LocalState →
-  TiramisuGames** and upload a complete game ZIP or an ISO. If you already have
-  an unpacked game directory there, leave its relative paths in place. Tiramisu
-  adds folders and disc images on its next library refresh. It extracts ZIPs
-  to `LocalState/games` after the upload settles. After a successful import,
-  the archive is kept with a `.imported` suffix so you can remove it to reclaim
-  space. Leave space for the archive and the extracted contents.
-  [Device Portal file upload](https://learn.microsoft.com/en-us/windows/uwp/debug-test-perf/device-portal-api-core)
-- **Mouse games on Xbox (normal build):** use your **Xbox controller (`pad2kbm` right stick = mouse, triggers = click)** or the **Phone Remote Trackpad (`/controls` link on the LAN dashboard)**.
-- **Keyboard & mouse (KBM) edition:** the same release ships **`Tiramisu-EdgeSpoof.msix` + `edge-dev.cer`**. It is the experimental Microsoft Edge-identity build that asks the Xbox shell for real hardware pointer input; install it *instead of* the normal package on your own Dev Mode console. It is unsupported and unverified — read [XBOX-MOUSE.md](XBOX-MOUSE.md) before installing. The Edge identity has its own package family name, so games/saves start in a fresh `LocalState`; use `tools/migrate-localstate.py --from-pfn <old> --to-pfn <new>` to move an existing library across.
-- **Back up saves before updating:** Open the LAN dashboard → **Saves & Support → Backup Saves (.zip)** before uninstalling/reinstalling Tiramisu, since Dev Mode wipes `LocalState` when a package is removed.
-
-### For developers / maintainers (CLI staging & proof)
-
-```sh
-python3 tools/game-stage.py "~/Games/<Title>" --out staging/<Title> --exe <rel.exe>
-python3 tools/console.py upload --game staging/<Title> --console <console-ip>
-python3 tools/console.py proof  --game staging/<Title> --console <console-ip>
-```
-
-`game-stage.py` runs PE32 (x86-32) titles via the host x86-32 JIT and blocks
-the remaining unsupported archs (ARM64 today) instead of uploading gigabytes
-that cannot start. `--set key=value` stages a per-game `tiramisu.profile.ini`
-(e.g. `--set fsb_decode=1` to try FSB5 audio decode on one title); it is the
-only settings channel a packaged app can read. Proven titles live in
-[docs/title-matrix.md](docs/title-matrix.md), which is generated from
-`docs/proof/titles.json` + `proof.json` — `python3 tools/title-matrix.py
---check` fails if a row cites an artifact that is not on disk.
-
-No console on the network? The whole deploy path can be rehearsed offline:
-`python3 -m unittest discover -s tests/py_tools` runs `console.py` against a
-fake Device Portal over real TLS (CSRF cookie/header, basic auth, multipart
-install, batched file upload, launch, screenshot, log fetch, `proof.json`).
-
-Prereqs on the console: Device Portal enabled and **"Treat UWP apps as games
-by default" ON** (5 GB limit, not 1 GB). Games you **own**; DRM-free builds
-or your own Steam account auth. **No DRM bypass, ever.**
 
 ## Per-game tweaks
 
