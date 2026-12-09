@@ -555,7 +555,13 @@ int main(int argc, char** argv) {
         "glNormal3i", "glNormal3iv", "glNormal3s", "glNormal3sv",
         "glIndexd", "glIndexdv", "glIndexf", "glIndexfv",
         "glIndexi", "glIndexiv", "glIndexs", "glIndexsv",
-        "glEdgeFlag", "glEdgeFlagv", "glRasterPos2d", "glBitmap",
+        "glEdgeFlag", "glEdgeFlagv", "glRasterPos2d", "glRasterPos2dv",
+        "glRasterPos2f", "glRasterPos2fv", "glRasterPos2i", "glRasterPos2iv",
+        "glRasterPos2s", "glRasterPos2sv", "glRasterPos3d", "glRasterPos3dv",
+        "glRasterPos3f", "glRasterPos3fv", "glRasterPos3i", "glRasterPos3iv",
+        "glRasterPos3s", "glRasterPos3sv", "glRasterPos4d", "glRasterPos4dv",
+        "glRasterPos4f", "glRasterPos4fv", "glRasterPos4i", "glRasterPos4iv",
+        "glRasterPos4s", "glRasterPos4sv", "glBitmap",
         "glLogicOp", "glFogCoordf", "glFogCoordfv", "glFogCoordd", "glFogCoorddv",
         "glPointParameterf", "glPointParameterfv", "glPointParameteri", "glPointParameteriv",
         "glLoadTransposeMatrixf", "glLoadTransposeMatrixd",
@@ -605,6 +611,18 @@ int main(int argc, char** argv) {
       ((p_idxf)gpa("glIndexf"))(1.0f);
       ((p_ef)gpa("glEdgeFlag"))(1);
       ((p_rp2d)gpa("glRasterPos2d"))(0.0, 0.0);
+      using p_rp2f = void (TRT_GUEST_ABI*)(float, float);
+      using p_rp2dv = void (TRT_GUEST_ABI*)(const double*);
+      using p_rp3d = void (TRT_GUEST_ABI*)(double, double, double);
+      using p_rp4f = void (TRT_GUEST_ABI*)(float, float, float, float);
+      using p_rp4iv = void (TRT_GUEST_ABI*)(const i32*);
+      ((p_rp2f)gpa("glRasterPos2f"))(1.0f, 2.0f);
+      double rp2[2] = {3.0, 4.0};
+      ((p_rp2dv)gpa("glRasterPos2dv"))(rp2);
+      ((p_rp3d)gpa("glRasterPos3d"))(1.0, 2.0, 3.0);
+      ((p_rp4f)gpa("glRasterPos4f"))(1.0f, 2.0f, 3.0f, 1.0f);
+      i32 rp4i[4] = {1, 2, 3, 1};
+      ((p_rp4iv)gpa("glRasterPos4iv"))(rp4i);
       ((p_bmp)gpa("glBitmap"))(0, 0, 0.0f, 0.0f, 1.0f, 2.0f, nullptr);
       ((p_lop)gpa("glLogicOp"))(0x1503);
       ((p_fogf)gpa("glFogCoordf"))(0.5f);

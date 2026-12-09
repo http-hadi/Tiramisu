@@ -2530,13 +2530,36 @@ void TRT_GUEST_ABI trt_glEdgeFlag(u8 flag) {
   if (wgl_ctx* c = cur_ctx()) c->cur_edge_flag = (flag != 0);
 }
 void TRT_GUEST_ABI trt_glEdgeFlagv(const u8* flag) { if (flag) trt_glEdgeFlag(*flag); }
-void TRT_GUEST_ABI trt_glRasterPos2d(double x, double y) {
+void TRT_GUEST_ABI trt_glRasterPos4d(double x, double y, double z, double w) {
   std::lock_guard<std::mutex> lk(g_gl_mu);
   if (wgl_ctx* c = cur_ctx()) {
     c->raster_pos[0] = (float)x; c->raster_pos[1] = (float)y;
-    c->raster_pos[2] = 0.0f; c->raster_pos[3] = 1.0f;
+    c->raster_pos[2] = (float)z; c->raster_pos[3] = (float)w;
   }
 }
+void TRT_GUEST_ABI trt_glRasterPos4dv(const double* v) { if (v) trt_glRasterPos4d(v[0], v[1], v[2], v[3]); }
+void TRT_GUEST_ABI trt_glRasterPos2d(double x, double y) { trt_glRasterPos4d(x, y, 0.0, 1.0); }
+void TRT_GUEST_ABI trt_glRasterPos2dv(const double* v) { if (v) trt_glRasterPos2d(v[0], v[1]); }
+void TRT_GUEST_ABI trt_glRasterPos2f(float x, float y) { trt_glRasterPos2d((double)x, (double)y); }
+void TRT_GUEST_ABI trt_glRasterPos2fv(const float* v) { if (v) trt_glRasterPos2f(v[0], v[1]); }
+void TRT_GUEST_ABI trt_glRasterPos2i(i32 x, i32 y) { trt_glRasterPos2d((double)x, (double)y); }
+void TRT_GUEST_ABI trt_glRasterPos2iv(const i32* v) { if (v) trt_glRasterPos2i(v[0], v[1]); }
+void TRT_GUEST_ABI trt_glRasterPos2s(i16 x, i16 y) { trt_glRasterPos2d((double)x, (double)y); }
+void TRT_GUEST_ABI trt_glRasterPos2sv(const i16* v) { if (v) trt_glRasterPos2s(v[0], v[1]); }
+void TRT_GUEST_ABI trt_glRasterPos3d(double x, double y, double z) { trt_glRasterPos4d(x, y, z, 1.0); }
+void TRT_GUEST_ABI trt_glRasterPos3dv(const double* v) { if (v) trt_glRasterPos3d(v[0], v[1], v[2]); }
+void TRT_GUEST_ABI trt_glRasterPos3f(float x, float y, float z) { trt_glRasterPos3d((double)x, (double)y, (double)z); }
+void TRT_GUEST_ABI trt_glRasterPos3fv(const float* v) { if (v) trt_glRasterPos3f(v[0], v[1], v[2]); }
+void TRT_GUEST_ABI trt_glRasterPos3i(i32 x, i32 y, i32 z) { trt_glRasterPos3d((double)x, (double)y, (double)z); }
+void TRT_GUEST_ABI trt_glRasterPos3iv(const i32* v) { if (v) trt_glRasterPos3i(v[0], v[1], v[2]); }
+void TRT_GUEST_ABI trt_glRasterPos3s(i16 x, i16 y, i16 z) { trt_glRasterPos3d((double)x, (double)y, (double)z); }
+void TRT_GUEST_ABI trt_glRasterPos3sv(const i16* v) { if (v) trt_glRasterPos3s(v[0], v[1], v[2]); }
+void TRT_GUEST_ABI trt_glRasterPos4f(float x, float y, float z, float w) { trt_glRasterPos4d((double)x, (double)y, (double)z, (double)w); }
+void TRT_GUEST_ABI trt_glRasterPos4fv(const float* v) { if (v) trt_glRasterPos4f(v[0], v[1], v[2], v[3]); }
+void TRT_GUEST_ABI trt_glRasterPos4i(i32 x, i32 y, i32 z, i32 w) { trt_glRasterPos4d((double)x, (double)y, (double)z, (double)w); }
+void TRT_GUEST_ABI trt_glRasterPos4iv(const i32* v) { if (v) trt_glRasterPos4i(v[0], v[1], v[2], v[3]); }
+void TRT_GUEST_ABI trt_glRasterPos4s(i16 x, i16 y, i16 z, i16 w) { trt_glRasterPos4d((double)x, (double)y, (double)z, (double)w); }
+void TRT_GUEST_ABI trt_glRasterPos4sv(const i16* v) { if (v) trt_glRasterPos4s(v[0], v[1], v[2], v[3]); }
 void TRT_GUEST_ABI trt_glBitmap(u32, u32, float, float, float xmove, float ymove, const u8*) {
   // Bitmap pixels are not drawn (no bitmap rasterizer); advance raster position per spec.
   std::lock_guard<std::mutex> lk(g_gl_mu);
@@ -4243,6 +4266,29 @@ const gl_proc_entry k_all_gl_procs[] = {
     {"glEdgeFlag", (void*)&trt_glEdgeFlag},
     {"glEdgeFlagv", (void*)&trt_glEdgeFlagv},
     {"glRasterPos2d", (void*)&trt_glRasterPos2d},
+    {"glRasterPos2dv", (void*)&trt_glRasterPos2dv},
+    {"glRasterPos2f", (void*)&trt_glRasterPos2f},
+    {"glRasterPos2fv", (void*)&trt_glRasterPos2fv},
+    {"glRasterPos2i", (void*)&trt_glRasterPos2i},
+    {"glRasterPos2iv", (void*)&trt_glRasterPos2iv},
+    {"glRasterPos2s", (void*)&trt_glRasterPos2s},
+    {"glRasterPos2sv", (void*)&trt_glRasterPos2sv},
+    {"glRasterPos3d", (void*)&trt_glRasterPos3d},
+    {"glRasterPos3dv", (void*)&trt_glRasterPos3dv},
+    {"glRasterPos3f", (void*)&trt_glRasterPos3f},
+    {"glRasterPos3fv", (void*)&trt_glRasterPos3fv},
+    {"glRasterPos3i", (void*)&trt_glRasterPos3i},
+    {"glRasterPos3iv", (void*)&trt_glRasterPos3iv},
+    {"glRasterPos3s", (void*)&trt_glRasterPos3s},
+    {"glRasterPos3sv", (void*)&trt_glRasterPos3sv},
+    {"glRasterPos4d", (void*)&trt_glRasterPos4d},
+    {"glRasterPos4dv", (void*)&trt_glRasterPos4dv},
+    {"glRasterPos4f", (void*)&trt_glRasterPos4f},
+    {"glRasterPos4fv", (void*)&trt_glRasterPos4fv},
+    {"glRasterPos4i", (void*)&trt_glRasterPos4i},
+    {"glRasterPos4iv", (void*)&trt_glRasterPos4iv},
+    {"glRasterPos4s", (void*)&trt_glRasterPos4s},
+    {"glRasterPos4sv", (void*)&trt_glRasterPos4sv},
     {"glBitmap", (void*)&trt_glBitmap},
     {"glLogicOp", (void*)&trt_glLogicOp},
     {"glFogCoordf", (void*)&trt_glFogCoordf},
