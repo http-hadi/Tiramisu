@@ -25,6 +25,7 @@
 #include "../src/trt/input.h"
 
 #include <atomic>
+#include <memory>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -6882,6 +6883,40 @@ static void test_csgo_wsprintf_variadic_arity() {
         "snprintf copies a directive-free format string into the guest buffer");
 }
 
+// Cuphead host fault 0x39541 (telemetry run 38): the UWP watchdog thread
+// captured run_guest_trapped's stack-local wd_stop by reference and faulted
+// in wd_stop.load() once the launch frame was gone. The watchdog now holds
+// the flag via shared_ptr captured by value. src/host/main.cpp is UWP-only
+// and is not compiled by the Linux gate, so this test proves the fixed
+// pattern itself: a worker thread keeps reading the flag correctly after
+// the scope that created it has exited, and observes the stop store.
+static void test_cuphead_watchdog_flag_lifetime() {
+  std::shared_ptr<std::atomic<bool>> alias;
+  std::atomic<int> ticks{0};
+  std::atomic<bool> saw_stop{false};
+  std::thread worker;
+  {
+    // Launch frame: creates the flag and the watchdog thread, then dies.
+    auto stop = std::make_shared<std::atomic<bool>>(false);
+    alias = stop;  // a second owner, like the join guard's copy
+    worker = std::thread([stop, &ticks, &saw_stop] {
+      while (!stop->load()) {
+        ++ticks;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      saw_stop.store(true);
+    });
+  }  // <-- launch frame dies here; the worker keeps the flag alive
+  const int ticks_at_death = ticks.load();
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  check(ticks.load() > ticks_at_death,
+        "watchdog keeps ticking on the shared stop flag after the launch frame dies (Cuphead host fault)");
+  alias->store(true);
+  if (worker.joinable()) worker.join();
+  check(saw_stop.load(),
+        "watchdog observes the stop store and exits (Cuphead host fault)");
+}
+
 int main(int argc, char** argv) {
   unsigned soak_seconds = 0;
   if (argc != 1) {
@@ -7045,6 +7080,7 @@ int main(int argc, char** argv) {
   test_vc10_jvm_gap();
   test_vcruntime_destruct_exception_object();
   test_csgo_wsprintf_variadic_arity();
+  test_cuphead_watchdog_flag_lifetime();
 
   printf("RESULT: %zu passed, %zu failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

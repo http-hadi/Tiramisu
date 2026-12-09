@@ -109,6 +109,7 @@ extern "C" void* __stdcall AddVectoredExceptionHandler(
 #include <algorithm>
 #include <cmath>
 #include <atomic>
+#include <memory>
 #include <chrono>
 #include <cctype>
 #include <csetjmp>
@@ -1553,8 +1554,15 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
   // ceiling), the last watchdog lines show the trajectory right up to death
   // (log_line flushes, so they survive). log_guest_memory reports both the
   // platform AppMemoryUsage and the bridge ledger commit.
-  std::atomic<bool> wd_stop{false};
-  std::thread wd_thread([&wd_stop] {
+  // Cuphead 0x39541 (telemetry run 38): the watchdog/heartbeat threads
+  // captured the stack-local wd_stop BY REFERENCE. After a 32-minute
+  // session the host faulted at tiramisu.exe+0x39541 in the watchdog's
+  // wd_stop.load() -- the captured pointer was dangling, i.e. the launch
+  // frame had been destroyed while the watchdog still ticked. Heap-own the
+  // flag (shared_ptr, captured by value) so it stays alive as long as any
+  // thread holds it, whatever exit path the launch frame takes.
+  auto wd_stop = std::make_shared<std::atomic<bool>>(false);
+  std::thread wd_thread([wd_stop] {
     try {
       winrt::init_apartment(winrt::apartment_type::multi_threaded);
     } catch (...) {
@@ -1571,7 +1579,7 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
     // log_guest_memory, ~1s per call).
     auto wd_tick_prev = std::chrono::steady_clock::now();
     int wd_tick_n = 0;
-    while (!wd_stop.load()) {
+    while (!wd_stop->load()) {
       const auto wd_tick_start = std::chrono::steady_clock::now();
       const long long wd_tick_gap_ms =
           std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1673,17 +1681,32 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
   // suspended; if both stop, the process is suspended/dying.
   // This separates watchdog-suspension from process-suspension
   // at death (the .220 blocker question).
-  std::thread hb_thread([&wd_stop] {
+  std::thread hb_thread([wd_stop] {
     int hb_n = 0;
-    while (!wd_stop.load()) {
+    while (!wd_stop->load()) {
       std::this_thread::sleep_for(std::chrono::seconds(1));
-      if (wd_stop.load()) break;
+      if (wd_stop->load()) break;
       ++hb_n;
       char hl[64];
       snprintf(hl, sizeof(hl), "watchdog: heartbeat #%d", hb_n);
       longan::log_line(hl);
     }
   });
+  // Join guard: the watchdog/heartbeat threads are always stopped and joined
+  // on every exit path. Without it a joinable std::thread destroyed by an
+  // unwinding exception calls std::terminate, and the threads would keep
+  // reading the launch frame. Declared before setjmp so it exists for the
+  // whole guarded region; the manual joins at the end are replaced by it.
+  struct watchdog_join_guard {
+    std::shared_ptr<std::atomic<bool>> stop;
+    std::thread* wd;
+    std::thread* hb;
+    ~watchdog_join_guard() {
+      stop->store(true);
+      if (wd->joinable()) wd->join();
+      if (hb->joinable()) hb->join();
+    }
+  } join_guard{wd_stop, &wd_thread, &hb_thread};
   const int trapped = setjmp(g_exit_jmp);
   if (trapped == 0) {
     u64 rc = 0;
@@ -1705,9 +1728,9 @@ void run_guest_trapped(trt_image* img, char* detail, size_t cap) {
   trt_boot_exit_trap = nullptr;
   trt_boot_raise_trap = nullptr;
   g_guest_tid = 0;
-  wd_stop.store(true);
-  if (wd_thread.joinable()) wd_thread.join();
-  if (hb_thread.joinable()) hb_thread.join();
+  // Watchdog/heartbeat shutdown is owned by join_guard above (declared
+  // before setjmp): it stores wd_stop and joins both threads at scope exit
+  // on every path, including exception unwind.
 }
 
 // Settings the bridge layers read once per launch. Pushed rather than pulled
