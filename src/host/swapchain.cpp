@@ -1741,9 +1741,15 @@ bool compile_tfx_cs(const char* macro_name, winrt::com_ptr<ID3D11ComputeShader>&
   if (FAILED(hr)) {
     char line[256];
     const char* msg = err ? static_cast<const char*>(err->GetBufferPointer()) : "unknown";
-    snprintf(line, sizeof(line), "tfx: FG compile %s failed (0x%08lx): %.160s",
-             macro_name, static_cast<unsigned long>(hr), msg);
+    snprintf(line, sizeof(line), "tfx: FG compile %s failed (0x%08lx)",
+             macro_name, static_cast<unsigned long>(hr));
     longan::log_line(line);
+    // Log the full compiler diagnostic (was truncated to 160 chars, hiding the real error).
+    for (size_t off = 0; msg[off] != '\0'; off += 200) {
+      char chunk[256];
+      snprintf(chunk, sizeof(chunk), "tfx: FG compile %s diag: %.200s", macro_name, msg + off);
+      longan::log_line(chunk);
+    }
     return false;
   }
   return SUCCEEDED(g_device->CreateComputeShader(csb->GetBufferPointer(), csb->GetBufferSize(),

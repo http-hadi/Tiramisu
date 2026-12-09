@@ -146,8 +146,8 @@ void LoadSearchBuffer(FfxInt32 iLocalIndex, FfxInt32x2 iPxPosShifted)
 
     for (FfxInt32 id = iLocalIndex; id < SearchBufferSizeX * SearchBufferSizeY; id += ThreadCount)
     {
-        FfxInt32 idx = id % SearchBufferSizeX;
-        FfxInt32 idy = id / SearchBufferSizeX;
+        FfxInt32 idx = (FfxInt32)((FfxUInt32)id % (FfxUInt32)SearchBufferSizeX);
+        FfxInt32 idy = (FfxInt32)((FfxUInt32)id / (FfxUInt32)SearchBufferSizeX);
         FfxInt32 x = baseX + idx * 4;
         FfxInt32 y = baseY + idy;
         searchBuffer[0][id] = LoadSecondImagePackedLuma(FfxInt32x2(x, y));
