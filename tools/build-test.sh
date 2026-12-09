@@ -1138,6 +1138,15 @@ clang++ -std=c++20 -O2 -Wall -no-pie \
   -o "$out/test_launch_verdict"
 "$out/test_launch_verdict"
 
+# --- 49ab. TFX (Tiramisu Flux) policy: the toggle must actually decide the
+#           pipeline -- off is legacy (PASS_NONE, no frame gen), on is a real
+#           FSR 1 pass with real AMD constants, the FG gate, the adaptive
+#           governor, and the pacer halving the display interval (30 -> 60) ---
+clang++ -std=c++20 -O2 -Wall -no-pie -I src/trt \
+  tests/test_tfx.cpp \
+  -o "$out/test_tfx"
+"$out/test_tfx"
+
 # --- 49b. Anonymous telemetry: queue, JSON shape, caps, opt-out purge ---
 clang++ -std=c++20 -O2 -Wall -no-pie \
   tests/test_telemetry.cpp src/host/telemetry.cpp src/host/crash_report.cpp \
