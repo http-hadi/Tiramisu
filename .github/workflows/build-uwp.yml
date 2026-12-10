@@ -72,34 +72,43 @@ jobs:
           scripts/fix-header-case.sh "$HOME/.cache/uwp-crossbuild/xwin/sdk/include/cppwinrt/winrt" --canonical || true
           echo "wrapper ready"
 
-      - name: Wine + the SDK's own UCRT (fetch-sdk.sh)
+      - name: The SDK's own UCRT (Microsoft.Windows.SDK.CPP NuGet, no Wine)
         run: |
-          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/05b-fetch-sdk.log") 2>&1
-          sudo dpkg --add-architecture i386
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends wine wine64 wine32:i386 libwine:i386
-          wine --version
-          export WINEDEBUG=-all WINEPREFIX="$HOME/.wine-sdk"
-          xvfb-run -a "$HOME/gow-uwp/ref/uwp-crossbuild/scripts/fetch-sdk.sh"
-          ls "$HOME/.cache/uwp-crossbuild/sdk/Windows Kits/10/Include/" || true
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/05b-sdk-ucrt.log") 2>&1
+          python3 - <<'PYEOF'
+          import json,urllib.request,io,zipfile,os,sys
+          def get(u): return json.load(urllib.request.urlopen(u))
+          def pick(pid):
+              vs=get(f"https://api.nuget.org/v3-flatcontainer/{pid}/index.json")["versions"]
+              vs=[v for v in vs if v.startswith("10.0.22621.") and "-" not in v]
+              print(pid,"22621 versions:",vs[-5:]); return vs[-1]
+          root=os.path.expanduser("~/.cache/uwp-crossbuild/sdk-nuget"); os.makedirs(root,exist_ok=True)
+          for pid in ("microsoft.windows.sdk.cpp","microsoft.windows.sdk.cpp.x64"):
+              v=pick(pid)
+              data=urllib.request.urlopen(f"https://api.nuget.org/v3-flatcontainer/{pid}/{v}/{pid}.{v}.nupkg").read()
+              zipfile.ZipFile(io.BytesIO(data)).extractall(root)
+              print("extracted",pid,v,len(data)//1048576,"MB")
+          PYEOF
+          R="$HOME/.cache/uwp-crossbuild/sdk-nuget"
+          echo "--- layout:"; ls "$R" "$R/c" 2>/dev/null | head -30
+          UC=$(find "$R" -type f -name stdlib.h -path '*ucrt*' | head -1); echo "stdlib.h: $UC"
+          UL=$(find "$R" -type f -name ucrt.lib -ipath '*x64*' | head -1); echo "ucrt.lib: $UL"
+          [ -n "$UC" ] && [ -n "$UL" ] || { echo "UCRT not found in NuGet payload"; find "$R" -maxdepth 4 -type d | head -40; exit 1; }
+          S="$HOME/.cache/uwp-crossbuild/sdk/Windows Kits/10"
+          mkdir -p "$S/Include/${SDKVER}.0" "$S/Lib/${SDKVER}.0/ucrt"
+          ln -sfn "$(dirname "$UC")" "$S/Include/${SDKVER}.0/ucrt"
+          ln -sfn "$(dirname "$UL")" "$S/Lib/${SDKVER}.0/ucrt/x64"
+          ls "$S/Include/${SDKVER}.0/ucrt" | head -3; ls "$S/Lib/${SDKVER}.0/ucrt/x64" | head -3
+          grep -n "getenv" "$S/Include/${SDKVER}.0/ucrt/stdlib.h" | head -5
 
       - name: GameInput.h (Microsoft.GameInput NuGet package)
         run: |
           mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/05c-gameinput.log") 2>&1
           python3 - <<'PYEOF'
-          import json,urllib.request,datetime,io,zipfile,shutil,os,re
-          def get(u):
-              return json.load(urllib.request.urlopen(u))
-          idx=get("https://api.nuget.org/v3/registration5-semver1/microsoft.gameinput/index.json")
-          vers=[]
-          for pg in idx["items"]:
-              items=pg.get("items") or get(pg["@id"])["items"]
-              for it in items:
-                  e=it["catalogEntry"]; vers.append((e["version"],e.get("published","")))
-          cut=(datetime.datetime.utcnow()-datetime.timedelta(days=14)).strftime("%Y-%m-%d")
-          ok=[v for v in vers if "-" not in v[0] and v[1][:10]<=cut]
-          print("candidate versions:",[v[0] for v in ok][-6:])
-          ver=ok[-1][0]; print("using",ver)
+          import json,urllib.request,io,zipfile,shutil,os
+          vs=json.load(urllib.request.urlopen("https://api.nuget.org/v3-flatcontainer/microsoft.gameinput/index.json"))["versions"]
+          vs=[v for v in vs if "-" not in v]
+          print("versions:",vs[-8:]); ver=vs[-1]; print("using",ver)
           data=urllib.request.urlopen(f"https://api.nuget.org/v3-flatcontainer/microsoft.gameinput/{ver}/microsoft.gameinput.{ver}.nupkg").read()
           z=zipfile.ZipFile(io.BytesIO(data))
           hdrs=[n for n in z.namelist() if n.lower().endswith("gameinput.h")]
