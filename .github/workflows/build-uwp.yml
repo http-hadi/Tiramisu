@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             curl wget ca-certificates xz-utils p7zip-full python3 python3-pil openssl \
             osslsigncode cmake ninja-build build-essential libicu-dev zlib1g-dev libssl-dev \
-            mono-devel mono-mcs lsb-release gnupg software-properties-common unzip file binutils git
+            mono-devel mono-mcs mono-utils ca-certificates-mono lsb-release xvfb cabextract winbind gnupg software-properties-common unzip file binutils git
 
       - name: LLVM 19
         run: |
@@ -70,15 +70,44 @@ jobs:
           git clone --depth 1 https://github.com/gianlucamazza/uwp-crossbuild "$HOME/gow-uwp/ref/uwp-crossbuild"
           cd "$HOME/gow-uwp/ref/uwp-crossbuild"
           scripts/fix-header-case.sh "$HOME/.cache/uwp-crossbuild/xwin/sdk/include/cppwinrt/winrt" --canonical || true
-          # The wrapper wants a "Windows Kits/10" tree for the SDK's own UCRT. xwin was pinned to the same
-          # SDK version above, so point that tree at xwin's UCRT instead of running the Wine web installer.
-          X="$HOME/.cache/uwp-crossbuild/xwin/sdk"
-          S="$HOME/.cache/uwp-crossbuild/sdk/Windows Kits/10"
-          mkdir -p "$S/Include/${SDKVER}.0" "$S/Lib/${SDKVER}.0/ucrt"
-          ln -sfn "$X/include/ucrt" "$S/Include/${SDKVER}.0/ucrt"
-          ln -sfn "$X/lib/ucrt/x86_64" "$S/Lib/${SDKVER}.0/ucrt/x64"
-          ls "$S/Include/${SDKVER}.0/ucrt" | head -3
-          ls "$S/Lib/${SDKVER}.0/ucrt/x64" | head -3
+          echo "wrapper ready"
+
+      - name: Wine + the SDK's own UCRT (fetch-sdk.sh)
+        run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/05b-fetch-sdk.log") 2>&1
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64 wine32:i386 libwine:i386
+          wine --version
+          export WINEDEBUG=-all WINEPREFIX="$HOME/.wine-sdk"
+          xvfb-run -a "$HOME/gow-uwp/ref/uwp-crossbuild/scripts/fetch-sdk.sh"
+          ls "$HOME/.cache/uwp-crossbuild/sdk/Windows Kits/10/Include/" || true
+
+      - name: GameInput.h (Microsoft.GameInput NuGet package)
+        run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/05c-gameinput.log") 2>&1
+          python3 - <<'PYEOF'
+          import json,urllib.request,datetime,io,zipfile,shutil,os,re
+          def get(u):
+              return json.load(urllib.request.urlopen(u))
+          idx=get("https://api.nuget.org/v3/registration5-semver1/microsoft.gameinput/index.json")
+          vers=[]
+          for pg in idx["items"]:
+              items=pg.get("items") or get(pg["@id"])["items"]
+              for it in items:
+                  e=it["catalogEntry"]; vers.append((e["version"],e.get("published","")))
+          cut=(datetime.datetime.utcnow()-datetime.timedelta(days=14)).strftime("%Y-%m-%d")
+          ok=[v for v in vers if "-" not in v[0] and v[1][:10]<=cut]
+          print("candidate versions:",[v[0] for v in ok][-6:])
+          ver=ok[-1][0]; print("using",ver)
+          data=urllib.request.urlopen(f"https://api.nuget.org/v3-flatcontainer/microsoft.gameinput/{ver}/microsoft.gameinput.{ver}.nupkg").read()
+          z=zipfile.ZipFile(io.BytesIO(data))
+          hdrs=[n for n in z.namelist() if n.lower().endswith("gameinput.h")]
+          print("headers in package:",hdrs)
+          dst=os.path.expanduser("~/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h")
+          with z.open(hdrs[0]) as f, open(dst,"wb") as o: shutil.copyfileobj(f,o)
+          print("installed",dst,os.path.getsize(dst),"bytes")
+          PYEOF
 
       - name: makemsix
         run: |
@@ -97,7 +126,6 @@ jobs:
           key: mono-uwp-${{ hashFiles('third_party/mono-uwp/**') }}
 
       - name: FNA managed stack
-        continue-on-error: true
         run: |
           mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/07-fna.log") 2>&1
           bash third_party/fna/build-fna.sh
@@ -115,7 +143,6 @@ jobs:
           file $out/guest_hello.exe
 
       - name: Build host (clang-cl -> lld-link)
-        continue-on-error: true
         run: |
           mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/09-build-host.log") 2>&1
           export PATH="$HOME/.local/bin:$PATH"
