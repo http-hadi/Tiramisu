@@ -368,6 +368,7 @@ int trt_bridge_register_psapi(void);
 int trt_bridge_register_iphlpapi(void);
 int trt_bridge_register_imm32(void);
 int trt_bridge_register_crypt32(void);
+int trt_bridge_register_secur32(void);
 int trt_bridge_register_prng(void);
 int trt_bridge_register_dbghelp(void);
 // UTF-16 -> UTF-8 helper (paths, strings)

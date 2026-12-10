@@ -2050,6 +2050,7 @@ int trt_autonomous_provision_runtime(const trt_backend* be, const trt_engine_pro
   trt_bridge_register_wininet();
   trt_bridge_register_iphlpapi();
   trt_bridge_register_crypt32();
+  trt_bridge_register_secur32();
   trt_bridge_register_prng();
   trt_bridge_register_dbghelp();
   trt_bridge_register_winmm();

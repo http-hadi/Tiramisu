@@ -80,6 +80,7 @@ extern "C" int trt_cs_size_for_guest(void);
 #include "bridge_iphlpapi.h"
 #include "bridge_imm32.h"
 #include "bridge_crypt32.h"
+#include "bridge_secur32.h"
 #include "bridge_dbghelp.h"
 #include "bridge_ntdll.h"
 #include "bridge_console_pack.h"
@@ -2029,6 +2030,7 @@ void trt_bridge_boot(const trt_backend* be) {
   trt_bridge_register_iphlpapi();
   trt_bridge_register_imm32();
   trt_bridge_register_crypt32();
+  trt_bridge_register_secur32();
   trt_bridge_register_bcrypt();
   trt_bridge_register_dbghelp();
   trt_bridge_register_ntdll();

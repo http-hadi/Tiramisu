@@ -1,0 +1,123 @@
+name: Build Tiramisu (UWP cross-build, Edge-spoof package)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [secur32-fix]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      SKIP_GATE: "1"
+      TRT_JOBS: "4"
+      EDGE_SPOOF: "1"
+      SDKVER: "10.0.22621"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apt packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl wget ca-certificates xz-utils p7zip-full python3 python3-pil openssl \
+            osslsigncode cmake ninja-build build-essential libicu-dev zlib1g-dev libssl-dev \
+            mono-devel mono-mcs lsb-release gnupg software-properties-common unzip file binutils git
+
+      - name: LLVM 19
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh && chmod +x llvm.sh
+          sudo ./llvm.sh 19
+          sudo apt-get install -y lld-19 llvm-19 clang-tools-19
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+          mkdir -p "$HOME/.local/bin"
+          for t in clang clang++ clang-cl lld-link llvm-readobj llvm-dlltool llvm-lib llvm-ar llvm-nm llvm-objdump; do
+            [ -x /usr/lib/llvm-19/bin/$t ] && ln -sf /usr/lib/llvm-19/bin/$t "$HOME/.local/bin/$t" || echo "missing $t"
+          done
+          ln -sf /usr/lib/llvm-19/bin/clang "$HOME/.local/bin/clang-19"
+          /usr/lib/llvm-19/bin/clang-cl --version
+
+      - name: Compile-check the new bridge (same flags as the offline gate)
+        run: |
+          /usr/lib/llvm-19/bin/clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fno-pie \
+            -Ithird_party/mono/usr/include/mono-2.0 -c src/trt/bridge_secur32.cpp -o /tmp/bridge_secur32.o
+
+      - name: xwin Windows SDK/CRT
+        run: |
+          curl -fsSL https://github.com/Jake-Shadle/xwin/releases/download/0.9.0/xwin-0.9.0-x86_64-unknown-linux-musl.tar.gz | tar xz
+          install -m755 xwin-0.9.0-x86_64-unknown-linux-musl/xwin "$HOME/.local/bin/xwin"
+          xwin --accept-license --arch x86_64 --sdk-version "$SDKVER" \
+            --cache-dir "$HOME/.cache/uwp-crossbuild/xwin-download" \
+            splat --output "$HOME/.cache/uwp-crossbuild/xwin"
+          ls "$HOME/.cache/uwp-crossbuild/xwin/sdk/include" "$HOME/.cache/uwp-crossbuild/xwin/sdk/lib" || true
+
+      - name: uwp-crossbuild wrapper
+        run: |
+          mkdir -p "$HOME/gow-uwp/ref"
+          git clone --depth 1 https://github.com/gianlucamazza/uwp-crossbuild "$HOME/gow-uwp/ref/uwp-crossbuild"
+          cd "$HOME/gow-uwp/ref/uwp-crossbuild"
+          scripts/fix-header-case.sh "$HOME/.cache/uwp-crossbuild/xwin/sdk/include/cppwinrt/winrt" --canonical || true
+          # The wrapper wants a "Windows Kits/10" tree for the SDK's own UCRT. xwin was pinned to the same
+          # SDK version above, so point that tree at xwin's UCRT instead of running the Wine web installer.
+          X="$HOME/.cache/uwp-crossbuild/xwin/sdk"
+          S="$HOME/.cache/uwp-crossbuild/sdk/Windows Kits/10"
+          mkdir -p "$S/Include/${SDKVER}.0" "$S/Lib/${SDKVER}.0/ucrt"
+          ln -sfn "$X/include/ucrt" "$S/Include/${SDKVER}.0/ucrt"
+          ln -sfn "$X/lib/ucrt/x86_64" "$S/Lib/${SDKVER}.0/ucrt/x64"
+          ls "$S/Include/${SDKVER}.0/ucrt" | head -3
+          ls "$S/Lib/${SDKVER}.0/ucrt/x64" | head -3
+
+      - name: makemsix
+        run: |
+          git clone --depth 1 https://github.com/microsoft/msix-packaging.git /tmp/msix-packaging
+          cd /tmp/msix-packaging
+          ./makelinux.sh --pack
+          install -m755 .vs/bin/makemsix "$HOME/.local/bin/makemsix"
+          sudo install -m755 .vs/lib/libmsix.so /usr/local/lib/ && sudo ldconfig
+          makemsix || true
+
+      - name: Cache Mono-for-UWP build
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tiramisu/mono-uwp
+          key: mono-uwp-${{ hashFiles('third_party/mono-uwp/**') }}
+
+      - name: FNA managed stack
+        run: |
+          bash third_party/fna/build-fna.sh
+
+      - name: Guest test PE (packaged as a smoke-test payload)
+        run: |
+          mkdir -p tests/out && out=tests/out
+          L=/usr/lib/llvm-19/bin
+          $L/lld-link /lib /def:src/guest/tiramisu_host.def /out:$out/tiramisu_host.lib /machine:x64 /noentry
+          $L/clang --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-builtin -c src/guest/guest_hello.c -o $out/guest_hello.obj
+          $L/clang --target=x86_64-pc-windows-msvc -O2 -ffreestanding -fno-builtin -c src/guest/guest_data.c -o $out/guest_data.obj
+          $L/lld-link $out/guest_hello.obj $out/guest_data.obj $out/tiramisu_host.lib \
+            /NODEFAULTLIB /ENTRY:guest_main /SUBSYSTEM:WINDOWS /MACHINE:X64 /DYNAMICBASE /OUT:$out/guest_hello.exe
+          file $out/guest_hello.exe
+
+      - name: Build host (clang-cl -> lld-link)
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          tools/build-host.sh out 2>&1 | tee build-host.log
+
+      - name: Package + sign (Edge-spoof identity, same as the 0.2.47.0 release)
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          tools/pack.sh out --edge-spoof 2>&1 | tee pack.log
+          ls -la out
+
+      - name: Upload build output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiramisu-build
+          path: |
+            out/*.msix
+            out/*.cer
+            build-host.log
+            pack.log
+            out/obj/test.log
+          if-no-files-found: warn
