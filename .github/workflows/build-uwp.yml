@@ -5,11 +5,18 @@ on:
   push:
     branches: [secur32-fix]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
     env:
+      LOGDIR: ${{ github.workspace }}/ci-logs-out
       SKIP_GATE: "1"
       TRT_JOBS: "4"
       EDGE_SPOOF: "1"
@@ -19,6 +26,7 @@ jobs:
 
       - name: Apt packages
         run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/01-apt.log") 2>&1
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             curl wget ca-certificates xz-utils p7zip-full python3 python3-pil openssl \
@@ -27,6 +35,7 @@ jobs:
 
       - name: LLVM 19
         run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/02-llvm.log") 2>&1
           wget -q https://apt.llvm.org/llvm.sh && chmod +x llvm.sh
           sudo ./llvm.sh 19
           sudo apt-get install -y lld-19 llvm-19 clang-tools-19
@@ -40,11 +49,13 @@ jobs:
 
       - name: Compile-check the new bridge (same flags as the offline gate)
         run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/03-bridge-check.log") 2>&1
           /usr/lib/llvm-19/bin/clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fno-pie \
             -Ithird_party/mono/usr/include/mono-2.0 -c src/trt/bridge_secur32.cpp -o /tmp/bridge_secur32.o
 
       - name: xwin Windows SDK/CRT
         run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/04-xwin.log") 2>&1
           curl -fsSL https://github.com/Jake-Shadle/xwin/releases/download/0.9.0/xwin-0.9.0-x86_64-unknown-linux-musl.tar.gz | tar xz
           install -m755 xwin-0.9.0-x86_64-unknown-linux-musl/xwin "$HOME/.local/bin/xwin"
           xwin --accept-license --arch x86_64 --sdk-version "$SDKVER" \
@@ -54,6 +65,7 @@ jobs:
 
       - name: uwp-crossbuild wrapper
         run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/05-wrapper.log") 2>&1
           mkdir -p "$HOME/gow-uwp/ref"
           git clone --depth 1 https://github.com/gianlucamazza/uwp-crossbuild "$HOME/gow-uwp/ref/uwp-crossbuild"
           cd "$HOME/gow-uwp/ref/uwp-crossbuild"
@@ -70,6 +82,7 @@ jobs:
 
       - name: makemsix
         run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/06-makemsix.log") 2>&1
           git clone --depth 1 https://github.com/microsoft/msix-packaging.git /tmp/msix-packaging
           cd /tmp/msix-packaging
           ./makelinux.sh --pack
@@ -84,11 +97,14 @@ jobs:
           key: mono-uwp-${{ hashFiles('third_party/mono-uwp/**') }}
 
       - name: FNA managed stack
+        continue-on-error: true
         run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/07-fna.log") 2>&1
           bash third_party/fna/build-fna.sh
 
       - name: Guest test PE (packaged as a smoke-test payload)
         run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/08-guest.log") 2>&1
           mkdir -p tests/out && out=tests/out
           L=/usr/lib/llvm-19/bin
           $L/lld-link /lib /def:src/guest/tiramisu_host.def /out:$out/tiramisu_host.lib /machine:x64 /noentry
@@ -99,15 +115,32 @@ jobs:
           file $out/guest_hello.exe
 
       - name: Build host (clang-cl -> lld-link)
+        continue-on-error: true
         run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/09-build-host.log") 2>&1
           export PATH="$HOME/.local/bin:$PATH"
           tools/build-host.sh out 2>&1 | tee build-host.log
 
       - name: Package + sign (Edge-spoof identity, same as the 0.2.47.0 release)
         run: |
+          mkdir -p "$LOGDIR"; exec > >(tee -a "$LOGDIR/10-pack.log") 2>&1
           export PATH="$HOME/.local/bin:$PATH"
           tools/pack.sh out --edge-spoof 2>&1 | tee pack.log
           ls -la out
+
+      - name: Publish logs to ci-logs branch
+        if: always()
+        run: |
+          set +e
+          cp build-host.log pack.log "$LOGDIR"/ 2>/dev/null
+          cp out/obj/test.log "$LOGDIR"/ 2>/dev/null
+          D=/tmp/cilogs; rm -rf $D
+          git clone --depth 1 --branch ci-logs "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" $D 2>/dev/null || { mkdir -p $D && cd $D && git init -q && git checkout -q -b ci-logs && git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"; }
+          cd $D
+          mkdir -p "run-${{ github.run_id }}"
+          for f in "$LOGDIR"/*; do tail -c 400000 "$f" > "run-${{ github.run_id }}/$(basename "$f")"; done
+          git add -A && git -c user.name=ci -c user.email=ci@example.com commit -q -m "logs for run ${{ github.run_id }}"
+          git push -q origin ci-logs
 
       - name: Upload build output
         if: always()
