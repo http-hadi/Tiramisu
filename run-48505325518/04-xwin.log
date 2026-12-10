@@ -1,0 +1,12 @@
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include:
+10.0.22621
+cppwinrt
+shared
+ucrt
+um
+winrt
+
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/lib:
+10.0.22621
+ucrt
+um

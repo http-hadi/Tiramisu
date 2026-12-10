@@ -1,0 +1,358 @@
++ CURRENT_LLVM_STABLE=22
++ BASE_URL=https://apt.llvm.org
++ NEW_DEBIAN_DISTROS=("trixie" "forky" "unstable")
++ LLVM_VERSION=22
++ ALL=0
+++ lsb_release -is
++ DISTRO=Ubuntu
+++ lsb_release -cs
++ VERSION_CODENAME=noble
+++ lsb_release -sr
++ VERSION=24.04
++ UBUNTU_CODENAME=
++ CODENAME_FROM_ARGUMENTS=
++ source /etc/os-release
+++ PRETTY_NAME='Ubuntu 24.04.5 LTS'
+++ NAME=Ubuntu
+++ VERSION_ID=24.04
+++ VERSION='24.04.5 LTS (Noble Numbat)'
+++ VERSION_CODENAME=noble
+++ ID=ubuntu
+++ ID_LIKE=debian
+++ HOME_URL=https://www.ubuntu.com/
+++ SUPPORT_URL=https://help.ubuntu.com/
+++ BUG_REPORT_URL=https://bugs.launchpad.net/ubuntu/
+++ PRIVACY_POLICY_URL=https://www.ubuntu.com/legal/terms-and-policies/privacy-policy
+++ UBUNTU_CODENAME=noble
+++ LOGO=ubuntu-logo
++ DISTRO=ubuntu
++ is_new_debian=0
++ [[ ubuntu == \d\e\b\i\a\n ]]
++ needed_binaries=(lsb_release wget gpg)
++ [[ 0 -eq 0 ]]
++ needed_binaries+=(add-apt-repository)
++ missing_binaries=()
++ for binary in "${needed_binaries[@]}"
++ command -v lsb_release
++ for binary in "${needed_binaries[@]}"
++ command -v wget
++ for binary in "${needed_binaries[@]}"
++ command -v gpg
++ for binary in "${needed_binaries[@]}"
++ command -v add-apt-repository
++ [[ 0 -gt 0 ]]
++ case ${DISTRO} in
++ [[ -n noble ]]
++ CODENAME=noble
++ [[ -n noble ]]
++ LINKNAME=-noble
++ for arg in "$@"
++ case "${arg}" in
++ '[' 1 -ge 1 ']'
++ '[' 1 '!=' - ']'
++ '[' 19 '!=' all ']'
++ LLVM_VERSION=19
++ OPTIND=2
++ '[' 1 -ge 2 ']'
++ getopts :hm:n: arg
++ [[ 0 -ne 0 ]]
++ declare -A LLVM_VERSION_PATTERNS
++ LLVM_VERSION_PATTERNS[9]=-9
++ LLVM_VERSION_PATTERNS[10]=-10
++ LLVM_VERSION_PATTERNS[11]=-11
++ LLVM_VERSION_PATTERNS[12]=-12
++ LLVM_VERSION_PATTERNS[13]=-13
++ LLVM_VERSION_PATTERNS[14]=-14
++ LLVM_VERSION_PATTERNS[15]=-15
++ LLVM_VERSION_PATTERNS[16]=-16
++ LLVM_VERSION_PATTERNS[17]=-17
++ LLVM_VERSION_PATTERNS[18]=-18
++ LLVM_VERSION_PATTERNS[19]=-19
++ LLVM_VERSION_PATTERNS[20]=-20
++ LLVM_VERSION_PATTERNS[21]=-21
++ LLVM_VERSION_PATTERNS[22]=-22
++ LLVM_VERSION_PATTERNS[23]=-23
++ LLVM_VERSION_PATTERNS[24]=
++ '[' '!' _ ']'
++ LLVM_VERSION_STRING=-19
++ [[ -n noble ]]
++ REPO_NAME='deb https://apt.llvm.org/noble/  llvm-toolchain-noble-19 main'
++ check_url https://apt.llvm.org/noble/
++ local url=https://apt.llvm.org/noble/
++ command -v wget
++ wget -q --method=HEAD --timeout=15 --tries=3 https://apt.llvm.org/noble/
++ [[ ! -f /etc/apt/trusted.gpg.d/apt.llvm.org.asc ]]
++ GPG_KEY_URL=https://apt.llvm.org/llvm-snapshot.gpg.key
++ check_url https://apt.llvm.org/llvm-snapshot.gpg.key
++ local url=https://apt.llvm.org/llvm-snapshot.gpg.key
++ command -v wget
++ wget -q --method=HEAD --timeout=15 --tries=3 https://apt.llvm.org/llvm-snapshot.gpg.key
++ download_key https://apt.llvm.org/llvm-snapshot.gpg.key
++ local url=https://apt.llvm.org/llvm-snapshot.gpg.key
++ command -v wget
++ wget -qO- --retry-connrefused --waitretry=1 --tries=3 https://apt.llvm.org/llvm-snapshot.gpg.key
++ tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mQINBFE9lCwBEADi0WUAApM/mgHJRU8lVkkw0CHsZNpqaQDNaHefD6Rw3S4LxNmM
+EZaOTkhP200XZM8lVdbfUW9xSjA3oPldc1HG26NjbqqCmWpdo2fb+r7VmU2dq3NM
+R18ZlKixiLDE6OUfaXWKamZsXb6ITTYmgTO6orQWYrnW6ckYHSeaAkW0wkDAryl2
+B5v8aoFnQ1rFiVEMo4NGzw4UX+MelF7rxaaregmKVTPiqCOSPJ1McC1dHFN533FY
+Wh/RVLKWo6npu+owtwYFQW+zyQhKzSIMvNujFRzhIxzxR9Gn87MoLAyfgKEzrbbT
+DhqqNXTxS4UMUKCQaO93TzetX/EBrRpJj+vP640yio80h4Dr5pAd7+LnKwgpTDk1
+G88bBXJAcPZnTSKu9I2c6KY4iRNbvRz4i+ZdwwZtdW4nSdl2792L7Sl7Nc44uLL/
+ZqkKDXEBF6lsX5XpABwyK89S/SbHOytXv9o4puv+65Ac5/UShspQTMSKGZgvDauU
+cs8kE1U9dPOqVNCYq9Nfwinkf6RxV1k1+gwtclxQuY7UpKXP0hNAXjAiA5KS5Crq
+7aaJg9q2F4bub0mNU6n7UI6vXguF2n4SEtzPRk6RP+4TiT3bZUsmr+1ktogyOJCc
+Ha8G5VdL+NBIYQthOcieYCBnTeIH7D3Sp6FYQTYtVbKFzmMK+36ERreL/wARAQAB
+tD1TeWx2ZXN0cmUgTGVkcnUgLSBEZWJpYW4gTExWTSBwYWNrYWdlcyA8c3lsdmVz
+dHJlQGRlYmlhbi5vcmc+iQJMBBMBCgA2AhsDAh4BAheABAsJCAcEFQoJCAUWAgMB
+ABYhBGCE88+BS1fBzxLv1RXPTRivT3QhBQJpl4k7AAoJEBXPTRivT3QhivEP/2Ix
+/Pi72KhD47zbxLecS0VLB/gURPC2h5AgWgW5P/GSQe0QXHAkqCWFd9y1Y5PI8e3v
+6RZFDCPJrfVKfHzIx4nciUHr0qlJqGaplvf6AZvgvF8Xrua9VZaHnZJO+GmK+WtH
+/bCgtzk91O08w8wcZ/4wmopQjcSu69OcpqpPBVClhIxaIIFFlATdUAKNVAzXDQDf
+WfWT2N3ghsbac1MRQKKzddzXgvVw5mRAw0NCKUJ2DPSohfRsS1LjVG4wThkLWZJb
+tPx6+meunBspvvROthh+HEEjiB5o4i7230AOhyYAOjgZj3wQq7A/2O0Ro1A2zl5L
+vB17a6WLnEdUzLgj0NYtE1x4W0fNAspEQpIXvVRkZzHA+GH31a2Fs/S2kqsuF/OY
+hsD35d/6lJtxbNY2sYsprDxT2tfdnUG9KCJSI3p/vjGIezFgrfBB7u6lUHx/GAQM
+nwpiXKeRRS4fT03aZ79FR3xVE7pLOHRq4tUVEH1lvHQB8aU07NHK61BR8NXS++cg
+LhveD+TwCKNQ9WaDdNNDl0jGbOBzcou+KguZD8wfoCj/Ko0CdCUFdO+H+TPsIH4F
+nRovkQ5bN7Y7iTHiV96mDOtnE2kd4ctbioEl8/4zroKCZTQEzJRQ/Zz+NdtRa/ev
+n2jUyoHWs2Vc5bYLyvwjk6CCurIumdT6JAdEUMF6uQINBFE9lCwBEADiPFiZtMfC
+YyOpKLOUwlg24Y6kiJ0R3H3NDmDM6vjfX9V9arhL5WEwOGzXmP2XKaXTLiiTbXlV
+EXCsBEQODpQ8yvtqMuYFAZq7QVxu9kn3SXg2NenmnQ0QT+o5v1QQdPsQaQSFpnV6
+SRYVNYKCzLutFd9kvEHqyTunMsIOyHJbfOMhqRYCelDmPmhuIPLvTylF4C4YH3g1
+LJvUehb/EawaC+8LDivTDfE9K3AXU+GZJwTo1MEh8uWJ5remXy+Eo+UKHngeTsjx
+AaOjUROVE/hCWXVnEcny7bl/+1pERLYDDweLuPQRVxnoxP0lZMjzfJRydSVk9lLY
+fJ5ZxSP7ydQLxbg3wCf5o2mz2X/bWKciXZNsajdifUlAucDVgKgbALfiDxBlMmES
+URAE3Rfb1rJZbo50XHwwO+WVsFXKaYqraUrVTnmZBN8OWLtLe98bP0an+hDBnxtC
+k55SRzmFtmzNjA/hFf7rzEM9+f4z252X6pb3C74vJ49tbodf3QuaSE2SRjZnNQ9E
+8MdkA1Tlu1o9dzYft51fjLiZpBrF6eoPSUaH0sbP+amzgcRm0IjkJjyjS4IwXeVP
+Rd9eG4uSyvs/G/nvK57wstMi04l30ebOn0b3tJFhh6pT7yXI1e1TY92ssurtAeTO
+uyWgbvyUKlBxqUcYAInOuVRZU/983ce3eQARAQABiQI2BBgBCgAgAhsMFiEEYITz
+z4FLV8HPEu/VFc9NGK9PdCEFAmmXid0ACgkQFc9NGK9PdCF/PxAAlMhoX2YtQ2vc
+aPt+6hZ3q/8y+xht/WK7YmPm76b7tmRvahZIIfr9Criu9HyL4nFXlVnYot63qIqa
+ebu4GUr7Dau+oimJ2olLXMbSjhg7R/Q9ESqG/6pvBl6gwgKqxQAh8lVgK4KevK++
+nxdPLLNe9F1kkwnLKCUvYElEYEUMrqI4GMHfgPw84vCCWmR8CSZ+AJ95tft5Xzxf
+7uENFADYkDkLiA4giHSasMOhiVxhZWSI+UVJ2vTGuscma509kqs+CjzXOzCKymQ4
+qVCjKLaSkQK4rUV125AU0WfRFpaKtiHWmLic5opBzCGhvJ7HI8iOxAFq3bHB1WN1
+Ba7VHOCbSKAFIw+7n+onEmKPpiZe55pc684wHy1RD3YnimdJWyHxMXSGuhggv3W1
+CWxE1U2fmnMzXbn3T1VXk5/q/5X4wtirzWobZIzVcg5WcoSx0w0LOqIgf6C1z0jq
+FLloorOrbdfYOg6GEhaoiiYiwnWwPiKHNqONpMqXitwh/lCK3SomtdsACy1FlVP7
+HvM41+jf7qZ9WqCvUZKc+11XAUdOaqAoxQU/T1I1gPGTTJ3uYvAsOqQc9SZAt3Io
+8QkYjS9LQvxtZqAdWUALaiQIYKf3uJE5eWP3sF6uEJA3LTyIZsMd7MO25UEPLKCw
+O9BuqGhXJW1iyMZ/Smhp993FdBBf4FA=
+=/NY6
+-----END PGP PUBLIC KEY BLOCK-----
+++ apt-key list
+++ grep -i llvm
++ [[ -z /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+uid           [ unknown] Sylvestre Ledru - Debian LLVM packages <sylvestre@debian.org> ]]
++ [[ noble == \b\o\o\k\w\o\r\m ]]
++ [[ 0 -eq 1 ]]
++ add-apt-repository -y 'deb https://apt.llvm.org/noble/  llvm-toolchain-noble-19 main'
+Get:1 file:/etc/apt/apt-mirrors.txt Mirrorlist [144 B]
+Hit:6 https://packages.microsoft.com/ubuntu/24.04/prod noble InRelease
+Hit:2 http://azure.archive.ubuntu.com/ubuntu noble InRelease
+Hit:3 http://azure.archive.ubuntu.com/ubuntu noble-updates InRelease
+Hit:4 http://azure.archive.ubuntu.com/ubuntu noble-backports InRelease
+Hit:5 http://azure.archive.ubuntu.com/ubuntu noble-security InRelease
+Get:7 https://apt.llvm.org/noble llvm-toolchain-noble-19 InRelease [5554 B]
+Get:8 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 Packages [12.7 kB]
+Fetched 18.2 kB in 0s (54.8 kB/s)
+Reading package lists...
+Repository: 'deb https://apt.llvm.org/noble/ llvm-toolchain-noble-19 main'
+Description:
+Archive for codename: llvm-toolchain-noble-19 components: main
+More info: https://apt.llvm.org/noble/
+Adding repository.
+Adding deb entry to /etc/apt/sources.list.d/archive_uri-https_apt_llvm_org_noble_-noble.list
+Adding disabled deb-src entry to /etc/apt/sources.list.d/archive_uri-https_apt_llvm_org_noble_-noble.list
++ apt-get update
+Get:1 file:/etc/apt/apt-mirrors.txt Mirrorlist [144 B]
+Hit:2 http://azure.archive.ubuntu.com/ubuntu noble InRelease
+Hit:6 https://packages.microsoft.com/ubuntu/24.04/prod noble InRelease
+Hit:3 http://azure.archive.ubuntu.com/ubuntu noble-updates InRelease
+Hit:4 http://azure.archive.ubuntu.com/ubuntu noble-backports InRelease
+Hit:5 http://azure.archive.ubuntu.com/ubuntu noble-security InRelease
+Hit:7 https://apt.llvm.org/noble llvm-toolchain-noble-19 InRelease
+Reading package lists...
++ PKG='clang-19 lldb-19 lld-19 clangd-19'
++ [[ 0 -eq 1 ]]
++ apt-get install -y clang-19 lldb-19 lld-19 clangd-19
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following additional packages will be installed:
+  clang-tools-19 libabsl20220623t64 libclang-common-19-dev libclang-cpp19
+  libclang-rt-19-dev libclang1-19 libgrpc++1.51t64 libgrpc29t64 libipt2
+  liblldb-19 libllvm19 libprotobuf32t64 libprotoc32t64 llvm-19 llvm-19-dev
+  llvm-19-linker-tools llvm-19-runtime llvm-19-tools python3-lldb-19
+Suggested packages:
+  clang-19-doc wasi-libc llvm-19-doc
+The following packages will be REMOVED:
+  lldb-18 python3-lldb-18
+The following NEW packages will be installed:
+  clang-19 clang-tools-19 clangd-19 libabsl20220623t64 libclang-common-19-dev
+  libclang-cpp19 libclang-rt-19-dev libclang1-19 libgrpc++1.51t64 libgrpc29t64
+  libipt2 liblldb-19 libprotobuf32t64 libprotoc32t64 lld-19 lldb-19 llvm-19
+  llvm-19-dev llvm-19-linker-tools llvm-19-runtime llvm-19-tools
+  python3-lldb-19
+The following packages will be upgraded:
+  libllvm19
+1 upgraded, 22 newly installed, 2 to remove and 87 not upgraded.
+Need to get 150 MB of archives.
+After this operation, 713 MB of additional disk space will be used.
+Get:1 file:/etc/apt/apt-mirrors.txt Mirrorlist [144 B]
+Get:2 http://azure.archive.ubuntu.com/ubuntu noble-updates/main amd64 libabsl20220623t64 amd64 20220623.1-3.1ubuntu3.2 [423 kB]
+Get:3 http://azure.archive.ubuntu.com/ubuntu noble-updates/main amd64 libprotobuf32t64 amd64 3.21.12-8.2ubuntu0.4 [923 kB]
+Get:4 http://azure.archive.ubuntu.com/ubuntu noble-updates/main amd64 libprotoc32t64 amd64 3.21.12-8.2ubuntu0.4 [683 kB]
+Get:5 http://azure.archive.ubuntu.com/ubuntu noble/universe amd64 libgrpc29t64 amd64 1.51.1-4.1build5 [2768 kB]
+Get:8 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 libllvm19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [28.7 MB]
+Get:6 http://azure.archive.ubuntu.com/ubuntu noble/universe amd64 libgrpc++1.51t64 amd64 1.51.1-4.1build5 [481 kB]
+Get:7 http://azure.archive.ubuntu.com/ubuntu noble/main amd64 libipt2 amd64 2.0.6-1build1 [45.7 kB]
+Get:9 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 libclang-cpp19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [14.3 MB]
+Get:10 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 libclang-common-19-dev amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [745 kB]
+Get:11 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 llvm-19-linker-tools amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [1371 kB]
+Get:12 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 libclang1-19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [8291 kB]
+Get:13 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 clang-19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [120 kB]
+Get:14 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 clang-tools-19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [9769 kB]
+Get:15 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 clangd-19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [3552 kB]
+Get:16 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 libclang-rt-19-dev amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [3913 kB]
+Get:17 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 liblldb-19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [4482 kB]
+Get:18 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 lld-19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [1492 kB]
+Get:19 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 python3-lldb-19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [161 kB]
+Get:20 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 lldb-19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [1306 kB]
+Get:21 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 llvm-19-runtime amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [594 kB]
+Get:22 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 llvm-19 amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [17.9 MB]
+Get:23 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 llvm-19-tools amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [543 kB]
+Get:24 https://apt.llvm.org/noble llvm-toolchain-noble-19/main amd64 llvm-19-dev amd64 1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79 [47.5 MB]
+Fetched 150 MB in 1s (123 MB/s)
+(Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 224701 files and directories currently installed.)
+Removing lldb-18 (1:18.1.3-1ubuntu1) ...
+Removing python3-lldb-18 (1:18.1.3-1ubuntu1) ...
+(Reading database ... (Reading database ... 5%(Reading database ... 10%(Reading database ... 15%(Reading database ... 20%(Reading database ... 25%(Reading database ... 30%(Reading database ... 35%(Reading database ... 40%(Reading database ... 45%(Reading database ... 50%(Reading database ... 55%(Reading database ... 60%(Reading database ... 65%(Reading database ... 70%(Reading database ... 75%(Reading database ... 80%(Reading database ... 85%(Reading database ... 90%(Reading database ... 95%(Reading database ... 100%(Reading database ... 224649 files and directories currently installed.)
+Preparing to unpack .../00-libllvm19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking libllvm19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) over (1:19.1.1-1ubuntu1~24.04.2) ...
+Selecting previously unselected package libclang-cpp19.
+Preparing to unpack .../01-libclang-cpp19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking libclang-cpp19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package libclang-common-19-dev:amd64.
+Preparing to unpack .../02-libclang-common-19-dev_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking libclang-common-19-dev:amd64 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package llvm-19-linker-tools.
+Preparing to unpack .../03-llvm-19-linker-tools_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking llvm-19-linker-tools (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package libclang1-19.
+Preparing to unpack .../04-libclang1-19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking libclang1-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package clang-19.
+Preparing to unpack .../05-clang-19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking clang-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package clang-tools-19.
+Preparing to unpack .../06-clang-tools-19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking clang-tools-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package libabsl20220623t64:amd64.
+Preparing to unpack .../07-libabsl20220623t64_20220623.1-3.1ubuntu3.2_amd64.deb ...
+Unpacking libabsl20220623t64:amd64 (20220623.1-3.1ubuntu3.2) ...
+Selecting previously unselected package libprotobuf32t64:amd64.
+Preparing to unpack .../08-libprotobuf32t64_3.21.12-8.2ubuntu0.4_amd64.deb ...
+Unpacking libprotobuf32t64:amd64 (3.21.12-8.2ubuntu0.4) ...
+Selecting previously unselected package libprotoc32t64:amd64.
+Preparing to unpack .../09-libprotoc32t64_3.21.12-8.2ubuntu0.4_amd64.deb ...
+Unpacking libprotoc32t64:amd64 (3.21.12-8.2ubuntu0.4) ...
+Selecting previously unselected package libgrpc29t64:amd64.
+Preparing to unpack .../10-libgrpc29t64_1.51.1-4.1build5_amd64.deb ...
+Unpacking libgrpc29t64:amd64 (1.51.1-4.1build5) ...
+Selecting previously unselected package libgrpc++1.51t64:amd64.
+Preparing to unpack .../11-libgrpc++1.51t64_1.51.1-4.1build5_amd64.deb ...
+Unpacking libgrpc++1.51t64:amd64 (1.51.1-4.1build5) ...
+Selecting previously unselected package clangd-19.
+Preparing to unpack .../12-clangd-19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking clangd-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package libclang-rt-19-dev.
+Preparing to unpack .../13-libclang-rt-19-dev_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking libclang-rt-19-dev (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package libipt2.
+Preparing to unpack .../14-libipt2_2.0.6-1build1_amd64.deb ...
+Unpacking libipt2 (2.0.6-1build1) ...
+Selecting previously unselected package liblldb-19.
+Preparing to unpack .../15-liblldb-19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking liblldb-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package lld-19.
+Preparing to unpack .../16-lld-19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking lld-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package python3-lldb-19.
+Preparing to unpack .../17-python3-lldb-19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking python3-lldb-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package lldb-19.
+Preparing to unpack .../18-lldb-19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking lldb-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package llvm-19-runtime.
+Preparing to unpack .../19-llvm-19-runtime_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking llvm-19-runtime (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package llvm-19.
+Preparing to unpack .../20-llvm-19_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking llvm-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package llvm-19-tools.
+Preparing to unpack .../21-llvm-19-tools_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking llvm-19-tools (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Selecting previously unselected package llvm-19-dev.
+Preparing to unpack .../22-llvm-19-dev_1%3a19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79_amd64.deb ...
+Unpacking llvm-19-dev (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up libllvm19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up libprotobuf32t64:amd64 (3.21.12-8.2ubuntu0.4) ...
+Setting up libclang1-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up libclang-common-19-dev:amd64 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up libipt2 (2.0.6-1build1) ...
+Setting up libclang-rt-19-dev (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up llvm-19-linker-tools (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up libabsl20220623t64:amd64 (20220623.1-3.1ubuntu3.2) ...
+Setting up libprotoc32t64:amd64 (3.21.12-8.2ubuntu0.4) ...
+Setting up llvm-19-runtime (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up lld-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up llvm-19-tools (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up libclang-cpp19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up liblldb-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up clang-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up clang-tools-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up libgrpc29t64:amd64 (1.51.1-4.1build5) ...
+Setting up llvm-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up python3-lldb-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up libgrpc++1.51t64:amd64 (1.51.1-4.1build5) ...
+Setting up lldb-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up llvm-19-dev (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Setting up clangd-19 (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79) ...
+Processing triggers for systemd (255.4-1ubuntu8.19) ...
+Processing triggers for man-db (2.12.0-4build2) ...
+Not building database; man-db/auto-update is not 'true'.
+Processing triggers for libc-bin (2.39-0ubuntu8.12) ...
+
+Running kernel seems to be up-to-date.
+
+Restarting services...
+
+Service restarts being deferred:
+ systemctl restart hosted-compute-agent.service
+ systemctl restart systemd-logind.service
+ systemctl restart walinuxagent.service
+
+No containers need to be restarted.
+
+User sessions running outdated binaries:
+ runner @ user manager service: systemd[983]
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+Reading package lists...
+Building dependency tree...
+Reading state information...
+lld-19 is already the newest version (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79).
+llvm-19 is already the newest version (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79).
+llvm-19 set to manually installed.
+clang-tools-19 is already the newest version (1:19.1.7~++20250804090312+cd708029e0b2-1~exp1~20250804210325.79).
+clang-tools-19 set to manually installed.
+0 upgraded, 0 newly installed, 0 to remove and 87 not upgraded.
+Ubuntu clang version 19.1.7 (++20250804090312+cd708029e0b2-1~exp1~20250804210325.79)
+Target: x86_64-pc-windows-msvc
+Thread model: posix
+InstalledDir: /usr/lib/llvm-19/bin

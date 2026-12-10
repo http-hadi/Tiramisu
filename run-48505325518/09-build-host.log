@@ -1,0 +1,153 @@
+offline loader test: SKIPPED (SKIP_GATE)
+mono-uwp: downloading https://download.mono-project.com/sources/mono/mono-6.8.0.105.tar.xz
+mono-uwp: extracting 6.8.0.105 runtime subset to /home/runner/.cache/tiramisu/mono-uwp/src/mono-6.8.0.105
+mono-uwp: applying patch 01-gfile-posix-getcwd.patch
+patching file mono/eglib/gfile-posix.c
+Hunk #1 succeeded at 172 with fuzz 1.
+mono-uwp: applying patch 02-mono-tls-winrt-teb.patch
+patching file mono/utils/mono-tls.h
+mono-uwp: applying patch 03-winconfig-winrt-winternl.patch
+patching file winconfig.h
+Hunk #1 succeeded at 127 with fuzz 1.
+mono-uwp: applying patch 04-w32file-winrt-createfile.patch
+patching file mono/metadata/w32file-win32.c
+Hunk #1 succeeded at 56 with fuzz 2.
+patching file mono/metadata/file-mmap-windows.c
+mono-uwp: applying patch 05-w32process-winrt-fileversion.patch
+patching file mono/metadata/w32process.c
+Hunk #1 succeeded at 433 (offset 1 line).
+mono-uwp: applying patch 06-exceptions-amd64-winrt-veh.patch
+patching file mono/mini/exceptions-amd64.c
+mono-uwp: applying patch 07-sgen-protocol-winrt-createfile.patch
+patching file mono/sgen/sgen-protocol.c
+mono-uwp: applying patch 08-mono-dl-winrt-loadpackagedlibrary.patch
+patching file mono/utils/mono-dl-windows.c
+mono-uwp: applying patch 09-handle-clang-typeof.patch
+patching file mono/metadata/handle.h
+mono-uwp: applying patch 10-icall-winrt-logical-drives.patch
+patching file mono/metadata/icall.c
+mono-uwp: applying patch 11-w32process-win32-winrt-process.patch
+patching file mono/metadata/w32process-win32.c
+mono-uwp: applying patch 12-icall-windows-winrt-stubs.patch
+patching file mono/metadata/icall-windows.c
+mono-uwp: applying patch 13-gunicode-winrt-charset.patch
+patching file mono/eglib/gunicode-win32.c
+mono-uwp: applying patch 14-w32process-winrt-modules.patch
+patching file mono/metadata/w32process.c
+mono-uwp: applying patch 15-mono-security-winrt-stubs.patch
+patching file mono/metadata/mono-security.c
+patching file mono/metadata/mono-security-windows.c
+mono-uwp: applying patch 16-w32subset-winrt-availability.patch
+patching file mono/metadata/w32subset.h
+mono-uwp: applying patch 17-w32file-winrt-movefileex.patch
+patching file mono/metadata/w32file-win32.c
+mono-uwp: applying patch 18-marshal-winrt-hglobal.patch
+patching file mono/metadata/marshal-windows.c
+mono-uwp: applying patch 19-mono-dl-winrt-error-string.patch
+patching file mono/utils/mono-dl-windows.c
+mono-uwp: applying patch 20-gmisc-winrt-locale.patch
+patching file mono/eglib/gmisc-win32.c
+mono-uwp: applying patch 21-gmodule-winrt-find-symbol.patch
+patching file mono/eglib/gmodule-win32.c
+mono-uwp: applying patch 22-mono-proclib-winrt-cpu-usage.patch
+patching file mono/utils/mono-proclib-windows.c
+mono-uwp: applying patch 23-file-mmap-uwp.patch
+patching file mono/metadata/file-mmap-windows.c
+mono-uwp: applying patch 24-mono-dl-lookup-uwp.patch
+patching file mono/utils/mono-dl-windows.c
+mono-uwp: applying patch 25-coree-uwp.patch
+patching file mono/metadata/coree.c
+mono-uwp: applying patch 26-stat-profiler-uwp.patch
+patching file mono/mini/mini-windows.c
+mono-uwp: applying patch 27-error-internals-intrin.patch
+patching file mono/utils/mono-error-internals.h
+mono-uwp: applying patch 28-uwp-skip-sdb-trampoline.patch
+patching file mono/mini/mini-amd64.c
+mono-uwp: applying patch 29-uwp-rwx-fallback.patch
+patching file mono/utils/mono-mmap-windows.c
+mono-uwp: applying patch 30-uwp-rwx-aligned.patch
+patching file mono/utils/mono-mmap-windows.c
+mono-uwp: applying patch 31-uwp-interp-to-native-static-stub.patch
+patching file mono/mini/interp/interp.c
+mono-uwp: applying patch 32-uwp-native-to-interp-static-stub.patch
+patching file mono/mini/interp/interp.c
+mono-uwp: applying patch 33-uwp-getmodulehandle.patch
+patching file mono/metadata/w32subset.h
+Hunk #1 succeeded at 172 (offset -2 lines).
+mono-uwp: applying patch 34-uwp-dl-trace.patch
+patching file mono/utils/mono-dl-windows.c
+mono-uwp: applying patch 35-uwp-dl-host-fallback.patch
+patching file mono/utils/mono-dl-windows.c
+mono-uwp: compiling eglib (30 sources)
+mono-uwp: compiling libmini (62 sources)
+mono-uwp: compiling libmonoruntime (112 sources)
+mono-uwp: compiling libmonoutils (65 sources)
+mono-uwp: compiling libgcmonosgen (25 sources)
+mono-uwp: assembling asm/win64.S
+mono-uwp: merging 5 per-library archives + win64.obj into /home/runner/.cache/tiramisu/mono-uwp/out/libmonosgen-uwp.lib
+mono-uwp: symbols present: mono_jit_init, mono_jit_exec, +10 more
+mono-uwp: built /home/runner/.cache/tiramisu/mono-uwp/out/libmonosgen-uwp.lib (12M)
+Mono for UWP: /home/runner/.cache/tiramisu/mono-uwp/out/libmonosgen-uwp.lib
+fmod: 489 implmap entries, 154 real, 335 fail-visible -> gen/gen_fmod_failvisible.inc
+steam: 872 implmap entries, 99 real, 773 fail-visible -> gen/gen_steam_failvisible.inc
+total implmap entries covered: 1361
+door-gen: 124 Studio wrappers -> gen/gen_studio_doors.inc
+In file included from src/host/game_library.cpp:4:
+In file included from src/host/game_library.h:10:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/string:10:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/xstring:11:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/__msvc_string_view.hpp:13:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/xutility:13:
+/home/runner/.cache/uwp-crossbuild/xwin/crt/include/cstdlib(69,25): error: no member named 'getenv' in the global namespace
+   69 | _EXPORT_STD using _CSTD getenv;
+      |                   ~~~~~ ^
+In file included from src/host/main.cpp:8:
+In file included from src/host/host_log.h:8:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/string:10:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/xstring:11:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/__msvc_string_view.hpp:13:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/xutility:13:
+/home/runner/.cache/uwp-crossbuild/xwin/crt/include/cstdlib(69,25): error: no member named 'getenv' in the global namespace
+   69 | _EXPORT_STD using _CSTD getenv;
+      |                   ~~~~~ ^
+In file included from src/host/usb_storage.cpp:4:
+In file included from src/host/usb_storage.h:7:
+In file included from src/host/webxfer.h:10:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/string:10:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/xstring:11:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/__msvc_string_view.hpp:13:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/xutility:13:
+/home/runner/.cache/uwp-crossbuild/xwin/crt/include/cstdlib(69,25): error: no member named 'getenv' in the global namespace
+   69 | _EXPORT_STD using _CSTD getenv;
+      |                   ~~~~~ ^
+In file included from src/host/dashboard_shelf.cpp:1:
+In file included from src/host/dashboard_shelf.h:3:
+In file included from src/host/game_library.h:10:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/string:10:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/xstring:11:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/__msvc_string_view.hpp:13:
+In file included from /home/runner/.cache/uwp-crossbuild/xwin/crt/include/xutility:13:
+/home/runner/.cache/uwp-crossbuild/xwin/crt/include/cstdlib(69,25): /home/runner/.cache/uwp-crossbuild/xwin/crt/include/cstdliberror: no member named 'getenv' in the global namespace
+   69 | _EXPORT_STD using _CSTD getenv;
+      |                   ~~~~~ ^
+(70,25): error: no member named 'system' in the global namespace
+   70 | _EXPORT_STD using _CSTD system;
+      |                   ~~~~~ ^
+/home/runner/.cache/uwp-crossbuild/xwin/crt/include/cstdlib(70,25): error: no member named 'system' in the global namespace
+   70 | _EXPORT_STD using _CSTD system;
+      |                   ~~~~~ ^
+/home/runner/.cache/uwp-crossbuild/xwin/crt/include/cstdlib(70,25): error: no member named 'system' in the global namespace
+   70 | _EXPORT_STD using _CSTD system;
+      |                   ~~~~~ ^
+/home/runner/.cache/uwp-crossbuild/xwin/crt/include/cstdlib(70,25): error: no member named 'system' in the global namespace
+   70 | _EXPORT_STD using _CSTD system;
+      |                   ~~~~~ ^
+2 errors generated.
+2 errors generated.
+2 errors generated.
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(6,10): fatal error: 'GameInput.h' file not found
+    6 | #include <GameInput.h>
+      |          ^~~~~~~~~~~~~
+3 errors generated.
+error: compilation failed
