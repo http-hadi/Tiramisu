@@ -1,0 +1,41 @@
+microsoft.windows.sdk.cpp 22621 versions: ['10.0.22621.1', '10.0.22621.755', '10.0.22621.2428', '10.0.22621.3233']
+extracted microsoft.windows.sdk.cpp 10.0.22621.3233 146 MB
+microsoft.windows.sdk.cpp.x64 22621 versions: ['10.0.22621.1', '10.0.22621.755', '10.0.22621.2428', '10.0.22621.3233']
+extracted microsoft.windows.sdk.cpp.x64 10.0.22621.3233 51 MB
+--- layout:
+/home/runner/.cache/uwp-crossbuild/sdk-nuget:
+Microsoft.Windows.SDK.CPP.nuspec
+Microsoft.Windows.SDK.CPP.x64.nuspec
+[Content_Types].xml
+_rels
+build
+c
+package
+
+/home/runner/.cache/uwp-crossbuild/sdk-nuget/c:
+Catalogs
+DesignTime
+Extension SDKs
+Include
+Platforms
+Redist
+References
+SDKManifest.xml
+Source
+UnionMetadata
+bin
+ucrt
+ucrt_enclave
+um
+stdlib.h: /home/runner/.cache/uwp-crossbuild/sdk-nuget/c/Include/10.0.22621.0/ucrt/stdlib.h
+ucrt.lib: /home/runner/.cache/uwp-crossbuild/sdk-nuget/c/ucrt/x64/ucrt.lib
+assert.h
+complex.h
+conio.h
+libucrt.lib
+libucrtd.lib
+ucrt.lib
+1132:_DCRTIMP errno_t __cdecl getenv_s(
+1177:// Sizes for buffers used by the getenv/putenv family of functions.
+1184:    _DCRTIMP char* __cdecl getenv(
+1189:        errno_t, getenv_s,

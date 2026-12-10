@@ -1,0 +1,233 @@
+offline loader test: SKIPPED (SKIP_GATE)
+mono-uwp: downloading https://download.mono-project.com/sources/mono/mono-6.8.0.105.tar.xz
+mono-uwp: extracting 6.8.0.105 runtime subset to /home/runner/.cache/tiramisu/mono-uwp/src/mono-6.8.0.105
+mono-uwp: applying patch 01-gfile-posix-getcwd.patch
+patching file mono/eglib/gfile-posix.c
+Hunk #1 succeeded at 172 with fuzz 1.
+mono-uwp: applying patch 02-mono-tls-winrt-teb.patch
+patching file mono/utils/mono-tls.h
+mono-uwp: applying patch 03-winconfig-winrt-winternl.patch
+patching file winconfig.h
+Hunk #1 succeeded at 127 with fuzz 1.
+mono-uwp: applying patch 04-w32file-winrt-createfile.patch
+patching file mono/metadata/w32file-win32.c
+Hunk #1 succeeded at 56 with fuzz 2.
+patching file mono/metadata/file-mmap-windows.c
+mono-uwp: applying patch 05-w32process-winrt-fileversion.patch
+patching file mono/metadata/w32process.c
+Hunk #1 succeeded at 433 (offset 1 line).
+mono-uwp: applying patch 06-exceptions-amd64-winrt-veh.patch
+patching file mono/mini/exceptions-amd64.c
+mono-uwp: applying patch 07-sgen-protocol-winrt-createfile.patch
+patching file mono/sgen/sgen-protocol.c
+mono-uwp: applying patch 08-mono-dl-winrt-loadpackagedlibrary.patch
+patching file mono/utils/mono-dl-windows.c
+mono-uwp: applying patch 09-handle-clang-typeof.patch
+patching file mono/metadata/handle.h
+mono-uwp: applying patch 10-icall-winrt-logical-drives.patch
+patching file mono/metadata/icall.c
+mono-uwp: applying patch 11-w32process-win32-winrt-process.patch
+patching file mono/metadata/w32process-win32.c
+mono-uwp: applying patch 12-icall-windows-winrt-stubs.patch
+patching file mono/metadata/icall-windows.c
+mono-uwp: applying patch 13-gunicode-winrt-charset.patch
+patching file mono/eglib/gunicode-win32.c
+mono-uwp: applying patch 14-w32process-winrt-modules.patch
+patching file mono/metadata/w32process.c
+mono-uwp: applying patch 15-mono-security-winrt-stubs.patch
+patching file mono/metadata/mono-security.c
+patching file mono/metadata/mono-security-windows.c
+mono-uwp: applying patch 16-w32subset-winrt-availability.patch
+patching file mono/metadata/w32subset.h
+mono-uwp: applying patch 17-w32file-winrt-movefileex.patch
+patching file mono/metadata/w32file-win32.c
+mono-uwp: applying patch 18-marshal-winrt-hglobal.patch
+patching file mono/metadata/marshal-windows.c
+mono-uwp: applying patch 19-mono-dl-winrt-error-string.patch
+patching file mono/utils/mono-dl-windows.c
+mono-uwp: applying patch 20-gmisc-winrt-locale.patch
+patching file mono/eglib/gmisc-win32.c
+mono-uwp: applying patch 21-gmodule-winrt-find-symbol.patch
+patching file mono/eglib/gmodule-win32.c
+mono-uwp: applying patch 22-mono-proclib-winrt-cpu-usage.patch
+patching file mono/utils/mono-proclib-windows.c
+mono-uwp: applying patch 23-file-mmap-uwp.patch
+patching file mono/metadata/file-mmap-windows.c
+mono-uwp: applying patch 24-mono-dl-lookup-uwp.patch
+patching file mono/utils/mono-dl-windows.c
+mono-uwp: applying patch 25-coree-uwp.patch
+patching file mono/metadata/coree.c
+mono-uwp: applying patch 26-stat-profiler-uwp.patch
+patching file mono/mini/mini-windows.c
+mono-uwp: applying patch 27-error-internals-intrin.patch
+patching file mono/utils/mono-error-internals.h
+mono-uwp: applying patch 28-uwp-skip-sdb-trampoline.patch
+patching file mono/mini/mini-amd64.c
+mono-uwp: applying patch 29-uwp-rwx-fallback.patch
+patching file mono/utils/mono-mmap-windows.c
+mono-uwp: applying patch 30-uwp-rwx-aligned.patch
+patching file mono/utils/mono-mmap-windows.c
+mono-uwp: applying patch 31-uwp-interp-to-native-static-stub.patch
+patching file mono/mini/interp/interp.c
+mono-uwp: applying patch 32-uwp-native-to-interp-static-stub.patch
+patching file mono/mini/interp/interp.c
+mono-uwp: applying patch 33-uwp-getmodulehandle.patch
+patching file mono/metadata/w32subset.h
+Hunk #1 succeeded at 172 (offset -2 lines).
+mono-uwp: applying patch 34-uwp-dl-trace.patch
+patching file mono/utils/mono-dl-windows.c
+mono-uwp: applying patch 35-uwp-dl-host-fallback.patch
+patching file mono/utils/mono-dl-windows.c
+mono-uwp: compiling eglib (30 sources)
+mono-uwp: compiling libmini (62 sources)
+mono-uwp: compiling libmonoruntime (112 sources)
+mono-uwp: compiling libmonoutils (65 sources)
+mono-uwp: compiling libgcmonosgen (25 sources)
+mono-uwp: assembling asm/win64.S
+mono-uwp: merging 5 per-library archives + win64.obj into /home/runner/.cache/tiramisu/mono-uwp/out/libmonosgen-uwp.lib
+mono-uwp: symbols present: mono_jit_init, mono_jit_exec, +10 more
+mono-uwp: built /home/runner/.cache/tiramisu/mono-uwp/out/libmonosgen-uwp.lib (12M)
+Mono for UWP: /home/runner/.cache/tiramisu/mono-uwp/out/libmonosgen-uwp.lib
+fmod: 489 implmap entries, 154 real, 335 fail-visible -> gen/gen_fmod_failvisible.inc
+steam: 872 implmap entries, 99 real, 773 fail-visible -> gen/gen_steam_failvisible.inc
+total implmap entries covered: 1361
+door-gen: 124 Studio wrappers -> gen/gen_studio_doors.inc
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(166,7): error: unknown type name 'GameInputCallbackToken'; did you mean 'GameInput::v4::GameInputCallbackToken'?
+  166 |       GameInputCallbackToken, void* context, IGameInputDevice* device,
+      |       ^~~~~~~~~~~~~~~~~~~~~~
+      |       GameInput::v4::GameInputCallbackToken
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(587,18): note: 'GameInput::v4::GameInputCallbackToken' declared here
+  587 | typedef uint64_t GameInputCallbackToken;
+      |                  ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(166,46): error: unknown type name 'IGameInputDevice'; did you mean 'GameInput::v4::IGameInputDevice'?
+  166 |       GameInputCallbackToken, void* context, IGameInputDevice* device,
+      |                                              ^~~~~~~~~~~~~~~~
+      |                                              GameInput::v4::IGameInputDevice
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(1176,24): note: 'GameInput::v4::IGameInputDevice' declared here
+ 1176 | DECLARE_INTERFACE_IID_(IGameInputDevice, IUnknown, "4420F01D-8918-49D4-B302-DBEAD986105F")
+      |                        ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(167,17): error: unknown type name 'GameInputDeviceStatus'
+  167 |       uint64_t, GameInputDeviceStatus currentStatus,
+      |                 ^
+src/host/native_gameinput.h(168,7): error: unknown type name 'GameInputDeviceStatus'
+  168 |       GameInputDeviceStatus) {
+      |       ^
+src/host/native_gameinput.h(236,25): error: unknown type name 'IGameInputReading'; did you mean 'GameInput::v4::IGameInputReading'?
+  236 |   void probe_raw_report(IGameInputReading& reading, const char* tag) {
+      |                         ^~~~~~~~~~~~~~~~~
+      |                         GameInput::v4::IGameInputReading
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(1110,24): note: 'GameInput::v4::IGameInputReading' declared here
+ 1110 | DECLARE_INTERFACE_IID_(IGameInputReading, IUnknown, "0DFAA2A2-688B-4A9C-A3A9-0FEB4F90EE12")
+      |                        ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(257,51): error: unknown type name 'IGameInputDevice'; did you mean 'GameInput::v4::IGameInputDevice'?
+  257 |   void select_fallback_mouse(const winrt::com_ptr<IGameInputDevice>& device) {
+      |                                                   ^~~~~~~~~~~~~~~~
+      |                                                   GameInput::v4::IGameInputDevice
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(1176,24): note: 'GameInput::v4::IGameInputDevice' declared here
+ 1176 | DECLARE_INTERFACE_IID_(IGameInputDevice, IUnknown, "4420F01D-8918-49D4-B302-DBEAD986105F")
+      |                        ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(302,27): error: unknown type name 'GameInputKind'; did you mean 'GameInput::v4::GameInputKind'?
+  302 |   void log_reading_status(GameInputKind kind, HRESULT result, IGameInputReading* reading) {
+      |                           ^~~~~~~~~~~~~
+      |                           GameInput::v4::GameInputKind
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(39,6): note: 'GameInput::v4::GameInputKind' declared here
+   39 | enum GameInputKind
+      |      ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(302,63): error: unknown type name 'IGameInputReading'; did you mean 'GameInput::v4::IGameInputReading'?
+  302 |   void log_reading_status(GameInputKind kind, HRESULT result, IGameInputReading* reading) {
+      |                                                               ^~~~~~~~~~~~~~~~~
+      |                                                               GameInput::v4::IGameInputReading
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(1110,24): note: 'GameInput::v4::IGameInputReading' declared here
+ 1110 | DECLARE_INTERFACE_IID_(IGameInputReading, IUnknown, "0DFAA2A2-688B-4A9C-A3A9-0FEB4F90EE12")
+      |                        ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(354,7): error: unknown type name 'GameInputCallbackToken'; did you mean 'GameInput::v4::GameInputCallbackToken'?
+  354 |       GameInputCallbackToken, void* context, IGameInputReading* reading,
+      |       ^~~~~~~~~~~~~~~~~~~~~~
+      |       GameInput::v4::GameInputCallbackToken
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(587,18): note: 'GameInput::v4::GameInputCallbackToken' declared here
+  587 | typedef uint64_t GameInputCallbackToken;
+      |                  ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(354,46): error: unknown type name 'IGameInputReading'; did you mean 'GameInput::v4::IGameInputReading'?
+  354 |       GameInputCallbackToken, void* context, IGameInputReading* reading,
+      |                                              ^~~~~~~~~~~~~~~~~
+      |                                              GameInput::v4::IGameInputReading
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(1110,24): note: 'GameInput::v4::IGameInputReading' declared here
+ 1110 | DECLARE_INTERFACE_IID_(IGameInputReading, IUnknown, "0DFAA2A2-688B-4A9C-A3A9-0FEB4F90EE12")
+      |                        ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(397,14): error: unknown type name 'GameInputKind'; did you mean 'GameInput::v4::GameInputKind'?
+  397 |   void drain(GameInputKind kind, winrt::com_ptr<IGameInputReading>& last, Apply apply) {
+      |              ^~~~~~~~~~~~~
+      |              GameInput::v4::GameInputKind
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(39,6): note: 'GameInput::v4::GameInputKind' declared here
+   39 | enum GameInputKind
+      |      ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(397,49): error: unknown type name 'IGameInputReading'; did you mean 'GameInput::v4::IGameInputReading'?
+  397 |   void drain(GameInputKind kind, winrt::com_ptr<IGameInputReading>& last, Apply apply) {
+      |                                                 ^~~~~~~~~~~~~~~~~
+      |                                                 GameInput::v4::IGameInputReading
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(1110,24): note: 'GameInput::v4::IGameInputReading' declared here
+ 1110 | DECLARE_INTERFACE_IID_(IGameInputReading, IUnknown, "0DFAA2A2-688B-4A9C-A3A9-0FEB4F90EE12")
+      |                        ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(472,24): error: unknown type name 'IGameInputReading'; did you mean 'GameInput::v4::IGameInputReading'?
+  472 |   void update_keyboard(IGameInputReading& reading) {
+      |                        ^~~~~~~~~~~~~~~~~
+      |                        GameInput::v4::IGameInputReading
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(1110,24): note: 'GameInput::v4::IGameInputReading' declared here
+ 1110 | DECLARE_INTERFACE_IID_(IGameInputReading, IUnknown, "0DFAA2A2-688B-4A9C-A3A9-0FEB4F90EE12")
+      |                        ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(540,32): error: unknown type name 'GameInputMouseState'; did you mean 'GameInput::v4::GameInputMouseState'?
+  540 |   bool apply_mouse_state(const GameInputMouseState& next, GameInputMouseState& prev,
+      |                                ^~~~~~~~~~~~~~~~~~~
+      |                                GameInput::v4::GameInputMouseState
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(619,8): note: 'GameInput::v4::GameInputMouseState' declared here
+  619 | struct GameInputMouseState
+      |        ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(540,59): error: unknown type name 'GameInputMouseState'; did you mean 'GameInput::v4::GameInputMouseState'?
+  540 |   bool apply_mouse_state(const GameInputMouseState& next, GameInputMouseState& prev,
+      |                                                           ^~~~~~~~~~~~~~~~~~~
+      |                                                           GameInput::v4::GameInputMouseState
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(619,8): note: 'GameInput::v4::GameInputMouseState' declared here
+  619 | struct GameInputMouseState
+      |        ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(586,21): error: unknown type name 'IGameInputReading'; did you mean 'GameInput::v4::IGameInputReading'?
+  586 |   bool update_mouse(IGameInputReading& reading) {
+      |                     ^~~~~~~~~~~~~~~~~
+      |                     GameInput::v4::IGameInputReading
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(1110,24): note: 'GameInput::v4::IGameInputReading' declared here
+ 1110 | DECLARE_INTERFACE_IID_(IGameInputReading, IUnknown, "0DFAA2A2-688B-4A9C-A3A9-0FEB4F90EE12")
+      |                        ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(592,18): error: use of undeclared identifier 'IGameInput'; did you mean 'GameInput'?
+  592 |   winrt::com_ptr<IGameInput> input_;
+      |                  ^~~~~~~~~~
+      |                  GameInput
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h(37,11): note: 'GameInput' declared here
+   37 | namespace GameInput { namespace v4 {
+      |           ^
+In file included from src/host/main.cpp:90:
+src/host/native_gameinput.h(592,18): error: unexpected namespace name 'GameInput': expected expression
+  592 |   winrt::com_ptr<IGameInput> input_;
+      |                  ^
+src/host/native_gameinput.h(592,18): error: template argument for template type parameter must be a type
+  592 |   winrt::com_ptr<IGameInput> input_;
+      |                  ^~~~~~~~~~
+/home/runner/.cache/uwp-crossbuild/xwin/sdk/include/cppwinrt/winrt/base.h(2347,24): note: template parameter is declared here
+ 2347 |     template <typename T>
+      |                        ^
+fatal error: too many errors emitted, stopping now [-ferror-limit=]
+20 errors generated.
+error: compilation failed

@@ -1,0 +1,4 @@
+versions: ['3.5.283', '4.0.300', '4.0.302', '4.0.306', '4.1.313', '4.1.314', '4.1.315', '4.1.324']
+using 4.1.324
+headers in package: ['native/include/GameInput.h', 'native/include/v0/GameInput.h', 'native/include/v1/GameInput.h', 'native/include/v2/GameInput.h', 'native/include/v3/GameInput.h', 'native/include/v4/GameInput.h']
+installed /home/runner/.cache/uwp-crossbuild/xwin/sdk/include/um/GameInput.h 52825 bytes

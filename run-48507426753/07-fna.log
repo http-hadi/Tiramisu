@@ -1,0 +1,37 @@
+fna: upstream mcs source files: 342
+patching file /home/runner/work/Tiramisu/Tiramisu/third_party/fna/gen/FNAPlatform.cs
+fna: building Microsoft.Xna.Framework.dll (+ Tiramisu backend) ...
+-rwxr-xr-x 1 runner runner 1182720 Dec 10 08:49 /home/runner/work/Tiramisu/Tiramisu/third_party/fna/out/Microsoft.Xna.Framework.dll
+fna: 95 forwarders -> Forwarders.Graphics.cs
+fna: 16 forwarders -> Forwarders.Game.cs
+fna: building Microsoft.Xna.Framework.Graphics.dll ...
+fna: building Microsoft.Xna.Framework.Game.dll ...
+--- assembly identities ---
+Name:          Microsoft.Xna.Framework Version:       4.0.0.0  <= Microsoft.Xna.Framework.dll
+Name:          Microsoft.Xna.Framework.Graphics Version:       4.0.0.0  <= Microsoft.Xna.Framework.Graphics.dll
+Name:          Microsoft.Xna.Framework.Game Version:       4.0.0.0  <= Microsoft.Xna.Framework.Game.dll
+--- core assembly refs (must be only mscorlib + System 4.0.0.0) ---
+AssemblyRef Table
+1: Version=4.0.0.0
+	Name=mscorlib
+	Flags=0x00000000
+	Public Key:
+0x00000000: B7 7A 5C 56 19 34 E0 89 
+	Zero sized hash value
+2: Version=4.0.0.0
+	Name=System
+	Flags=0x00000000
+	Public Key:
+0x00000000: B7 7A 5C 56 19 34 E0 89 
+	Zero sized hash value
+
+--- binding probe (MONO_PATH=/home/runner/work/Tiramisu/Tiramisu/third_party/fna/out) ---
+LOAD-OK Microsoft.Xna.Framework, Version=4.0.0.0, Culture=neutral, PublicKeyToken=null
+LOAD-OK Microsoft.Xna.Framework.Graphics, Version=4.0.0.0, Culture=neutral, PublicKeyToken=null
+LOAD-OK Microsoft.Xna.Framework.Game, Version=4.0.0.0, Culture=neutral, PublicKeyToken=null
+FORWARD-OK GraphicsDevice -> Microsoft.Xna.Framework
+FORWARD-OK Game -> Microsoft.Xna.Framework
+fna: BUILD OK
+-rwxr-xr-x 1 runner runner    4608 Dec 10 08:49 /home/runner/work/Tiramisu/Tiramisu/third_party/fna/out/Microsoft.Xna.Framework.Game.dll
+-rwxr-xr-x 1 runner runner    7168 Dec 10 08:49 /home/runner/work/Tiramisu/Tiramisu/third_party/fna/out/Microsoft.Xna.Framework.Graphics.dll
+-rwxr-xr-x 1 runner runner 1182720 Dec 10 08:49 /home/runner/work/Tiramisu/Tiramisu/third_party/fna/out/Microsoft.Xna.Framework.dll
